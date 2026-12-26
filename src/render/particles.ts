@@ -55,6 +55,7 @@ export class Spray {
           }
           if (a < 0.008) discard;
           gl_FragColor = vec4(c, a);
+          #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
     });

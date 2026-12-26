@@ -77,6 +77,35 @@ The on-screen rider copies your legs, torso, twist, arms and head, starting from
 - **Looking into the turn** helps the edge take sooner, and a slight shoulder lead tightens the arc. Twisting past 20° still breaks it loose.
 - **Arms** count toward your centre of mass, and holding them wide slows a topple.
 
+## Virtual reality (Pico 4, WebXR)
+
+```sh
+npm run dev:vr
+```
+
+This serves the app over HTTPS on your network and prints the address to open in the Pico's browser, for example `https://192.168.1.20:5173/`. WebXR only works over HTTPS. The certificate is made on this PC, so the browser warns about it once. Headset and PC must be on the same network, and the port open in the PC's firewall. Then press **Enter VR (Pico 4 / WebXR)**.
+
+First you set your stance. Look at the panel, stand as you would on the board and press a trigger. Hold still for five seconds.
+
+| | Lean your body (default) | Sticks and triggers |
+| --- | --- | --- |
+| Edge | Lean over your toes or heels | Left stick sideways |
+| Weight to nose or tail | Shift along the board | Left stick forward or back |
+| Crouch, pop | Bend your knees, stand up quickly | Right stick back or left trigger; right trigger or A |
+| More edge from the hips | Hold your hands back out over the edge | Grips |
+
+Which foot leads is taken from your hands. **Y** opens the menu, **X** fast-forwards the lift, and **B** held for half a second goes back to the top. Tracked hands can work the menu with a pinch. A waist tracker is used if the browser shares one.
+
+Speed, slope, edge angle, carve purity, advice and frame rate are on your left wrist. "Goggle display" in the menu adds a bar low in your view.
+
+**Comfort.** The view never tilts or pitches by itself, on slopes, in turns or in falls. A fall also stops all turning and darkens the edges. "Yaw follow: Free head" stops the world turning with the board. "Comfort vignette" sets how dark the edges get at speed.
+
+**Speed.** VR draws a lighter version: fewer detailed riders and trees, terrain in three levels of detail and two shadow squares instead of three. The wrist shows the frame rate against the headset's own. If it stays amber, lower the resolution or the traffic in the menu. Resolution applies the next time you enter VR.
+
+**Without a headset.** `npm run dev` and open `http://localhost:5173/?xr=emulate`. An emulated headset is then available as `__xr` in the console.
+
+On the flat screen, **V** cycles to First Person. Drag to look round or down at the board.
+
 ## The resort
 
 "Resort flow" in the menu picks between two ways to ride:
@@ -174,6 +203,7 @@ The gauge outline turns red before you go. The marker under your feet in the web
 | `src/traffic` | Other riders: types, steering, right of way |
 | `src/render` | Three.js scene. `atmosphere.ts` sky and haze, `cascades.ts` shadows, `reliefMap.ts` and `snowMaterial.ts` snow, `riderMesh.ts`, `figure.ts` and `Crowd.ts` other riders, `Avatar.ts` you |
 | `src/audio` | Web Audio edge synth |
+| `src/xr` | Headset session, body-lean and controller input, haptics, wrist and menu panels |
 | `src/drills`, `src/ui` | Training modes, telemetry, HUD, menus, report |
 | `scripts` | GSI tile baker, OSM helper, pose model setup |
 

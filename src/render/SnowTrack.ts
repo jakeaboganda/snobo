@@ -51,6 +51,7 @@ export class SnowTrack {
           float alpha = mix(pencilA, smearA, skid) * vData.z * far;
           float f = 1.0 - exp(-uDensity * uDensity * vDepth * vDepth);
           gl_FragColor = vec4(mix(c, uFog, f), alpha);
+          #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
     }));

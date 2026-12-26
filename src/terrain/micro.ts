@@ -57,20 +57,21 @@ export function relief(kind: SlopeCondition, x: number, z: number, s: number, d:
     const deep = storm * (0.35 + 0.65 * steep);
     const crest = vnoise(x * 0.5 + 3, z * 0.5 + 60);
     const pocket = vnoise(x * 0.3, z * 0.3 + 90);
-    h += deep * 0.3 * smooth(0.3, 0.8, crest);
+    h += deep * 0.42 * smooth(0.3, 0.8, crest);
     crud = Math.max(crud, deep * (0.3 + 0.6 * pocket));
     ice = Math.max(ice, storm * 0.6 * smooth(0.72, 0.88, crest) * (1 - pocket));
   }
   h *= 1 - 0.85 * ice;
   crud *= 1 - ice;
   if (mogul > 0) {
-    const where = mogul * steep * Math.max(smooth(0.45, 0.75, Math.abs(d) / width), smooth(20, 26, pitch));
+    const where = mogul * steep * Math.max(smooth(0.3, 0.6, Math.abs(d) / width), smooth(18, 24, pitch));
     if (where > 0) {
       // Rows of bumps about 2.7 m apart, pushed out of line so no two are alike.
       const u = x + 2.2 * (vnoise(x * 0.17, z * 0.17 + 11) - 0.5);
       const v = z + 2.2 * (vnoise(x * 0.17 + 23, z * 0.17) - 0.5);
       const bump = 0.5 + 0.5 * cos((u * TAU) / 3.8) * cos((v * TAU) / 3.8);
-      h += where * (0.35 + 0.35 * vnoise(x * 0.11, z * 0.11 + 31)) * bump * bump;
+      // Round on top, with a trough skied out between them.
+      h += where * (0.4 + 0.25 * vnoise(x * 0.11, z * 0.11 + 31)) * bump * bump * (3 - 2 * bump);
       ice = Math.max(ice, 0.75 * where * (1 - smooth(0.1, 0.4, bump)));
       crud = Math.max(crud * (1 - where), 0.5 * where * smooth(0.5, 0.9, bump));
     }

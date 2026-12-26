@@ -15,7 +15,7 @@
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; overflow: hidden; background: var(--ink); }
 #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-#ui { position: fixed; inset: 0; pointer-events: none; font-size: 17px; line-height: 1.35; }
+#ui { position: fixed; inset: 0; z-index: 1; pointer-events: none; font-size: 17px; line-height: 1.35; }
 #ui > * { pointer-events: auto; }
 [hidden] { display: none !important; }
 button, input { font: inherit; color: inherit; }

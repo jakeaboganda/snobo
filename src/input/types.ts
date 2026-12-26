@@ -62,7 +62,7 @@ export interface RiderControlFrame {
 }
 
 export interface InputController {
-  readonly kind: 'keyboard' | 'webcam';
+  readonly kind: 'keyboard' | 'webcam' | 'vr';
   update(dt: number): RiderControlFrame;
   reset(): void;
   dispose(): void;

@@ -128,6 +128,9 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
         snow *= 1.0 - vSnow.y * 0.12 * (1.0 - drift);
         // Pushed-up snow is brighter on top and greyer where it has been trodden.
         snow *= 1.0 + 0.05 * bumps.y - 0.05 * tracked * vnoise(vWorld.xz * 3.1);
+        // Troughs between moguls and hollows in the crud lie in cold blue half shade.
+        float trough = uSlope > 1.5 ? clamp(max(bumpHollow * 1.3, bumps.z * (uSlope < 2.5 ? 0.8 : 0.3)), 0.0, 1.0) : 0.0;
+        snow *= mix(vec3(1.0), vec3(0.66, 0.79, 0.95), trough * 0.8);
         // Hard, polished patches read as grey-blue glass before the board reaches them.
         snow = mix(snow, vec3(0.34, 0.49, 0.63) * (0.85 + 0.3 * vnoise(vWorld.xz * vec2(1.3, 5.0))), smoothstep(0.1, 0.8, ice) * 0.8);
         // Skids leave a pale scraped field, a locked edge a deep blue pencil line, ploughed snow a bright lip.
@@ -162,7 +165,7 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
           float ridge = (vSnow.x - 0.5) * 2.0;
           float berm = ridge * exp(-ridge * ridge * 3.0) * 1.1 * sign(lat) * (1.0 - smoothstep(0.4, 2.0, px));
           // Wind-packed relief that carries on into the middle distance.
-          float windFade = (1.0 - smoothstep(0.8, 6.0, footprint)) * (1.0 - groomed);
+          float windFade = (1.0 - smoothstep(0.8, 6.0, footprint * (1.0 + 2.0 * uLite))) * (1.0 - groomed);
           if (windFade > 0.0) {
           float w0 = fbm(vWorld.xz * 0.11);
           vec2 wg = vec2(fbm((vWorld.xz + vec2(1.4, 0.0)) * 0.11) - w0, fbm((vWorld.xz + vec2(0.0, 1.4)) * 0.11) - w0);
@@ -204,7 +207,7 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
           float lit = clamp(dot(reflectedLight.directDiffuse, vec3(0.6)), 0.0, 1.0);
           reflectedLight.indirectDiffuse *= mix(vec3(1.0), mix(vec3(0.74, 0.87, 1.06), vec3(1.0), smoothstep(0.0, 0.30, lit)), uClear);
           // Sun glints off single crystals: each cell catches the light only from its own narrow angle.
-          float cellPx = footprint * 40.0;
+          float cellPx = footprint * 40.0 * (1.0 + 1.5 * uLite);
           vec2 cell = floor(vWorld.xz * 40.0);
           float pick = hash21(cell);
           vec2 inCell = fract(vWorld.xz * 40.0) - 0.5;

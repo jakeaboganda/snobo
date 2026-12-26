@@ -22,7 +22,7 @@ export interface Figure {
   armL: number; armR: number;
   /** Snowboarders: +1 left foot forward. Everyone else: side of the pole plant. */
   side: number;
-  /** Pole plant 0..1, half angle of a snowplough, height off the snow. */
+  /** Time left of a pole plant 1..0, half angle of a snowplough, height off the snow. */
   pole: number; wedge: number; lift: number;
   /** Bent over at the waist, as people do who do not trust their edges. */
   stoop: number;
@@ -36,11 +36,25 @@ const THIGH = 0.44; const SHIN = 0.44; const UPPER = 0.29; const FORE = 0.27; co
 /** Ankle above the base of the board or ski. */
 const ANKLE = 0.128;
 const STANCE = 0.26;
+/** Elbows of anybody on their feet stay bent within these angles, radians away from straight. */
+export const ELBOW = { least: (45 * Math.PI) / 180, most: (105 * Math.PI) / 180 };
+const reachAt = (bend: number) => Math.sqrt(UPPER * UPPER + FORE * FORE + 2 * UPPER * FORE * Math.cos(bend));
+const REACH = { most: reachAt(ELBOW.least), least: reachAt(ELBOW.most) };
+/** Half the distance between parallel skis, and between those of a snowplough. */
+const TRACK = 0.14;
+/** Lay-back of the poles: the usual range is 25 to 45 degrees, more only in a deep crouch. */
+const POLE = { least: (28 * Math.PI) / 180, most: (72 * Math.PI) / 180 };
+const PLOUGH = { angle: 0.2094, track: 0.3 };
+/** Snowplough half angle for a skill: twelve degrees for beginners, none once they ski parallel. */
+export const wedgeOf = (skill: number): number => PLOUGH.angle * (1 - ease((skill - 0.25) / 0.08));
+/** Stages of a fall, by act and seconds in it. */
+export type Stage = 'impact_tuck' | 'slide' | 'sit_recover' | 'edge_roll_standup';
+export const stageOf = (act: Act, t: number): Stage | null => (act === 'tumble' ? (t < 0.4 ? 'impact_tuck' : 'slide') : act === 'sit' ? 'sit_recover' : act === 'rise' ? 'edge_roll_standup' : null);
 
 /** What keeps its momentum from one frame to the next: ankles, pelvis, collar, hands, way the chest and head face. */
-const enum K { ankleL, ankleR, pelvis, neck, handL, handR, chest, gaze, toesL, toesR, deck, count }
-export interface Memory { p: V3[]; act: Act | null; since: number; x: number; z: number; swing: V3; swingVel: V3; last: V3; vel: V3 }
-export const memory = (): Memory => ({ p: Array.from({ length: K.count }, () => new V()), act: null, since: 9, x: 0, z: 0, swing: new V(), swingVel: new V(), last: new V(), vel: new V() });
+const enum K { ankleL, ankleR, pelvis, neck, handL, handR, chest, gaze, toesL, toesR, deck, deckL, deckR, elbowL, elbowR, count }
+export interface Memory { p: V3[]; v: V3[]; act: Act | null; since: number; /** How far the head keeps itself plumb rather than in line with the back. */ plumb: number; x: number; z: number; swing: V3; swingVel: V3; last: V3; vel: V3 }
+export const memory = (): Memory => ({ p: Array.from({ length: K.count }, () => new V()), v: Array.from({ length: K.count }, () => new V()), act: null, since: 9, plumb: 0.55, x: 0, z: 0, swing: new V(), swingVel: new V(), last: new V(), vel: new V() });
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 const ease = (t: number) => { const k = clamp(t, 0, 1); return k * k * (3 - 2 * k); };
@@ -54,8 +68,12 @@ export class Poser {
   private readonly pair = (): [V3, V3] => [new V(), new V()];
   private readonly j: Joints = { ankle: this.pair(), knee: this.pair(), hip: this.pair(), shoulder: this.pair(), elbow: this.pair(), hand: this.pair() };
   private readonly toes = this.pair();
+  /** Where each ski presses on the snow, and how far it is tipped on its edge. */
+  private readonly foot = this.pair();
+  private readonly edge = [0, 0];
   private readonly base = new THREE.Matrix4();
   private readonly a = new V(); private readonly b = new V(); private readonly c = new V(); private readonly up = new V(); private readonly right = new V();
+  private readonly along2 = new V(); private readonly fore = new V();
   private readonly n = new V(); private readonly along = new V(); private readonly across = new V();
 
   /**
@@ -67,20 +85,28 @@ export class Poser {
     const { to } = this;
     if (height && near && f.act !== 'chair') this.ground(f, height);
     // Ease from wherever the body was; anything that has jumped starts fresh.
-    if (mem.act === null || Math.hypot(f.x - mem.x, f.z - mem.z) > 4 || dt <= 0 && mem.act !== f.act) { to.forEach((v, i) => mem.p[i].copy(v)); mem.since = 9; mem.swing.set(0, 0, 0); mem.swingVel.set(0, 0, 0); mem.vel.set(0, 0, 0); mem.last.set(f.x, f.y, f.z); }
+    if (mem.act === null || Math.hypot(f.x - mem.x, f.z - mem.z) > 4 || dt <= 0 && mem.act !== f.act) { to.forEach((v, i) => { mem.p[i].copy(v); mem.v[i].set(0, 0, 0); }); mem.since = 9; mem.plumb = f.act === 'tumble' ? 0 : 0.55; mem.swing.set(0, 0, 0); mem.swingVel.set(0, 0, 0); mem.vel.set(0, 0, 0); mem.last.set(f.x, f.y, f.z); }
     else {
       if (mem.act !== f.act) mem.since = 0;
       mem.since += dt;
-      const slow = mem.since < 0.7 ? 0.16 * (1 - mem.since / 0.7) : 0;
+      // Every joint hangs on a critically damped spring. Right after a change of act the springs are soft,
+      // so a rider flows from the tuck into the slide, the sit and back onto the edge.
+      const settled = clamp(mem.since / 0.9, 0, 1);
+      mem.plumb += ((f.act === 'tumble' ? 0 : 0.55) - mem.plumb) * (1 - Math.exp(-dt / 0.2));
       for (let i = 0; i < K.count; i++) {
         // Boots answer to the snow at once, hips a little later, shoulders and hands last.
-        const feet = i <= K.ankleR || i === K.toesL || i === K.toesR || i === K.deck;
-        const tau = slow + (feet ? 0.012 : i === K.pelvis ? 0.04 : i === K.neck ? 0.07 : 0.1);
-        mem.p[i].lerp(to[i], 1 - Math.exp(-dt / tau));
+        const feet = i <= K.ankleR || (i >= K.toesL && i <= K.deckR);
+        const firm = feet ? 130 : i === K.pelvis ? 45 : i === K.neck ? 28 : 20;
+        const w = feet ? 11 + (firm - 11) * settled ** 3 : firm * (0.4 + 0.6 * settled);
+        const p = mem.p[i]; const v = mem.v[i]; const e = Math.exp(-w * dt);
+        const d = this.a.subVectors(p, to[i]);
+        const m = this.b.copy(v).addScaledVector(d, w).multiplyScalar(dt);
+        v.addScaledVector(m, -w).multiplyScalar(e);
+        p.copy(to[i]).addScaledVector(d.add(m), e);
       }
     }
     mem.act = f.act; mem.x = f.x; mem.z = f.z;
-    this.build(f, mem.p);
+    this.build(f, mem.p, mem.plumb);
     if (near && dt > 0) this.swing(f, mem, dt, sway); else sway.set(0, 0, 0);
   }
 
@@ -94,7 +120,13 @@ export class Poser {
     n.set(-tr, 1, tp).normalize(); // positive pitch rises ahead, positive roll to the right
     along.set(0, tp, -1).normalize();
     right.crossVectors(along, n).normalize();
-    to[K.deck].copy(n).applyAxisAngle(along, f.act === 'ride' ? f.lean * (f.ski ? 1 : 1.08) : 0);
+    const edge = f.act === 'ride' ? f.lean * (f.ski ? 1 : 1.08) : !f.ski && f.act === 'sit' ? -s * 0.4 : !f.ski && f.act === 'rise' ? -s * 0.4 * (1 - ease((f.phase - 0.35) / 0.6)) : 0;
+    to[K.deck].copy(n).applyAxisAngle(along, edge);
+    // A snowplough stands on both inside edges.
+    const wedge = f.act === 'ride' ? f.wedge : 0;
+    this.edge[0] = edge + wedge * 0.9; this.edge[1] = edge - wedge * 0.9;
+    to[K.deckL].copy(n).applyAxisAngle(along, f.ski ? this.edge[0] : edge); to[K.deckR].copy(n).applyAxisAngle(along, f.ski ? this.edge[1] : edge);
+    to[K.elbowL].set(0, 0, 0); to[K.elbowR].set(0, 0, 0);
     // People stand between square to the slope and plumb.
     up.copy(n).lerp(UP, f.ski ? 0.55 : 0.6).normalize();
     const chest = to[K.chest]; const gaze = to[K.gaze];
@@ -111,22 +143,40 @@ export class Poser {
       to[K.neck].copy(to[K.pelvis]).addScaledVector(trunk, SPINE);
       return facing;
     };
-    /** Arms: `v` is height, 0 hanging .. 1 level. */
-    const arm = (k: K, sign: number, v: number, facing: number, front: number) => {
-      const e = -1.35 + 1.35 * clamp(v, -0.2, 1.35);
-      const out = dir(this.a, facing + (sign * Math.PI) / 2);
-      const ahead = dir(this.b, facing);
-      const reach = 0.5 - 0.05 * clamp(v, 0, 1);
-      to[k].copy(to[K.neck]).addScaledVector(out, sign ? 0.17 + Math.cos(e) * reach * (1 - front * 0.6) : 0)
-        .addScaledVector(ahead, 0.06 + reach * front * (0.5 + 0.5 * Math.cos(e))).addScaledVector(up, -0.06 + Math.sin(e) * reach * (1 - 0.25 * front));
-      // A dropped inside hand trails out over the snow.
-      if (v < 0) to[k].addScaledVector(up, v * 0.18).addScaledVector(out, -v * 0.14);
+    /**
+     * Arms, from the shoulder out: the upper arm hangs a little away from the body, the elbow is always bent,
+     * and the forearm points forward. `v` is how high they are held: 0.3 at ease, over 1 flailing, below 0
+     * reaching for the snow.
+     */
+    const arm = (i: 0 | 1, v: number, facing: number) => {
+      const sign = i ? 1 : -1;
+      const deg = Math.PI / 180;
+      const wild = ease((v - 0.75) / 0.6); const low = ease(-v / 0.8); const held = clamp((v - 0.3) / 0.3, -0.5, 1);
+      const lead = !f.ski && (i === 0) === s > 0;
+      const away = (f.ski ? 20 + 8 * held : (lead ? 38 : 30) + 8 * held) * deg * (f.act === 'ride' || f.ski ? 1 : 0.45) + wild * 0.75 - low * 0.12;
+      const swing = (f.ski ? 13 : 8) * deg;
+      const bend = clamp((f.ski ? 90 : lead ? 52 : 66) * deg - wild * (f.ski ? 0.6 : 0.1) - low * (f.ski ? 0.5 : 0.22), ELBOW.least, ELBOW.most);
+      const out = dir(this.a, facing + sign * (Math.PI / 2)); const ahead = dir(this.b, facing);
+      const spine = this.across.subVectors(to[K.neck], to[K.pelvis]).normalize();
+      const hang = this.c.copy(up).lerp(spine, 0.5).normalize();
+      const upper = this.along2.copy(hang).multiplyScalar(-Math.cos(away) * Math.cos(swing)).addScaledVector(out, Math.sin(away)).addScaledVector(ahead, Math.sin(swing) * Math.cos(away)).normalize();
+      const fore = this.fore.set(0, 0, 0);
+      if (f.ski) fore.addScaledVector(ahead, 1).addScaledVector(out, -0.26 + 0.5 * wild).addScaledVector(hang, 0.1 + 0.6 * wild - 0.5 * low);
+      else fore.addScaledVector(ahead, (lead ? 0.75 : 0.95) - 0.5 * low).addScaledVector(out, (lead ? 0.5 : 0.1) + 0.5 * low).addScaledVector(hang, 0.2 + 0.7 * wild - 0.5 * low);
+      // Turn the forearm away from the upper arm by exactly the bend.
+      fore.addScaledVector(upper, -fore.dot(upper)).normalize().multiplyScalar(Math.sin(bend)).addScaledVector(upper, Math.cos(bend));
+      to[K.elbowL + i].copy(upper);
+      const right = this.c.crossVectors(chest, spine).normalize();
+      to[K.handL + i].copy(to[K.neck]).addScaledVector(right, sign * 0.18).addScaledVector(spine, -0.045).addScaledVector(upper, UPPER).addScaledVector(fore, FORE);
     };
-    const feet = (spread: number, stagger: number) => {
+    const feet = (spread: number, lead: number) => {
       if (f.ski) {
-        put(K.ankleL, -spread, 0, -stagger); put(K.ankleR, spread, 0, stagger);
-        to[K.ankleL].addScaledVector(n, ANKLE); to[K.ankleR].addScaledVector(n, ANKLE);
-        dir(to[K.toesL], f.wedge); dir(to[K.toesR], -f.wedge);
+        dir(to[K.toesL], wedge); dir(to[K.toesR], -wedge);
+        for (const i of [0, 1] as const) {
+          const sign = i ? 1 : -1;
+          this.foot[i].set(0, 0, 0).addScaledVector(right, sign * spread).addScaledVector(along, (sign * lead) / 2);
+          to[K.ankleL + i].copy(this.foot[i]).addScaledVector(to[K.deckL + i], ANKLE).addScaledVector(n, 0.034 * Math.abs(Math.sin(this.edge[i])));
+        }
       } else {
         to[K.ankleL].copy(to[K.deck]).multiplyScalar(ANKLE).addScaledVector(along, s * STANCE);
         to[K.ankleR].copy(to[K.deck]).multiplyScalar(ANKLE).addScaledVector(along, -s * STANCE);
@@ -151,7 +201,7 @@ export class Poser {
       const w = Math.sin(t);
       feet(0.13, 0.02);
       stood(0.95, 0.02 * Math.sin(t * 0.3), 0.04, 0);
-      arm(K.handL, -1, 0.05, 0, 0.2);
+      arm(0, 0.1, 0);
       put(K.handR, 0.46 + 0.06 * w, 1.52 + 0.16 * w, 0.24 - 0.12 * w);
       dir(gaze, 0.35 * Math.sin(t * 0.37));
       return;
@@ -166,7 +216,10 @@ export class Poser {
       const hipH = ANKLE + (THIGH + SHIN) * (0.97 - 0.36 * knee);
       let facing: number;
       if (f.ski) {
-        feet(still ? 0.13 : 0.11 + 0.05 * knee + f.wedge * 0.34, still ? 0 : clamp(f.lean, -1, 1) * 0.09);
+        // Parallel skis: the inside one slides ahead as they tip over, never closer together than the boots.
+        const tilt = Math.abs(f.lean);
+        const plough = wedge / PLOUGH.angle;
+        feet(still ? TRACK : TRACK + 0.05 * knee * (1 - plough) + (PLOUGH.track - TRACK) * plough, still ? 0 : Math.sign(f.lean) * ease(tilt / 0.3) * (0.15 + 0.13 * Math.min(1, tilt)) * (1 - plough));
         facing = stood(hipH, f.lean, 0.2 + 0.42 * knee + 0.6 * f.stoop, clamp(f.twist, -0.9, 0.9), 0, -0.05 - 0.1 * knee);
       } else {
         feet(0, 0);
@@ -183,10 +236,10 @@ export class Poser {
         for (const [k, sign] of [[K.handL, -1], [K.handR, 1]] as const) to[k].copy(to[K.pelvis]).addScaledVector(chest, 0.17).addScaledVector(dir(this.a, facing + Math.PI / 2), sign * 0.14).addScaledVector(up, -0.16 + 0.12 * beat * sign);
         dir(gaze, facing).addScaledVector(up, -0.7 * over).normalize();
       } else {
-        const front = f.ski ? 0.95 : 0.3;
-        const [l, r] = still ? [0.1, 0.1] : [f.armL, f.armR];
-        arm(K.handL, -1, l, facing, front); arm(K.handR, 1, r, facing, front);
-        if (f.ski && f.pole > 0) to[s > 0 ? K.handR : K.handL].addScaledVector(along, 0.2 * f.pole).addScaledVector(up, 0.09 * f.pole);
+        const [l, r] = still ? [0.2, 0.2] : [f.armL, f.armR];
+        arm(0, l, facing); arm(1, r, facing);
+        // The planting hand reaches a little forward; the other stays where it is.
+        if (f.ski && f.pole > 0) { const plant = Math.sin(Math.PI * clamp(f.pole, 0, 1)); to[s > 0 ? K.handR : K.handL].addScaledVector(along, 0.09 * plant).addScaledVector(up, 0.03 * plant); }
         const free = f.ski ? 0 : s * 0.3;
         dir(gaze, still ? facing * 0.5 + 0.6 * Math.sin(t * 0.6 + f.hue * 20) : facing + clamp(free + f.look - facing, -1.35, 1.35)).addScaledVector(up, -0.12).normalize();
       }
@@ -194,10 +247,15 @@ export class Poser {
     if (seated > 0) {
       // In the snow, facing across the board, legs stretched downhill, catching breath.
       const keep = 1 - seated;
-      if (f.act === 'sit') feet(0.13, 0);
+      if (f.act === 'sit') feet(TRACK, 0);
       const face = s;
       const mix = (k: K, x: number, h: number, ahead: number) => { const v = this.c.set(0, 0, 0).addScaledVector(right, x * face).addScaledVector(n, h).addScaledVector(along, ahead); to[k].lerp(v, f.act === 'sit' ? 1 : 1 - keep); };
-      if (f.ski) { mix(K.ankleL, -0.04, ANKLE, 0.13 * face); mix(K.ankleR, 0.0, ANKLE, -0.15 * face); }
+      // Skis stay side by side across the hill, the lower one a boot ahead.
+      if (f.ski) for (const i of [0, 1] as const) {
+        const sign = i ? 1 : -1;
+        const v = this.foot[i].set(0, 0, 0).addScaledVector(right, -0.1 * face + sign * 0.1).addScaledVector(along, 0.06 * sign * face);
+        to[K.ankleL + i].lerp(this.c.copy(v).addScaledVector(n, ANKLE), f.act === 'sit' ? 1 : seated);
+      }
       mix(K.pelvis, -0.6, 0.15, 0);
       mix(K.neck, -0.7 + 0.02 * breath, 0.63 + 0.015 * breath, 0);
       // Settling in, then pushing off the snow behind with both hands.
@@ -215,7 +273,9 @@ export class Poser {
     const { to, n, along, right } = this;
     const { t } = f;
     const down = ease(t / 0.38);
-    const wild = Math.exp(-t * 0.95);
+    // First curl up around the hit, then slide with the limbs coming loose.
+    const tuck = ease(t / 0.12) * (1 - ease((t - 0.25) / 0.35));
+    const wild = Math.exp(-t * 0.95) * (1 - 0.8 * tuck);
     // Two turns about the length of the body, slowing to a stop face up.
     const spin = 4 * Math.PI * (1 - Math.exp(-t * 1.5)) * s;
     const h = this.a.copy(right).multiplyScalar(-s * 0.8).addScaledVector(along, 0.6).normalize(); // pelvis to head
@@ -228,7 +288,7 @@ export class Poser {
     to[K.chest].copy(lie);
     to[K.gaze].copy(lie).addScaledVector(h, 0.3 * wild * Math.sin(t * 11)).normalize();
     const kick = (o: number) => Math.sin(t * 9 + o) * wild;
-    const limb = (k: K, from: V3, out: number, far: number, front: number) => { to[k].copy(from).addScaledVector(h, far).addScaledVector(side, out).addScaledVector(lie, front); const under = to[k].dot(n); if (under < 0.07) to[k].addScaledVector(n, 0.07 - under); };
+    const limb = (k: K, from: V3, out: number, far: number, front: number) => { far *= 1 - 0.38 * tuck; front += 0.2 * tuck; out *= 1 - 0.35 * tuck; to[k].copy(from).addScaledVector(h, far).addScaledVector(side, out).addScaledVector(lie, front); const under = to[k].dot(n); if (under < 0.07) to[k].addScaledVector(n, 0.07 - under); };
     if (f.ski) {
       limb(K.ankleL, to[K.pelvis], -0.2 - 0.18 * kick(0), -0.72, 0.12 + 0.35 * kick(1)); limb(K.ankleR, to[K.pelvis], 0.2 + 0.18 * kick(2), -0.7, 0.12 + 0.35 * kick(3));
       to[K.toesL].copy(lie).addScaledVector(side, -0.5 + 0.4 * kick(1)).normalize(); to[K.toesR].copy(lie).addScaledVector(side, 0.5 + 0.4 * kick(3)).normalize();
@@ -239,20 +299,34 @@ export class Poser {
       limb(K.ankleL, to[K.pelvis], -STANCE, -0.68 + swing * 0.3, mid + swing * 0.3); limb(K.ankleR, to[K.pelvis], STANCE, -0.68 - swing * 0.3, mid - swing * 0.3);
       to[K.toesL].copy(lie).addScaledVector(h, -0.25).normalize(); to[K.toesR].copy(to[K.toesL]);
     }
-    to[K.deck].copy(h).addScaledVector(lie, 0.25).normalize();
+    to[K.deck].copy(h).addScaledVector(lie, 0.25).normalize(); to[K.deckL].copy(to[K.deck]); to[K.deckR].copy(to[K.deck]);
+    to[K.elbowL].set(0, 0, 0); to[K.elbowR].set(0, 0, 0);
     limb(K.handL, to[K.neck], -0.42 - 0.1 * kick(4), 0.12 + 0.34 * kick(5), 0.1 + 0.3 * kick(6)); limb(K.handR, to[K.neck], 0.42 + 0.1 * kick(7), 0.12 + 0.34 * kick(8), 0.1 + 0.3 * kick(9));
   }
 
-  /** Stand each boot on the snow drawn under it. */
+  /** Lay each ski, or the board, on the snow drawn under it. */
   private ground(f: Figure, height: (x: number, z: number) => number): void {
     if (f.act === 'tumble' || f.act === 'stand' || f.lift > 0.02) return;
     const { to, n } = this;
     const c = Math.cos(f.yaw); const sn = Math.sin(f.yaw);
-    const h = [K.ankleL, K.ankleR].map((k) => {
-      const v = to[k];
-      return clamp(height(f.x + v.x * c - v.z * sn, f.z + v.x * sn + v.z * c) - f.y - (v.y - ANKLE - (n.y - 1) * 0.1), -0.22, 0.3);
-    });
-    if (f.ski) { to[K.ankleL].y += h[0]; to[K.ankleR].y += h[1]; } else { const m = (h[0] + h[1]) / 2; to[K.ankleL].y += m; to[K.ankleR].y += m; }
+    const snow = (x: number, z: number) => height(f.x + x * c - z * sn, f.z + x * sn + z * c) - f.y;
+    const h = [0, 0];
+    if (f.ski) for (const i of [0, 1] as const) {
+      // Height under the tip, the boot and the tail, and to either side: this ski's own pitch and roll.
+      const at = this.foot[i]; const toes = to[K.toesL + i];
+      const l = Math.hypot(toes.x, toes.z) || 1; const tx = toes.x / l; const tz = toes.z / l;
+      const fore = snow(at.x + tx * 0.5, at.z + tz * 0.5); const aft = snow(at.x - tx * 0.5, at.z - tz * 0.5);
+      const pitch = fore - aft;
+      const roll = (snow(at.x - tz * 0.12, at.z + tx * 0.12) - snow(at.x + tz * 0.12, at.z - tx * 0.12)) / 0.24;
+      const y = Math.max(snow(at.x, at.z), (fore + aft) / 2);
+      h[i] = clamp(y - at.y, -0.25, 0.35);
+      toes.set(tx, pitch, tz).normalize();
+      const deck = to[K.deckL + i].set(-pitch * tx + roll * tz, 1, -pitch * tz - roll * tx).normalize().applyAxisAngle(toes, this.edge[i]);
+      to[K.ankleL + i].set(at.x, at.y + h[i], at.z).addScaledVector(deck, ANKLE).y += 0.034 * Math.abs(Math.sin(this.edge[i]));
+    } else {
+      for (const i of [0, 1]) { const v = to[K.ankleL + i]; h[i] = clamp(snow(v.x, v.z) - (v.y - ANKLE - (n.y - 1) * 0.1), -0.22, 0.3); }
+      const m = (h[0] + h[1]) / 2; to[K.ankleL].y += m; to[K.ankleR].y += m;
+    }
     // Legs take up most of it; the hips follow the mean.
     const mean = (h[0] + h[1]) * 0.3;
     for (const k of [K.pelvis, K.neck, K.handL, K.handR]) to[k].y += mean;
@@ -271,7 +345,7 @@ export class Poser {
     out.normalize().multiplyScalar(Math.sqrt(Math.max(0, l1 * l1 - k * k))).addScaledVector(d, k).add(a);
   }
 
-  private build(f: Figure, p: V3[]): void {
+  private build(f: Figure, p: V3[], plumb: number): void {
     const { j, toes, bones, base, a, b, c } = this;
     base.makeRotationY(-f.yaw).setPosition(f.x, f.y + f.lift, f.z);
     const chest = a.copy(p[K.chest]).normalize();
@@ -282,8 +356,8 @@ export class Poser {
     const fit = clamp(long, SPINE * 0.9, SPINE * 1.03) - long;
     for (const k of [K.neck, K.handL, K.handR]) p[k].addScaledVector(spine, fit);
     const shoulders = this.across.crossVectors(chest, spine).normalize(); // wearer's right
-    j.shoulder[0].copy(p[K.neck]).addScaledVector(shoulders, -0.18).addScaledVector(spine, -0.03);
-    j.shoulder[1].copy(p[K.neck]).addScaledVector(shoulders, 0.18).addScaledVector(spine, -0.03);
+    j.shoulder[0].copy(p[K.neck]).addScaledVector(shoulders, -0.18).addScaledVector(spine, -0.045);
+    j.shoulder[1].copy(p[K.neck]).addScaledVector(shoulders, 0.18).addScaledVector(spine, -0.045);
     // Hips turn half way from the feet to the shoulders.
     const hips = this.n.subVectors(p[K.ankleR], p[K.ankleL]).normalize().add(shoulders);
     if (hips.lengthSq() < 0.05) hips.copy(shoulders);
@@ -295,9 +369,15 @@ export class Poser {
       j.hip[i].copy(p[K.pelvis]).addScaledVector(hips, sign * 0.09);
       j.ankle[i].copy(p[i ? K.ankleR : K.ankleL]);
       j.hand[i].copy(p[i ? K.handR : K.handL]);
+      if (f.act === 'ride' || f.act === 'rest') {
+        // However the springs swing, nobody on their feet locks an elbow.
+        const d = this.right.subVectors(j.hand[i], j.shoulder[i]); const l = d.length() || 1e-4;
+        j.hand[i].copy(j.shoulder[i]).addScaledVector(d, clamp(l, REACH.least, REACH.most) / l);
+      }
       // If a leg cannot reach, the boot stays put and the hip comes down to it.
-      Poser.bend(j.ankle[i], j.hip[i], SHIN, THIGH, pole.copy(toes[i]).addScaledVector(chest, 0.35), j.knee[i], this.right);
-      Poser.bend(j.shoulder[i], j.hand[i], UPPER, FORE, pole.copy(shoulders).multiplyScalar(sign * 0.6).addScaledVector(spine, -0.75).addScaledVector(chest, -0.35), j.elbow[i], this.right);
+      Poser.bend(j.ankle[i], j.hip[i], SHIN, THIGH, pole.copy(toes[i]).addScaledVector(chest, 0.35).addScaledVector(hips, -sign * f.wedge * 1.4), j.knee[i], this.right);
+      const hint = p[K.elbowL + i]; const rest = 1 - Math.min(1, hint.length());
+      Poser.bend(j.shoulder[i], j.hand[i], UPPER, FORE, pole.copy(hint).addScaledVector(shoulders, sign * 0.6 * rest).addScaledVector(spine, -0.75 * rest).addScaledVector(chest, -0.35 * rest), j.elbow[i], this.right);
     }
     clothe(j, toes, 1, bones);
 
@@ -307,19 +387,24 @@ export class Poser {
       bones[bone].makeBasis(X, Y, Z).setPosition(at);
     };
     // The head sits on the spine but keeps itself more upright than the trunk.
-    const neckUp = c.copy(spine).lerp(UP, f.act === 'tumble' ? 0 : 0.55).normalize();
+    const neckUp = c.copy(spine).lerp(UP, plumb).normalize();
     rigid(RIG.head, p[K.gaze], neckUp, pole.copy(p[K.neck]).addScaledVector(neckUp, 0.2).addScaledVector(p[K.gaze], 0.025));
     const deck = c.copy(p[K.deck]).normalize();
     for (let i = 0; i < 2; i++) {
-      const up = f.ski || f.act === 'tumble' || f.act === 'chair' ? pole.subVectors(j.knee[i], j.ankle[i]).normalize().lerp(deck, 0.8).normalize() : deck;
+      const own = f.ski ? pole.copy(p[K.deckL + i]).normalize() : deck;
+      const up = f.act === 'tumble' || f.act === 'chair' ? pole.subVectors(j.knee[i], j.ankle[i]).normalize().lerp(deck, 0.8).normalize() : own;
       rigid(RIG.boot + i, toes[i], up, j.ankle[i]);
       // Skis run along the toes, nose at -z; the base lies under the sole.
       const e = bones[RIG.boot + i].elements;
       bones[RIG.ski + i].set(e[8], e[4], -e[0], j.ankle[i].x - e[4] * ANKLE, e[9], e[5], -e[1], j.ankle[i].y - e[5] * ANKLE, e[10], e[6], -e[2], j.ankle[i].z - e[6] * ANKLE, 0, 0, 0, 1);
-      // Pole from the hand: trailing behind, swung forward and stood up for the plant.
-      const plant = (i ? 1 : -1) === (f.side < 0 ? -1 : 1) ? f.pole : 0;
+      // The pole trails from the glove, 25 to 45 degrees back from plumb, flatter only when the hands are so low
+      // that it would stick in the snow. For the plant the wrist flicks its tip forward.
+      const plant = (i ? 1 : -1) === (f.side < 0 ? -1 : 1) ? Math.sin(Math.PI * clamp(f.pole, 0, 1)) : 0;
       const loose = f.act === 'tumble' ? 1 : 0;
-      const swing = this.up.copy(p[K.chest]).normalize().multiplyScalar(0.72 * (1 - plant) - 0.15 * plant).addScaledVector(UP, 0.85 - 0.5 * loose).addScaledVector(shoulders, (i ? -1 : 1) * 0.12).normalize();
+      const above = clamp((j.hand[i].y - (j.ankle[0].y + j.ankle[1].y) / 2 + ANKLE - 0.05) / 1.05, 0.2, 1);
+      const back = clamp(Math.acos(above), POLE.least, POLE.most) * (1 - plant) - 0.2 * plant;
+      const ahead = this.along.copy(p[K.chest]).setY(0).normalize().add(this.n.set(0, 0, -0.8)).normalize();
+      const swing = this.up.copy(UP).multiplyScalar(Math.cos(back) - 0.5 * loose).addScaledVector(ahead, Math.sin(back)).addScaledVector(shoulders, (i ? -1 : 1) * 0.1).normalize();
       const Z = this.right.crossVectors(p[K.chest], swing).normalize(); const X = this.n.crossVectors(swing, Z);
       bones[RIG.pole + i].makeBasis(X, swing, Z).setPosition(j.hand[i]);
     }

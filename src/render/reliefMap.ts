@@ -269,17 +269,17 @@ export const FAR_RELIEF_GLSL = `
       float deep = 0.35 + 0.65 * steep;
       float crest = vnoise(p * 0.5 + vec2(3.0, 60.0));
       float pocket = vnoise(p * 0.3 + vec2(0.0, 90.0));
-      h += deep * 0.3 * smoothstep(0.3, 0.8, crest);
+      h += deep * 0.42 * smoothstep(0.3, 0.8, crest);
       crud = max(crud, deep * (0.3 + 0.6 * pocket));
       ice = max(ice, 0.6 * smoothstep(0.72, 0.88, crest) * (1.0 - pocket));
     }
     h *= 1.0 - 0.85 * ice; crud *= 1.0 - ice;
     if (isMogul) {
-      float where = steep * max(smoothstep(0.45, 0.75, abs(d) / m.y), smoothstep(20.0, 26.0, m.z));
+      float where = steep * max(smoothstep(0.3, 0.6, abs(d) / m.y), smoothstep(18.0, 24.0, m.z));
       vec2 w = p + 2.2 * (vec2(vnoise(p * 0.17 + vec2(0.0, 11.0)), vnoise(p * 0.17 + vec2(23.0, 0.0))) - 0.5);
       vec2 a = mod(w, 3.8) * 1.653470;
       float bump = 0.5 + 0.5 * cos(a.x) * cos(a.y);
-      h += where * (0.35 + 0.35 * vnoise(p * 0.11 + vec2(0.0, 31.0))) * bump * bump;
+      h += where * (0.4 + 0.25 * vnoise(p * 0.11 + vec2(0.0, 31.0))) * bump * bump * (3.0 - 2.0 * bump);
       ice = max(ice, 0.75 * where * (1.0 - smoothstep(0.1, 0.4, bump)));
       crud = max(crud * (1.0 - where), 0.5 * where * smoothstep(0.5, 0.9, bump));
     }

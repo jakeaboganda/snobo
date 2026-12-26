@@ -18,8 +18,16 @@ pub const SIT: i32 = 4
 pub const DUST: i32 = 5
 pub const RISE: i32 = 6
 
-const STREAM_UP: f64 = 150.0
-const STREAM_DOWN: f64 = 260.0
+/// Newcomers never appear within this stretch around the player, metres up and down the run.
+const HIDDEN_UP: f64 = 90.0
+const HIDDEN_DOWN: f64 = 320.0
+/// Metres between anybody arriving and everyone else: the wish, and the least when it is crowded.
+const WISH: f64 = 12.0
+const LEAST: f64 = 8.0
+/// Nobody sits this close below a crest.
+const BLIND: f64 = 25.0
+/// Skis point the way they go; boards can be thrown sideways. Degrees.
+const SKI_SLIP: f64 = 8.0
 const LOOK: u64 = 6
 /// Ticks between touches of the snow.
 const FEEL: u64 = 4
@@ -148,8 +156,9 @@ pub fn Traffic.reset(mut f: Traffic, w: World, seed: i32, count: u64, player: Su
     f.rng = seed.to_u32()
     f.tick = 0
     f.agents.clear()
-    // Pairs at the side of the run first, then everyone else spread evenly over the skill scale.
-    let sitting = 2 * (((SITTING * count.to_f64()) / 2.0 + 0.5).floor()).to_u64()
+    // Those sitting at the side first, then everyone else spread evenly over the skill scale.
+    let sitting = (SITTING * count.to_f64() + 0.5).floor().to_u64()
+    let offset = f.random()
     let riding = count - sitting
     for id in 0..count {
         let u: f64 = if id < sitting { 0.1 + 0.5 * f.random() } else { ((id - sitting).to_f64() + f.random()) / riding.to_f64() }
@@ -161,13 +170,15 @@ pub fn Traffic.reset(mut f: Traffic, w: World, seed: i32, count: u64, player: Su
         a.mass = f.between(52.0, 88.0)
         a.react = 0.2 + 0.15 * f.random()
         f.agents.push(a)
-        f.spawn(w, id, player, true)
+        f.spawn(w, id, player, offset)
     }
     f.refile_all()
 }
 
-/// Bring a rider into the streaming window, out of the player's way.
-fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, initial: bool) {
+/// Put a rider somewhere on the run with room around them. At the start (`offset` 0..1) people are spread
+/// over its whole length; later (`offset` -1) they arrive where the player cannot see it.
+fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, offset: f64) {
+    let initial = offset >= 0.0
     let a = f.agents[i]
     a.target = by_skill(SPEEDS, a.skill) * f.between(0.92, 1.08)
     a.swing = by_skill(if a.ski { SKI_SWING } else { BOARD_SWING }, a.skill) * f.between(0.92, 1.05)
@@ -196,54 +207,32 @@ fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, initial: boo
     a.last = Stroke {}
     a.pass = Pass {}
     a.side = if f.random() < 0.5 { -1.0 } else { 1.0 }
-    let lo = fmax(f.from, player.s - STREAM_UP)
-    let hi = fmin(f.to - 25.0, player.s + STREAM_DOWN)
-    // Fast riders mostly come from behind; everyone slower waits further down.
-    let behind: f64 = if a.skill > 0.8 { 0.6 } else { 0.12 }
-    let odd = a.id % 2 == 1
-    for tries in 0u64..12 {
-        let s: f64 = 0.0
-        if initial { s = lo + f.random() * (hi - lo) }
-        else if f.random() < behind { s = player.s - 85.0 - f.random() * 60.0 }
-        else { s = player.s + 130.0 + f.random() * 125.0 }
-        if s < f.from || s > hi { s = if s < f.from { player.s + 130.0 + f.random() * 125.0 } else { player.s - 85.0 - f.random() * 60.0 } }
-        s = clamp(s, fmax(f.from, lo), fmax(f.from + 1.0, hi))
-        let d = (f.random() * 2.0 - 1.0) * (w.piste.width_at(s) - 4.0)
+    let long = f.to - 30.0 - f.from
+    let best = -NOWHERE
+    for tries in 0u64..24 {
+        // Steps of the golden ratio cover the run evenly whatever the number of people.
+        let even = a.id.to_f64() * 0.6180339887498949 + offset
+        let s = f.from + (if initial && tries == 0 { even - even.floor() } else { f.random() }) * long
+        let width = w.piste.width_at(s)
+        let d = (f.random() * 2.0 - 1.0) * (width - 4.0)
+        let room = NOWHERE
         if a.kind == SITTER {
-            let paired = odd && a.id > 0 && f.agents[a.id - 1].kind == SITTER && (f.agents[a.id - 1].s - player.s).abs() > 20.0
-            let hidden: u64 = 0
-            for k in 0..f.crests.len() { if f.crests[k] + 10.0 > lo && f.crests[k] + 10.0 < hi { hidden += 1 } }
-            if paired {
-                let mate = f.agents[a.id - 1]
-                s = mate.s + 0.7 * f.random()
-                d = mate.d + (if mate.d > 0.0 { -1.5 } else { 1.5 })
-            } else {
-                // A third of the groups stop where they cannot be seen from above.
-                let blind = false
-                if hidden > 0 { blind = f.random() < 0.34 }
-                if blind {
-                    let pick = (f.random() * hidden.to_f64()).to_u64()
-                    let seen: u64 = 0
-                    for k in 0..f.crests.len() {
-                        if f.crests[k] + 10.0 > lo && f.crests[k] + 10.0 < hi {
-                            if seen == pick { s = f.crests[k] + 7.0 }
-                            seen += 1
-                        }
-                    }
-                    s += 5.0 * f.random()
-                    d *= 0.7
-                } else { d = (if d < 0.0 { -1.0 } else { 1.0 }) * (w.piste.width_at(s) - 1.8 - f.random()) }
-            }
+            d = (if d < 0.0 { -1.0 } else { 1.0 }) * width * (0.75 + 0.13 * f.random())
+            // Not on the narrow paths to the lifts, nor where those above see them too late.
+            if width < 0.8 * w.piste.half { room = -1000.0 }
+            for k in 0..f.crests.len() { if s > f.crests[k] - 3.0 && s < f.crests[k] + BLIND { room = -1000.0 } }
         }
-        let berth: f64 = if a.kind == SITTER { 1.0 } else { 4.0 }
-        let crowded = false
-        for k in 0..f.agents.len() {
-            if k != i && (f.agents[k].s - s).abs() < 5.0 && (f.agents[k].d - d).abs() < berth { crowded = true; break }
+        let ds = s - player.s
+        if if initial { ds.abs() < 28.0 } else { ds > -HIDDEN_UP && ds < HIDDEN_DOWN } { room = fmin(room, -500.0) }
+        let gap = NOWHERE
+        for k in 0..f.agents.len() { if k != i { gap = fmin(gap, hyp(f.agents[k].s - s, f.agents[k].d - d)) } }
+        room = fmin(room, 0.0) + fmin(gap, WISH)
+        if room > best {
+            best = room
+            a.s = s
+            a.d = d
         }
-        if tries < 11 && (crowded || (s - player.s).abs() < (if initial { 28.0 } else { 70.0 })) { continue }
-        a.s = s
-        a.d = d
-        break
+        if room >= WISH - ((WISH - LEAST) * tries.to_f64()) / 23.0 { break }
     }
     a.speed = a.target
     a.rel = 0.0
@@ -287,9 +276,9 @@ pub fn Traffic.step(mut f: Traffic, w: World, player: Subject) {
     let fade_idle = exp(-DT / 0.25)
     for i in 0..f.agents.len() {
         let ds = f.agents[i].s - player.s
-        // Riders waiting at the bottom stay until the player has gone back up.
-        if ds > STREAM_DOWN + 15.0 || ds < -STREAM_UP - 15.0 || (f.agents[i].s > f.to - 1.0 && f.agents[i].act != REST) {
-            f.spawn(w, i, player, false)
+        // Whoever has stopped at the bottom takes the lift after a moment and comes down again.
+        if f.agents[i].act == REST && f.agents[i].until > 100000000.0 && f.agents[i].t > 8.0 && ds.abs() > 25.0 {
+            f.spawn(w, i, player, -1.0)
             f.refile(i)
         }
         let a = f.agents[i]
@@ -413,10 +402,11 @@ fn Traffic.turns(mut f: Traffic, w: World, mut a: Agent, ease_lean: f64, fade_le
         swing = fmin(swing, 0.95)
         if a.avoid.t <= 0.0 { a.avoid = Avoid {} }
     }
-    // Out of breath: stop on the feet for a moment, between turns.
-    if a.stamina < 0.15 && !a.avoid.on && a.hold > 0.6 { become(mut a, REST, 4.0 + 6.0 * f.random()); return }
+    // Out of breath: work over to the nearer edge and stop on the feet there, between turns.
+    let tired = a.stamina < 0.15
+    if tired && !a.avoid.on && a.hold > 0.6 && (a.d.abs() > 0.6 * width || a.stamina < 0.02) { become(mut a, REST, 4.0 + 6.0 * f.random()); return }
     // Come round further on the side of the run they like.
-    if !a.avoid.on { swing *= 1.0 + 0.2 * a.line * a.side }
+    if !a.avoid.on { swing *= 1.0 + (if tired { 0.35 * (if a.d < 0.0 { -1.0 } else { 1.0 }) } else { 0.2 * a.line }) * a.side }
     // Never aim off the groomed snow.
     let soon = a.d + sin(a.rel) * a.speed * 0.9
     if soon.abs() > width && sgn(soon) == a.side && a.side * a.rel > -0.2 { f.change(mut a) }
@@ -429,7 +419,7 @@ fn Traffic.turns(mut f: Traffic, w: World, mut a: Agent, ease_lean: f64, fade_le
     a.lean += (want - a.lean) * ease_lean
     accelerate(mut a, if a.avoid.on && a.avoid.brake { 6.5 } else { 0.0 })
     // Scrubbing speed swings the tails out.
-    let skid = clamp(by_skill(SLIDES, a.skill) + a.scrub * by_skill(TAILS, a.skill), 0.0, 40.0)
+    let skid = clamp(by_skill(SLIDES, a.skill) + a.scrub * by_skill(TAILS, a.skill), 0.0, if a.ski { SKI_SLIP } else { 40.0 })
     a.slip += (skid - a.slip) * fmin(1.0, DT / 0.12)
     a.board = a.rel + a.side * a.slip * 0.0175
 }
@@ -437,7 +427,7 @@ fn Traffic.turns(mut f: Traffic, w: World, mut a: Agent, ease_lean: f64, fade_le
 fn Traffic.change(mut f: Traffic, mut a: Agent) {
     a.side = -a.side
     a.hold = 0.0
-    if a.ski && a.skill > 0.4 { a.pole = 1.0 }
+    if a.ski && a.skill >= 0.4 { a.pole = 1.0 }
     // The moment between two edges is where the unsure catch one.
     if !a.ski && a.skill < 0.5 { if f.random() < 0.03 * (1.0 - a.skill) * (0.3 + a.crud + a.ice) { tip(mut a) } }
 }
@@ -497,7 +487,8 @@ fn Traffic.idle(mut f: Traffic, mut a: Agent, fade: f64) {
         become(mut a, RIDE, 3.0 + 4.0 * f.random())
         a.hold = 0.0
         if a.stamina < 0.3 { a.stamina = 0.6 + 0.4 * f.random() }
-        if !leafing(a) { a.rel = 0.0 }
+        // Set off the way the board or skis already point, and turn down the hill from there.
+        if !leafing(a) { a.rel = clamp(a.board, -1.3, 1.3); a.side = if a.rel > 0.0 { -1.0 } else { 1.0 } }
     }
 }
 
@@ -587,7 +578,8 @@ pub fn Traffic.mark(mut f: Traffic, mut field: Snow, mut data: [f32]) {
         let half: f64 = if falling { 0.45 } else if a.ski { 0.8 } else { 0.58 }
         let ax = (a.tx * c - a.tz * n) * half
         let az = (a.tz * c + a.tx * n) * half
-        let skid: f64 = if falling { 1.0 } else { clamp((a.slip - 6.0) / 14.0, 0.0, 1.0) }
+        // A snowplough scrapes with both edges.
+        let skid: f64 = if falling { 1.0 } else { clamp((a.slip - 6.0) / 14.0, if a.ski && a.skill < 0.28 { 0.6 } else { 0.0 }, 1.0) }
         // Stand on the working edge, a little inside the body.
         let off: f64 = if a.ski { 0.0 } else { clamp(a.lean * 2.0, -1.0, 1.0) * 0.12 }
         let to = Stroke { x: a.x + (-az / half) * off, z: a.z + (ax / half) * off, ax, az, set: true }

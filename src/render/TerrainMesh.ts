@@ -11,6 +11,9 @@ import { createSnowMaterial, type ShadeUniforms } from './snowMaterial.ts';
 
 const NEAR = 2;
 const TILE = 320;
+/** For a headset: how far from the viewer tiles are drawn with every, every second and every fourth vertex, metres. */
+const FULL = 80;
+const HALF = 230;
 
 /** Chunked terrain: 2 m cells along the run, coarser away from it, with skirts hiding LOD seams. */
 export class TerrainMesh {
@@ -22,6 +25,10 @@ export class TerrainMesh {
   private readonly patch: THREE.Mesh;
   private readonly s: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
+
+  private readonly tiles: { mesh: THREE.Mesh; x: number; z: number; w: number; d: number; nx: number; nz: number }[] = [];
+  private batch: { mesh: THREE.BatchedMesh; ids: number[][]; now: number[] } | null = null;
+  private readonly from = new THREE.Vector2(Infinity, 0);
 
   constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGLRenderer) {
     const relief = reliefUniforms();
@@ -61,6 +68,44 @@ export class TerrainMesh {
   focus(renderer: THREE.WebGLRenderer, x: number, z: number): void {
     this.bumps.update(renderer, x, z);
     this.patch.visible = this.bumps.on;
+    if (this.batch && this.from.distanceTo(new THREE.Vector2(x, z)) > 12) this.level(x, z);
+  }
+
+  /**
+   * All tiles as one batch with three levels of detail, for a headset: it draws everything twice and has a
+   * fraction of the power. The flat screen keeps full detail to the horizon.
+   */
+  set lite(on: boolean) {
+    if (on === !!this.batch) return;
+    if (!on) {
+      this.group.remove(this.batch!.mesh);
+      this.batch!.mesh.dispose();
+      this.batch = null;
+      for (const t of this.tiles) this.group.add(t.mesh);
+      return;
+    }
+    const levels = this.tiles.map((t) => [t.mesh.geometry, thinned(t.mesh.geometry, t.nx, t.nz, 2), thinned(t.mesh.geometry, t.nx, t.nz, 4)]);
+    const sum = (f: (g: THREE.BufferGeometry) => number) => levels.flat().reduce((n, g) => n + f(g), 0);
+    const mesh = new THREE.BatchedMesh(this.tiles.length, sum((g) => g.getAttribute('position').count), sum((g) => g.index!.count), this.material);
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false; // each tile is checked on its own
+    const ids = levels.map((l) => l.map((g) => mesh.addGeometry(g)));
+    for (const i of ids) mesh.addInstance(i[2]);
+    for (const l of levels) for (const g of l) g.dispose(); // frees graphics memory; the full tiles come back when needed
+    for (const t of this.tiles) this.group.remove(t.mesh);
+    this.group.add(mesh);
+    this.batch = { mesh, ids, now: ids.map(() => 2) };
+    this.from.set(Infinity, 0);
+  }
+
+  private level(x: number, z: number): void {
+    const { mesh, ids, now } = this.batch!;
+    this.from.set(x, z);
+    this.tiles.forEach((t, i) => {
+      const off = Math.hypot(Math.max(0, t.x - x, x - t.x - t.w), Math.max(0, t.z - z, z - t.z - t.d));
+      const l = off < FULL ? 0 : off < HALF ? 1 : 2;
+      if (l !== now[i]) { mesh.setGeometryIdAt(i, ids[i][l]); now[i] = l; }
+    });
   }
 
   /** The slope has been given another condition. */
@@ -135,6 +180,7 @@ export class TerrainMesh {
     const mesh = new THREE.Mesh(g, this.material);
     mesh.receiveShadow = true;
     mesh.matrixAutoUpdate = false;
+    this.tiles.push({ mesh, x: x0, z: z0, w: nx * cell, d: nz * cell, nx, nz });
     return mesh;
   }
 
@@ -161,12 +207,32 @@ export class TerrainMesh {
   }
 
   dispose(): void {
-    for (const m of this.group.children) (m as THREE.Mesh).geometry.dispose();
+    for (const t of this.tiles) t.mesh.geometry.dispose();
+    this.batch?.mesh.dispose();
+    this.patch.geometry.dispose();
     this.material.dispose();
     (this.patch.material as THREE.Material).dispose();
     this.bumps.dispose();
     this.shade.uShade.value.dispose();
   }
+}
+
+/** The same tile with every `step`th vertex, edges and skirts kept. */
+export function thinned(g: THREE.BufferGeometry, nx: number, nz: number, step: number): THREE.BufferGeometry {
+  // Grid lines run from -1 to n + 1, the outer two being the skirt.
+  const kept = (n: number) => { const l = [-1]; for (let i = 0; i < n; i += step) l.push(i); return [...l, n, n + 1]; };
+  const us = kept(nx); const vs = kept(nz);
+  const pick = vs.flatMap((j) => us.map((i) => (j + 1) * (nx + 3) + i + 1));
+  const out = new THREE.BufferGeometry();
+  for (const [name, a] of Object.entries(g.attributes)) {
+    const size = a.itemSize; const from = a.array; const to = new Float32Array(pick.length * size);
+    pick.forEach((v, k) => { for (let c = 0; c < size; c++) to[k * size + c] = from[v * size + c]; });
+    out.setAttribute(name, new THREE.BufferAttribute(to, size));
+  }
+  const index: number[] = []; const w = us.length;
+  for (let j = 0; j < vs.length - 1; j++) for (let i = 0; i < w - 1; i++) { const a = j * w + i; index.push(a, a + w, a + 1, a + 1, a + w, a + w + 1); }
+  out.setIndex(new THREE.BufferAttribute(new Uint32Array(index), 1));
+  return out;
 }
 
 function touches(o: PisteSpline, x: number, z: number, size: number): boolean {
@@ -223,20 +289,29 @@ export function createBackdrop(m: Mountain): THREE.Mesh {
     }
   }
   const index: number[] = [];
-  for (let r = 0; r < h - 1; r++) {
-    for (let c = 0; c < w - 1; c++) {
-      const x = ox + c * cell;
-      const z = oz + r * cell;
-      if (field.contains(x, z, 160) && field.contains(x + cell, z + cell, 160)) continue;
-      const a = r * w + c;
-      index.push(a, a + w, a + 1, a + 1, a + w, a + w + 1);
+  const quads = (step: number) => {
+    for (let r = 0; r < h - 1; r += step) {
+      for (let c = 0; c < w - 1; c += step) {
+        const right = Math.min(w - 1, c + step); const down = Math.min(h - 1, r + step);
+        const x = ox + c * cell;
+        const z = oz + r * cell;
+        if (field.contains(x, z, 160) && field.contains(ox + right * cell, oz + down * cell, 160)) continue;
+        const a = r * w + c; const b = r * w + right; const d = down * w + c;
+        index.push(a, d, b, b, d, down * w + right);
+      }
     }
-  }
+  };
+  quads(1);
+  const fine = index.length;
+  quads(2);
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('aCover', new THREE.BufferAttribute(cover, 3));
   g.setIndex(index);
+  g.setDrawRange(0, fine);
   g.computeVertexNormals();
+  // The same mountains with a quarter of the triangles, for a headset.
+  g.userData.lite = (on: boolean) => { if (on) g.setDrawRange(fine, Infinity); else g.setDrawRange(0, fine); };
   const mesh = new THREE.Mesh(g, atmospheric(new THREE.MeshLambertMaterial(), 'backdrop', (s) => {
     s.vertexShader = s.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec3 aCover; varying vec3 vCover; varying vec3 vWorld;')

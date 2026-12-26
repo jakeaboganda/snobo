@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
+import basicSsl from '@vitejs/plugin-basic-ssl';
 import type { Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import { bloodVersion, buildWasm, CORE, stale } from './scripts/build-wasm.ts';
@@ -30,10 +32,25 @@ function blood(): Plugin {
   };
 }
 
-export default defineConfig({
+/** Say which address to type into the headset. WebXR needs HTTPS, so the certificate is self-signed. */
+function lanAddress(): Plugin {
+  return {
+    name: 'lan-address',
+    configureServer(server) {
+      server.httpServer?.once('listening', () => setTimeout(() => {
+        const at = server.httpServer!.address();
+        const port = typeof at === 'object' && at ? at.port : 5173;
+        const hosts = Object.entries(networkInterfaces()).flatMap(([name, list]) => (/^(docker|br-|veth|virbr)/.test(name) ? [] : list ?? [])).filter((i) => i.family === 'IPv4' && !i.internal);
+        for (const h of hosts) server.config.logger.info(`  Pico 4 browser: https://${h.address}:${port}/   (accept the certificate warning once)`);
+      }, 50));
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => ({
   define: { __POSE_VERSION__: JSON.stringify(pose.version) },
-  plugins: [blood()],
+  plugins: [blood(), ...(mode === 'vr' ? [basicSsl(), lanAddress()] : [])],
   worker: { format: 'es' },
   build: { target: 'es2022', chunkSizeWarningLimit: 1200 },
   test: { include: ['tests/**/*.test.ts'], environment: 'node' },
-});
+}));

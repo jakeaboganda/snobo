@@ -19,7 +19,7 @@ export interface SimOptions {
   seed: number;
   /** Where a full lift loop begins. */
   begin?: 'corral' | 'top';
-  /** Size of the crowd; left out, it follows the width of the run. */
+  /** Size of the crowd; `DENSITY.normal` when left out. */
   riders?: number;
   /** What the day has done to the snow; left out, it is freshly groomed. */
   slope?: SlopeCondition;

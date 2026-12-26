@@ -6,6 +6,7 @@ import { GATE_AT, WAIT_AT } from '../resort/ResortLoopState.ts';
 import { GAUGE, LOAD_A, RAMP, UNLOAD_A, type Station } from '../resort/stations.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import { atmospheric } from './atmosphere.ts';
+import { bake, moves } from './bake.ts';
 import { STAFF, type Crowd } from './Crowd.ts';
 import { box, signTexture, tint } from './props.ts';
 
@@ -39,6 +40,7 @@ export class LiftScenery {
   private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
   private readonly disposables: { dispose(): void }[] = [this.solid];
   private readonly lines: { line: LiftLine; chairs: THREE.InstancedMesh; bars: THREE.InstancedMesh; wheels: THREE.Mesh[]; flaps: THREE.Object3D[]; staff: Staff[] }[] = [];
+  private readonly boards: THREE.Group[] = [];
   private readonly m = new THREE.Matrix4();
   private readonly tilt = new THREE.Matrix4();
   private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -46,6 +48,7 @@ export class LiftScenery {
 
   constructor(private readonly mountain: Mountain) {
     for (const line of mountain.route) this.build(line);
+    this.disposables.push(...bake(this.group, this.solid));
     this.group.traverse((o) => { if (o instanceof THREE.Mesh) { o.castShadow = true; o.receiveShadow = false; } });
   }
 
@@ -98,8 +101,8 @@ export class LiftScenery {
       ...[-0.56, 0.56].map((x) => box(0.035, 0.72, 0.035, x, -0.36, -0.72, '#d8a51e')), tube(1.9, -0.72, -0.72, 0.026, '#d8a51e'),
     ]);
     this.disposables.push(chair, bar);
-    const chairs = new THREE.InstancedMesh(chair, this.solid, line.count);
-    const bars = new THREE.InstancedMesh(bar, this.solid, line.count);
+    const chairs = moves(new THREE.InstancedMesh(chair, this.solid, line.count));
+    const bars = moves(new THREE.InstancedMesh(bar, this.solid, line.count));
     chairs.frustumCulled = bars.frustumCulled = false;
     this.group.add(chairs, bars);
 
@@ -133,10 +136,10 @@ export class LiftScenery {
       box(0.2, 0.2, 12, GAUGE, cable + 0.32, into * 4.2, '#55616c'), box(0.2, 0.2, 12, -GAUGE, cable + 0.32, into * 4.2, '#55616c'),
     ]);
     root.add(shell);
-    const wheel = this.mesh([
+    const wheel = moves(this.mesh([
       tint(new THREE.TorusGeometry(GAUGE, 0.13, 8, 36).rotateX(Math.PI / 2), '#d8a51e'), tint(new THREE.CylinderGeometry(0.35, 0.35, 0.4, 14), '#39434e'),
       ...[0, 1, 2, 3].map((i) => tint(new THREE.BoxGeometry(GAUGE * 2, 0.1, 0.16).rotateY((i * Math.PI) / 4), '#d8a51e')),
-    ]);
+    ]));
     wheel.position.set(0, cable + 0.05, 0);
     root.add(wheel);
     wheels.push(wheel);
@@ -170,6 +173,7 @@ export class LiftScenery {
     group.position.set(p.x, this.h(p.x, p.z) - 0.1, p.z);
     group.rotation.y = -st.yaw + turn; // faces riders coming up the line
     this.group.add(group);
+    this.boards.push(group);
   }
 
   /** Ticket gate, rope lane, wait line and red loading line. */
@@ -209,7 +213,7 @@ export class LiftScenery {
     stripe(WAIT_AT + 0.35, '#1c5f9e', 0.16, 2.6);
     root.add(this.mesh(parts));
     for (const side of [-1, 1]) {
-      const flap = new THREE.Group();
+      const flap = moves(new THREE.Group());
       const pane = this.mesh([box(0.62, 0.5, 0.04, -side * 0.31, 0, 0, '#d8a51e')]);
       flap.add(pane);
       flap.position.set(g.r + side * 0.78, y(g.a, g.r) + 0.72, -g.a);
@@ -247,6 +251,8 @@ export class LiftScenery {
 
   /** Everything that moves, as a function of the lift clock. */
   update(view: LiftView, camera: THREE.Vector3, crowd: Crowd | null, height: (x: number, z: number) => number): void {
+    // The writing on a sign cannot be read from further away; its frame stays.
+    for (const b of this.boards) b.visible = Math.hypot(b.position.x - camera.x, b.position.z - camera.z) < SEE;
     this.lines.forEach(({ line, chairs, bars, wheels, flaps, staff }, leg) => {
       const mine = leg === view.leg;
       const { time, seed } = view;
@@ -286,6 +292,7 @@ export class LiftScenery {
         }
       }
       chairs.instanceMatrix.needsUpdate = bars.instanceMatrix.needsUpdate = true;
+      for (const o of [...wheels, ...flaps]) o.visible = near < SEE;
       if (near > SEE) return;
       for (const w of wheels) w.rotation.y = -(time * line.speedAt(0)) / GAUGE;
       for (const f of flaps) f.rotation.y = f.userData.side * (mine ? view.gate : 0) * -1.5;

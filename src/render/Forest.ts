@@ -5,7 +5,6 @@ import { birch, CARD, fir, photograph, photoTarget, treeAtlas } from './trees.ts
 
 export interface TreeSpot { x: number; y: number; z: number; turn: number; width: number; height: number; birch: boolean; tone: number }
 
-const CELL = 220;
 const BIN = 45;
 const NEAR = 75;
 const POOL = 700;
@@ -15,10 +14,11 @@ const VARIANTS = 3;
 const FULLER = (w: number, h: number) => `#include <map_fragment>
   { vec2 texel = fwidth(vMapUv) * vec2(${w.toFixed(1)}, ${h.toFixed(1)}); diffuseColor.a = min(1.0, diffuseColor.a * (1.0 + 0.32 * max(0.0, log2(max(texel.x, texel.y))))); }`;
 
-/** Every tree on the hill: a detailed pool around the camera, light instances everywhere else. */
+/** Every tree on the hill: a detailed pool around the camera, and one mesh of pictures for all the others. */
 export class Forest {
   readonly group = new THREE.Group();
-  private readonly cells: { mesh: THREE.InstancedMesh; x: number; z: number }[] = [];
+  private readonly photo: THREE.InstancedMesh;
+  private near = NEAR;
   private readonly bins = new Map<string, TreeSpot[]>();
   private readonly pools: THREE.InstancedMesh[] = [];
   private readonly center = new THREE.Vector3(Infinity, 0, 0);
@@ -30,7 +30,7 @@ export class Forest {
   private readonly shapes = [31, 77, 131].map(fir).concat([birch(3)]);
   private readonly photos = photoTarget(VARIANTS + 1);
 
-  constructor(readonly spots: TreeSpot[], private readonly range: number, renderer: THREE.WebGLRenderer) {
+  constructor(readonly spots: TreeSpot[], range: number, renderer: THREE.WebGLRenderer) {
     const near = atmospheric(new THREE.MeshLambertMaterial({ map: this.atlas, vertexColors: true, side: THREE.DoubleSide, alphaTest: 0.42, alphaToCoverage: true }), 'tree', (s) => {
       s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', FULLER(1024, 1024))
         // Boughs are lit as one soft crown, whichever side of a card faces the camera.
@@ -48,7 +48,8 @@ export class Forest {
           transformedNormal = (viewMatrix * vec4(normalize(cardFront * 0.55 + cardAcross * sign(position.x) * 0.8 + vec3(0.0, 0.55, 0.0)), 0.0)).xyz;`)
         .replace('#include <project_vertex>', `
           vec3 cardAt = instanceMatrix[3].xyz + cardAcross * position.x * length(instanceMatrix[0].xyz) + vec3(0.0, position.y * instanceMatrix[1].y, 0.0);
-          if (distance(instanceMatrix[3].xz, uTreeCenter.xz) < uTreeNear) cardAt = instanceMatrix[3].xyz;
+          float away = distance(instanceMatrix[3].xz, uTreeCenter.xz);
+          if (away < uTreeNear || away > ${range.toFixed(1)}) cardAt = instanceMatrix[3].xyz;
           vec4 mvPosition = viewMatrix * vec4(cardAt, 1.0);
           gl_Position = projectionMatrix * mvPosition;`);
       s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', FULLER(1024, 512));
@@ -66,26 +67,15 @@ export class Forest {
       this.pools.push(mesh);
       this.group.add(mesh);
     }
-    const cells = new Map<string, TreeSpot[]>();
     for (const t of spots) {
       const bin = `${Math.floor(t.x / BIN)},${Math.floor(t.z / BIN)}`;
       this.bins.get(bin)?.push(t) ?? this.bins.set(bin, [t]);
-      const key = `${Math.floor(t.x / CELL)},${Math.floor(t.z / CELL)}`;
-      let c = cells.get(key);
-      if (!c) cells.set(key, (c = []));
-      c.push(t);
     }
-    for (const [key, list] of cells) {
-      const [cx, cz] = key.split(',').map((v) => (Number(v) + 0.5) * CELL);
-      const g = card.clone();
-      g.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from(list, (t) => Forest.kind(t)), 1));
-      this.disposables.push(g);
-      const mesh = new THREE.InstancedMesh(g, far, list.length);
-      list.forEach((t, i) => this.write(mesh, i, t));
-      mesh.computeBoundingSphere();
-      this.group.add(mesh);
-      this.cells.push({ mesh, x: cx, z: cz });
-    }
+    card.setAttribute('aKind', new THREE.InstancedBufferAttribute(Float32Array.from(spots, (t) => Forest.kind(t)), 1));
+    this.photo = new THREE.InstancedMesh(card, far, spots.length);
+    spots.forEach((t, i) => this.write(this.photo, i, t));
+    this.photo.frustumCulled = false;
+    this.group.add(this.photo);
   }
 
   /** Take the pictures of the trees; again if the GPU has lost them. */
@@ -101,20 +91,22 @@ export class Forest {
     mesh.setColorAt(i, this.c.setRGB(0.84 + 0.16 * t.tone, 0.88 + 0.12 * t.tone, 0.92 + 0.08 * t.tone));
   }
 
+  /** Detailed trees cost most, so a headset gets them closer in only. */
+  set lite(on: boolean) { this.near = on ? 42 : NEAR; this.center.set(Infinity, 0, 0); }
+
   update(camera: THREE.Vector3): void {
     if (Math.hypot(camera.x - this.center.x, camera.z - this.center.z) < 9) return;
     this.center.copy(camera);
     shared.uTreeCenter.value.copy(camera);
-    shared.uTreeNear.value = NEAR;
-    for (const c of this.cells) c.mesh.visible = Math.hypot(c.x - camera.x, c.z - camera.z) < this.range;
+    shared.uTreeNear.value = this.near;
     const count = this.pools.map(() => 0);
-    const reach = Math.ceil(NEAR / BIN);
+    const reach = Math.ceil(this.near / BIN);
     const bx = Math.floor(camera.x / BIN);
     const bz = Math.floor(camera.z / BIN);
     for (let i = -reach; i <= reach; i++) {
       for (let j = -reach; j <= reach; j++) {
         for (const t of this.bins.get(`${bx + i},${bz + j}`) ?? []) {
-          if (Math.hypot(t.x - camera.x, t.z - camera.z) >= NEAR) continue;
+          if (Math.hypot(t.x - camera.x, t.z - camera.z) >= this.near) continue;
           const k = Forest.kind(t);
           if (count[k] < POOL) this.write(this.pools[k], count[k]++, t);
         }
@@ -128,7 +120,7 @@ export class Forest {
   }
 
   dispose(): void {
-    for (const m of [...this.pools, ...this.cells.map((c) => c.mesh)]) m.dispose();
+    for (const m of [...this.pools, this.photo]) m.dispose();
     for (const d of this.disposables) d.dispose();
   }
 }

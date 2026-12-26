@@ -9,7 +9,9 @@ import { GRADE_LABEL, OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts
 import { CONDITIONS, type SlopeCondition } from '../terrain/micro.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { PngScale } from '../terrain/import.ts';
+import type { Density } from '../traffic/Traffic.ts';
 import type { EngineKind } from '../engine/SimEngine.ts';
+import type { VrSettings } from '../xr/VrSession.ts';
 import { h } from './dom.ts';
 
 export interface Settings {
@@ -23,16 +25,19 @@ export interface Settings {
   flow: 'loop' | 'quick';
   /** How many other riders share the run. */
   traffic: boolean;
-  crowd: 'normal' | 'busy' | 'packed';
+  crowd: Density;
   /** What the day has done to the snow. */
   slope: SlopeCondition;
   /** Which build of the simulation runs: Blood compiled to WebAssembly, or the original TypeScript. */
   engine: EngineKind;
+  vr: VrSettings;
 }
+/** `insecure`: WebXR is hidden because the page did not come over HTTPS. */
+export type VrSupport = 'ready' | 'insecure' | 'none' | 'asking';
 
 export interface MenuActions {
   change(s: Partial<Settings>): void;
-  ride(mode: 'keyboard' | 'webcam'): void;
+  ride(mode: 'keyboard' | 'webcam' | 'vr'): void;
   importFiles(files: File[]): void;
 }
 
@@ -73,7 +78,7 @@ function profile(m: Mountain): HTMLElement {
   return wrap;
 }
 
-export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, act: MenuActions): void {
+export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, vr: VrSupport, act: MenuActions): void {
   const course = courses.find((c) => c.id === s.course) ?? courses[0];
   const board = BOARDS.find((b) => b.id === s.board) ?? BOARDS[1];
   const picker = h('input', { type: 'file', multiple: true, accept: '.f32,.json,.tif,.tiff,.png', hidden: true, onchange: () => { if (picker.files?.length) act.importFiles([...picker.files]); picker.value = ''; } });
@@ -100,14 +105,16 @@ export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m:
           : radios('Resort flow', [['loop', 'Full Lift Loop'], ['quick', 'Quick Drop-In Drill']], s.flow, (v) => act.change({ flow: v })),
         radios('Snow', CONDITIONS.map((c): [SlopeCondition, string] => [c.id, c.name]), s.slope, (v) => act.change({ slope: v })),
         h('p.board-note', {}, CONDITIONS.find((c) => c.id === s.slope)!.note),
-        radios('Other riders', [['off', 'Empty'], ['normal', 'Normal'], ['busy', '120 riders'], ['packed', '250 riders']], s.traffic ? s.crowd : 'off', (v) => act.change(v === 'off' ? { traffic: false } : { traffic: true, crowd: v })),
+        radios('Slope traffic', [['off', 'Empty'], ['quiet', 'Quiet Weekday'], ['normal', 'Normal'], ['busy', 'Busy Weekend'], ['benchmark', 'Benchmark (250)']], s.traffic ? s.crowd : 'off', (v) => act.change(v === 'off' ? { traffic: false } : { traffic: true, crowd: v })),
         s.drill === 'garland' ? radios('Garland edge', [['heel', 'Heel only'], ['toe', 'Toe only']], s.garlandEdge, (v) => act.change({ garlandEdge: v })) : null,
         radios('Stance', [['regular', 'Regular'], ['goofy', 'Goofy']], s.stance, (v) => act.change({ stance: v })),
 radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (v) => act.change({ board: v })),
         h('p.board-note', {}, `${board.length}, ${board.sidecutRadius} m sidecut. ${board.note}`)),
       h('div.go', {},
         h('button.primary', { type: 'button', disabled: !m, onclick: () => act.ride('keyboard') }, 'Ride with keyboard'),
-        h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam')),
+        h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam'),
+        vr === 'ready' ? h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('vr') }, 'Enter VR (Pico 4 / WebXR)') : null),
+      vr === 'insecure' || vr === 'none' ? h('p.board-note', {}, 'No headset here. For VR, run npm run dev:vr on this PC and open the address it prints in the headset\'s browser.') : null,
       h('p.status', { attrs: { role: 'status' } }, status)),
     h('footer.credits', {},
       h('div.engine', {}, h('span', {}, 'Simulation'), radios('Simulation', [['wasm', 'Blood (WebAssembly)'], ['ts', 'TypeScript']], s.engine, (v) => act.change({ engine: v }))),

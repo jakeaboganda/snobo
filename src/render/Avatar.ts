@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { RiderControlFrame, Stance } from '../input/types.ts';
 import { RISE_TIME, type Binding, type RiderState } from '../physics/CarvingPhysics.ts';
+import { fuse } from './bake.ts';
 import { B, BONES, bootShape, clothe, fabricBump, gloveShape, headShapes, outfit, panels, REST_INVERSE } from './body.ts';
 import { J, JOINTS, Ragdoll, Spring } from './bodyPhysics.ts';
 
@@ -33,7 +35,13 @@ export class Avatar {
   private readonly bones = Array.from({ length: BONES }, () => new THREE.Bone());
   private readonly matrices = this.bones.map((b) => b.matrixWorld);
   private readonly jacket: THREE.SkinnedMesh;
-  private readonly sleeves: THREE.SkinnedMesh;
+  /** Jacket without collar and hood, seen by its wearer. */
+  private readonly torso: THREE.SkinnedMesh;
+  /** Draws nothing but still throws a shadow: what sits too close to the wearer's own eyes. */
+  private readonly lined = new THREE.MeshPhysicalMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30', side: THREE.DoubleSide });
+  private readonly unseen = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
+  private readonly worn = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
+  private firstPerson = false;
   private readonly mat = {
     jacket: new THREE.MeshPhysicalMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30' }),
     pants: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.82, sheen: 1, sheenRoughness: 0.72, sheenColor: '#3a4450' }),
@@ -45,7 +53,6 @@ export class Avatar {
     lens: new THREE.MeshPhysicalMaterial({ color: '#c0561c', roughness: 0.08, metalness: 0.92, clearcoat: 1, clearcoatRoughness: 0.03 }),
     board: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.34, clearcoat: 0.8, clearcoatRoughness: 0.08 }),
     pack: new THREE.MeshPhysicalMaterial({ color: '#263238', roughness: 0.8, sheen: 1, sheenRoughness: 0.72, sheenColor: '#39444a' }),
-    metal: new THREE.MeshStandardMaterial({ color: '#9aa3ad', roughness: 0.35, metalness: 0.7 }),
     accent: new THREE.MeshStandardMaterial({ color: '#14766f', roughness: 0.6 }),
   };
 
@@ -82,6 +89,7 @@ export class Avatar {
     const fabric = fabricBump();
     for (const m of [this.mat.jacket, this.mat.pants, this.mat.pack]) { m.bumpMap = fabric; m.bumpScale = 1.3; }
     this.mat.jacket.onBeforeCompile = panels;
+    this.lined.bumpMap = fabric; this.lined.bumpScale = 1.3;
     this.board = new THREE.Mesh(boardGeometry(), this.mat.board);
     this.root.add(this.board);
     const clothes = outfit();
@@ -93,19 +101,22 @@ export class Avatar {
       return mesh;
     };
     this.jacket = wear(clothes.jacket, this.mat.jacket);
-    this.sleeves = wear(clothes.sleeves, this.mat.jacket);
-    this.sleeves.visible = false;
+    // Lined, so that looking down the open collar shows cloth and not the trousers.
+    this.lined.onBeforeCompile = panels;
+    this.torso = wear(clothes.torso, this.lined);
+    this.torso.visible = false;
     wear(clothes.pants, this.mat.pants);
-    const bootGeo = bootShape();
+    // Binding: baseplate, highback behind the heel, ankle and toe straps. Boots point along +x.
+    const dark = '#15181d'; const accent = '#14766f'; const metal = '#9aa3ad';
+    const band = (x: number, y: number, r: number, w: number) => ({ geometry: new THREE.CylinderGeometry(r, r, w, 16, 1, true, -Math.PI / 2, Math.PI).rotateX(-Math.PI / 2).rotateY(Math.PI / 2).translate(x, y, 0), color: dark });
+    const buckle = (x: number, y: number) => ({ geometry: new RoundedBoxGeometry(0.05, 0.026, 0.016, 2, 0.005).translate(x, y, 0.066), color: metal });
+    const bootGeo = fuse([{ geometry: bootShape() }, { geometry: new RoundedBoxGeometry(0.25, 0.022, 0.125, 2, 0.01).translate(0.02, 0.004, 0), color: dark },
+      { geometry: new THREE.CylinderGeometry(0.098, 0.094, 0.2, 20, 1, true, Math.PI * 1.2, Math.PI * 0.6).translate(-0.026, 0.13, 0), color: accent },
+      band(0.02, 0.07, 0.068, 0.045), band(0.115, 0.045, 0.058, 0.032), buckle(0.02, 0.075), buckle(0.115, 0.045)]);
     const gloveGeo = gloveShape();
+    this.mat.boot.side = THREE.DoubleSide;
     for (let i = 0; i < 2; i++) {
       const boot = new THREE.Mesh(bootGeo, this.mat.boot);
-      // Binding: baseplate, highback behind the heel, ankle and toe straps. Boots point along +x.
-      const plate = new THREE.Mesh(new RoundedBoxGeometry(0.25, 0.022, 0.125, 2, 0.01).translate(0.02, 0.004, 0), this.mat.dark);
-      const highback = new THREE.Mesh(new THREE.CylinderGeometry(0.098, 0.094, 0.2, 20, 1, true, Math.PI * 1.2, Math.PI * 0.6).translate(-0.026, 0.13, 0), this.mat.accent);
-      const band = (x: number, y: number, r: number, w: number) => new THREE.Mesh(new THREE.CylinderGeometry(r, r, w, 16, 1, true, -Math.PI / 2, Math.PI).rotateX(-Math.PI / 2).rotateY(Math.PI / 2).translate(x, y, 0), this.mat.dark);
-      const buckle = (x: number, y: number) => new THREE.Mesh(new RoundedBoxGeometry(0.05, 0.026, 0.016, 2, 0.005).translate(x, y, 0.066), this.mat.metal);
-      boot.add(plate, highback, band(0.02, 0.07, 0.068, 0.045), band(0.115, 0.045, 0.058, 0.032), buckle(0.02, 0.075), buckle(0.115, 0.045));
       this.boots.push(boot);
       const hand = new THREE.Mesh(gloveGeo, this.mat.glove);
       this.hands.push(hand);
@@ -113,18 +124,17 @@ export class Avatar {
     }
     this.mat.accent.side = this.mat.dark.side = THREE.DoubleSide;
     // A pack and its straps make shoulder twist easy to read from behind.
-    const pack = new THREE.Mesh(new RoundedBoxGeometry(0.13, 0.36, 0.25, 4, 0.05).translate(-0.2, -0.03, 0), this.mat.pack);
-    const pocket = new THREE.Mesh(new RoundedBoxGeometry(0.05, 0.16, 0.19, 3, 0.022).translate(-0.262, -0.08, 0), this.mat.accent);
-    this.chest.add(pack, pocket);
-    for (const z of [-0.075, 0.075]) this.chest.add(new THREE.Mesh(new RoundedBoxGeometry(0.02, 0.026, 0.1, 2, 0.006).translate(-0.262, z * 1.6 - 0.05, 0), this.mat.dark));
-    for (const z of [-0.098, 0.098]) this.chest.add(new THREE.Mesh(new THREE.TorusGeometry(0.158, 0.014, 6, 24, Math.PI * 1.15).rotateZ(-0.35).scale(1, 1.18, 2).translate(-0.004, 0.0, z), this.mat.pack));
+    const strap = (z: number) => new THREE.TorusGeometry(0.158, 0.014, 6, 24, Math.PI * 1.15).rotateZ(-0.35).scale(1, 1.18, 2).translate(-0.004, 0.0, z);
+    this.chest.add(new THREE.Mesh(mergeGeometries([new RoundedBoxGeometry(0.13, 0.36, 0.25, 4, 0.05).translate(-0.2, -0.03, 0), strap(-0.098).toNonIndexed(), strap(0.098).toNonIndexed()]), this.mat.pack));
+    const tag = (z: number) => ({ geometry: new RoundedBoxGeometry(0.02, 0.026, 0.1, 2, 0.006).translate(-0.262, z * 1.6 - 0.05, 0), color: dark });
+    this.chest.add(new THREE.Mesh(fuse([{ geometry: new RoundedBoxGeometry(0.05, 0.16, 0.19, 3, 0.022).translate(-0.262, -0.08, 0), color: accent }, tag(-0.075), tag(0.075)]), this.mat.boot));
     const h = headShapes();
     this.head.add(new THREE.Mesh(h.helmet, this.mat.helmet), new THREE.Mesh(h.face, this.mat.face), new THREE.Mesh(h.frame, this.mat.dark), new THREE.Mesh(h.lens, this.mat.lens));
     this.head.add(new THREE.Mesh(h.strap, this.mat.accent));
     this.root.add(this.chest, this.head);
     this.root.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
-      o.castShadow = true;
+      o.castShadow = o !== this.torso;
       o.frustumCulled = false;
     });
   }
@@ -410,7 +420,8 @@ export class Avatar {
       const hand = sh.clone().addScaledVector(outward, out).addScaledVector(normal, lift).addScaledVector(chestOut, front)
         .addScaledVector(right, -lean * 0.12);
       const d = hand.clone().sub(sh);
-      const max = (UPPER_ARM + FOREARM) * 0.97;
+      // Relaxed arms keep 45 degrees of bend at the elbow; tracked ones do what the rider's own do.
+      const max = 0.517 + 0.026 * this.mirrored[i].weight;
       if (d.length() > max) hand.copy(sh).addScaledVector(d.normalize(), max);
       // Never let a hand sink into the snow on a deep carve.
       const real = this.mirrored[i];
@@ -484,14 +495,21 @@ export class Avatar {
     this.origin.set(1e9, 0, 0);
   }
 
-  /** Hide what would block the lens; board, legs and hands stay visible as an edge reference. */
+  /** Hide only the head and what touches it. The rest of the body stays, and so does the whole shadow. */
   setFirstPerson(on: boolean): void {
-    this.head.visible = this.chest.visible = this.jacket.visible = !on;
-    this.sleeves.visible = on;
+    if (on === this.firstPerson) return;
+    this.firstPerson = on;
+    this.torso.visible = on;
+    const hide = (o: THREE.Object3D) => {
+      if (!(o instanceof THREE.Mesh)) return;
+      if (on) { this.worn.set(o, o.material); o.material = this.unseen; } else o.material = this.worn.get(o) ?? o.material;
+    };
+    this.head.traverse(hide);
+    hide(this.jacket);
   }
 
   setEnvironment(map: THREE.Texture): void {
-    for (const [m, k] of [[this.mat.lens, 1.2], [this.mat.helmet, 0.6], [this.mat.board, 0.6], [this.mat.metal, 0.9]] as const) {
+    for (const [m, k] of [[this.mat.lens, 1.2], [this.mat.helmet, 0.6], [this.mat.board, 0.6]] as const) {
       m.envMap = map;
       m.envMapIntensity = k;
       m.needsUpdate = true;
@@ -509,6 +527,8 @@ export class Avatar {
   dispose(): void {
     this.root.traverse((o) => { if (o instanceof THREE.Mesh) o.geometry.dispose(); });
     for (const m of Object.values(this.mat)) m.dispose();
+    this.unseen.dispose();
+    this.lined.dispose();
   }
 }
 

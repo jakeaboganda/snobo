@@ -39,20 +39,21 @@ pub fn relief(kind: i32, x: f64, z: f64, s: f64, d: f64, width: f64, pitch: f64,
         let deep = storm * (0.35 + 0.65 * steep)
         let crest = value_noise(x * 0.5 + 3.0, z * 0.5 + 60.0)
         let pocket = value_noise(x * 0.3, z * 0.3 + 90.0)
-        h += deep * 0.3 * smooth(0.3, 0.8, crest)
+        h += deep * 0.42 * smooth(0.3, 0.8, crest)
         crud = fmax(crud, deep * (0.3 + 0.6 * pocket))
         ice = fmax(ice, storm * 0.6 * smooth(0.72, 0.88, crest) * (1.0 - pocket))
     }
     h *= 1.0 - 0.85 * ice
     crud *= 1.0 - ice
     if mogul > 0.0 {
-        let there = mogul * steep * fmax(smooth(0.45, 0.75, d.abs() / width), smooth(20.0, 26.0, pitch))
+        let there = mogul * steep * fmax(smooth(0.3, 0.6, d.abs() / width), smooth(18.0, 24.0, pitch))
         if there > 0.0 {
             // Rows of bumps about 2.7 m apart, pushed out of line so no two are alike.
             let u = x + 2.2 * (value_noise(x * 0.17, z * 0.17 + 11.0) - 0.5)
             let v = z + 2.2 * (value_noise(x * 0.17 + 23.0, z * 0.17) - 0.5)
             let bump = 0.5 + 0.5 * cos((u * TAU) / 3.8) * cos((v * TAU) / 3.8)
-            h += there * (0.35 + 0.35 * value_noise(x * 0.11, z * 0.11 + 31.0)) * bump * bump
+            // Round on top, with a trough skied out between them.
+            h += there * (0.4 + 0.25 * value_noise(x * 0.11, z * 0.11 + 31.0)) * bump * bump * (3.0 - 2.0 * bump)
             ice = fmax(ice, 0.75 * there * (1.0 - smooth(0.1, 0.4, bump)))
             crud = fmax(crud * (1.0 - there), 0.5 * there * smooth(0.5, 0.9, bump))
         }

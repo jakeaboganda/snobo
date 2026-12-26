@@ -273,6 +273,9 @@ export function photograph(renderer: THREE.WebGLRenderer, trees: readonly THREE.
   const clear = renderer.getClearColor(new THREE.Color());
   const alpha = renderer.getClearAlpha();
   const { autoClear } = renderer;
+  // With a headset on, the renderer would use its two eyes instead of this camera.
+  const { enabled } = renderer.xr;
+  renderer.xr.enabled = false;
   renderer.setRenderTarget(target);
   // Transparent, but tree-coloured, so soft edges do not turn black.
   renderer.setClearColor('#7f938f', 0);
@@ -291,6 +294,7 @@ export function photograph(renderer: THREE.WebGLRenderer, trees: readonly THREE.
   renderer.setRenderTarget(before);
   renderer.setClearColor(clear, alpha);
   renderer.autoClear = autoClear;
+  renderer.xr.enabled = enabled;
   mat.dispose();
 }
 export function photoTarget(count: number): THREE.WebGLRenderTarget {

@@ -6,8 +6,18 @@ import { noRelief, type Relief } from '../terrain/micro.ts';
 import { meanPitch, strike } from './pose.ts';
 import { BY_SKILL, bySkill, kindOf, noPose, SITTING, skillAt, SKIERS, type Agent } from './riders.ts';
 
-/** Riders are kept within this stretch of the run around the player, metres up and down it. */
-export const STREAM = { up: 150, down: 260 };
+/** How many people share the run. */
+export const DENSITY = { quiet: 40, normal: 90, busy: 160, benchmark: 250 } as const;
+export type Density = keyof typeof DENSITY;
+/** Newcomers never appear within this stretch around the player, metres up and down the run. */
+export const HIDDEN = { up: 90, down: 320 };
+/** Metres between anybody arriving and everyone else: the wish, and the least when it is crowded. */
+export const SPACING = { wish: 12, least: 8 };
+/** People sit in the outer part of the run only, as a share of its half width, and not just below a crest. */
+export const SHOULDER = 0.72;
+export const BLIND = 25;
+/** Skis point the way they go; boards can be thrown sideways. Degrees. */
+const SKI_SLIP = 8;
 const LOOK = 6; // ticks between glances
 const FEEL = 4; // ticks between touches of the snow
 const CONE = cos((52 * Math.PI) / 180);
@@ -46,7 +56,7 @@ export class Traffic {
   /** Places where the hill drops away and hides what sits below. */
   readonly crests: number[] = [];
 
-  constructor(private readonly hill: Hill, private readonly count = Traffic.sizeFor(hill.spline.halfWidth)) {
+  constructor(private readonly hill: Hill, private readonly count: number = DENSITY.normal) {
     const { spline, from, to } = hill;
     const h = (s: number) => { const p = spline.at(s); return hill.sample(p.x, p.z, this.tmp).h; };
     this.pitch = meanPitch(h(from) - h(to), to - from);
@@ -57,9 +67,6 @@ export class Traffic {
       if (below - above > 0.07 && s - last > 90) { this.crests.push(s); last = s; }
     }
   }
-
-  /** Wider runs carry more people, 25 to 45 of them. */
-  static sizeFor(halfWidth: number): number { return Math.round(clamp(halfWidth * 1.5, 25, 45)); }
 
   private random(): number {
     this.rng = (this.rng + 0x6d2b79f5) | 0;
@@ -73,8 +80,9 @@ export class Traffic {
     this.rng = seed | 0;
     this.tick = 0;
     this.agents.length = 0;
-    // Pairs at the side of the run first, then everyone else spread evenly over the skill scale.
-    const sitting = 2 * Math.floor((SITTING * this.count) / 2 + 0.5);
+    // Those sitting at the side first, then everyone else spread evenly over the skill scale.
+    const sitting = Math.floor(SITTING * this.count + 0.5);
+    const offset = this.random();
     const riding = this.count - sitting;
     for (let id = 0; id < this.count; id++) {
       const u = id < sitting ? 0.1 + 0.5 * this.random() : (id - sitting + this.random()) / riding;
@@ -87,13 +95,17 @@ export class Traffic {
         x: 0, z: 0, vx: 0, vz: 0, tx: 0, tz: 1, hue: 0, pose: noPose(), pass: { side: 0, near: 99, close: false, hit: false }, last: null,
       };
       this.agents.push(a);
-      this.spawn(a, player, true);
+      this.spawn(a, player, offset);
     }
   }
 
-  /** Bring a rider into the streaming window, out of the player's way. */
-  private spawn(a: Agent, player: Subject, initial = false): void {
+  /**
+   * Put a rider somewhere on the run with room around them. At the start (`offset` 0..1) people are spread
+   * over its whole length; later (`offset` -1) they arrive where the player cannot see it.
+   */
+  private spawn(a: Agent, player: Subject, offset = -1): void {
     const { spline, from, to } = this.hill;
+    const initial = offset >= 0;
     a.target = bySkill(BY_SKILL.speed, a.skill) * this.between(0.92, 1.08);
     a.swing = bySkill(a.ski ? BY_SKILL.skiSwing : BY_SKILL.boardSwing, a.skill) * this.between(0.92, 1.05);
     a.radius = bySkill(BY_SKILL.radius, a.skill) * this.between(0.88, 1.12);
@@ -105,29 +117,27 @@ export class Traffic {
     a.avoid = a.last = null;
     a.pass = { side: 0, near: 99, close: false, hit: false };
     a.side = this.random() < 0.5 ? -1 : 1;
-    const lo = Math.max(from, player.s - STREAM.up);
-    const hi = Math.min(to - 25, player.s + STREAM.down);
-    for (let tries = 0; tries < 12; tries++) {
-      // Fast riders mostly come from behind; everyone slower waits further down.
-      const behind = a.skill > 0.8 ? 0.6 : 0.12;
-      let s = initial ? lo + this.random() * (hi - lo)
-        : this.random() < behind ? player.s - 85 - this.random() * 60 : player.s + 130 + this.random() * 125;
-      if (s < from || s > hi) s = s < from ? player.s + 130 + this.random() * 125 : player.s - 85 - this.random() * 60;
-      s = clamp(s, Math.max(from, lo), Math.max(from + 1, hi));
-      let d = (this.random() * 2 - 1) * (spline.widthAt(s) - 4);
+    const long = to - 30 - from;
+    let best = -1e9;
+    for (let tries = 0; tries < 24; tries++) {
+      // Steps of the golden ratio cover the run evenly whatever the number of people.
+      const even = a.id * 0.6180339887498949 + offset;
+      const s = from + (initial && tries === 0 ? even - Math.floor(even) : this.random()) * long;
+      const width = spline.widthAt(s);
+      let d = (this.random() * 2 - 1) * (width - 4);
+      let room = 1e9;
       if (a.kind === 'sitter') {
-        const mate = this.agents.find((o) => o.id === a.id - 1 && o.kind === 'sitter' && a.id % 2 === 1);
-        const crest = this.crests.filter((c) => c + 10 > lo && c + 10 < hi);
-        if (mate && Math.abs(mate.s - player.s) > 20) { s = mate.s + 0.7 * this.random(); d = mate.d + (mate.d > 0 ? -1.5 : 1.5); }
-        // A third of the groups stop where they cannot be seen from above.
-        else if (crest.length && this.random() < 0.34) { s = crest[Math.floor(this.random() * crest.length)] + 7 + 5 * this.random(); d *= 0.7; }
-        else d = Math.sign(d || 1) * (spline.widthAt(s) - 1.8 - this.random());
+        d = (d < 0 ? -1 : 1) * width * (0.75 + 0.13 * this.random());
+        // Not on the narrow paths to the lifts, nor where those above see them too late.
+        if (width < 0.8 * spline.halfWidth || this.crests.some((c) => s > c - 3 && s < c + BLIND)) room = -1000;
       }
-      const crowded = this.agents.some((o) => o !== a && Math.abs(o.s - s) < 5 && Math.abs(o.d - d) < (a.kind === 'sitter' ? 1 : 4));
-      if (tries < 11 && (crowded || Math.abs(s - player.s) < (initial ? 28 : 70))) continue;
-      a.s = s;
-      a.d = d;
-      break;
+      const ds = s - player.s;
+      if (initial ? Math.abs(ds) < 28 : ds > -HIDDEN.up && ds < HIDDEN.down) room = Math.min(room, -500);
+      let gap = 1e9;
+      for (const o of this.agents) if (o !== a) gap = Math.min(gap, hyp(o.s - s, o.d - d));
+      room = Math.min(room, 0) + Math.min(gap, SPACING.wish);
+      if (room > best) { best = room; a.s = s; a.d = d; }
+      if (room >= SPACING.wish - ((SPACING.wish - SPACING.least) * tries) / 23) break;
     }
     a.speed = a.target;
     a.rel = 0;
@@ -153,8 +163,8 @@ export class Traffic {
     const { from, to } = this.hill;
     for (const a of this.agents) {
       const ds = a.s - player.s;
-      // Riders waiting at the bottom stay until the player has gone back up.
-      if (ds > STREAM.down + 15 || ds < -STREAM.up - 15 || (a.s > to - 1 && a.act !== 'rest')) this.spawn(a, player);
+      // Whoever has stopped at the bottom takes the lift after a moment and comes down again.
+      if (a.act === 'rest' && a.until > 1e8 && a.t > 8 && Math.abs(ds) > 25) this.spawn(a, player);
       if ((this.tick + a.id) % LOOK === 0) this.glance(a, player, dt * LOOK);
       if ((this.tick + a.id) % 8 === 0) {
         const m = this.hill.sample(a.x, a.z, this.tmp);
@@ -263,10 +273,11 @@ export class Traffic {
       swing = Math.min(swing, 0.95);
       if (a.avoid.t <= 0) a.avoid = null;
     }
-    // Out of breath: stop on the feet for a moment, between turns.
-    if (a.stamina < 0.15 && !a.avoid && a.hold > 0.6) { this.become(a, 'rest', 4 + 6 * this.random()); return; }
+    // Out of breath: work over to the nearer edge and stop on the feet there, between turns.
+    const tired = a.stamina < 0.15;
+    if (tired && !a.avoid && a.hold > 0.6 && (Math.abs(a.d) > 0.6 * width || a.stamina < 0.02)) { this.become(a, 'rest', 4 + 6 * this.random()); return; }
     // Come round further on the side of the run they like.
-    if (!a.avoid) swing *= 1 + 0.2 * a.line * a.side;
+    if (!a.avoid) swing *= 1 + (tired ? 0.35 * (a.d < 0 ? -1 : 1) : 0.2 * a.line) * a.side;
     // Never aim off the groomed snow.
     const soon = a.d + sin(a.rel) * a.speed * 0.9;
     if (Math.abs(soon) > width && Math.sign(soon) === a.side && a.side * a.rel > -0.2) this.change(a);
@@ -279,7 +290,7 @@ export class Traffic {
     a.lean += (want - a.lean) * (1 - exp(-dt / 0.22));
     this.accelerate(a, dt, a.avoid?.brake ? 6.5 : 0);
     // Scrubbing speed swings the tails out.
-    const skid = clamp(bySkill(BY_SKILL.slide, a.skill) + a.scrub * bySkill(BY_SKILL.tail, a.skill), 0, 40);
+    const skid = clamp(bySkill(BY_SKILL.slide, a.skill) + a.scrub * bySkill(BY_SKILL.tail, a.skill), 0, a.ski ? SKI_SLIP : 40);
     a.slip += (skid - a.slip) * Math.min(1, dt / 0.12);
     a.board = a.rel + a.side * a.slip * 0.0175;
   }
@@ -287,7 +298,7 @@ export class Traffic {
   private change(a: Agent): void {
     a.side = -a.side;
     a.hold = 0;
-    if (a.ski && a.skill > 0.4) a.pole = 1;
+    if (a.ski && a.skill >= 0.4) a.pole = 1;
     // The moment between two edges is where the unsure catch one.
     if (!a.ski && a.skill < 0.5 && this.random() < 0.03 * (1 - a.skill) * (0.3 + a.crud + a.ice)) this.tip(a);
   }
@@ -336,7 +347,8 @@ export class Traffic {
       this.become(a, 'ride', 3 + 4 * this.random());
       a.hold = 0;
       if (a.stamina < 0.3) a.stamina = 0.6 + 0.4 * this.random();
-      if (!this.leafing(a)) a.rel = 0;
+      // Set off the way the board or skis already point, and turn down the hill from there.
+      if (!this.leafing(a)) { a.rel = clamp(a.board, -1.3, 1.3); a.side = a.rel > 0 ? -1 : 1; }
     }
   }
 
@@ -408,7 +420,8 @@ export class Traffic {
       const half = a.act === 'tumble' ? 0.45 : a.ski ? 0.8 : 0.58;
       const ax = (a.tx * c - a.tz * n) * half;
       const az = (a.tz * c + a.tx * n) * half;
-      const skid = a.act === 'tumble' ? 1 : clamp((a.slip - 6) / 14, 0, 1);
+      // A snowplough scrapes with both edges.
+      const skid = a.act === 'tumble' ? 1 : clamp((a.slip - 6) / 14, a.ski && a.skill < 0.28 ? 0.6 : 0, 1);
       // Stand on the working edge, a little inside the body.
       const off = a.ski ? 0 : clamp(a.lean * 2, -1, 1) * 0.12;
       const x = a.x + (-az / half) * off;

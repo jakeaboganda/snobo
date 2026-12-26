@@ -7,7 +7,7 @@ import type { LiftLine } from '../resort/LiftSystem.ts';
 import { mayLoad, type LoopEvent, type LoopView } from '../resort/ResortLoopState.ts';
 import type { SimOptions } from '../resort/ResortSim.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
-import { Traffic } from '../traffic/Traffic.ts';
+import { DENSITY } from '../traffic/Traffic.ts';
 import type { AgentView, Pose } from '../traffic/riders.ts';
 import { ACT_NAMES, AGENT_STRIDE, BINDING_NAMES, CAUSE_NAMES, EVENT_NAMES, EXTRA_KEYS, FALL_NAMES, GRADE_NAMES, KIND_NAMES, MOMENT_NAMES, O, OUT_EXTRA, OUTCOME_NAMES, PHASE_NAMES, SLOPE_NAMES, STATE_KEYS, SURFACE_NAMES, THEN_NAMES } from './layout.ts';
 import type { Player, SimEngine } from './SimEngine.ts';
@@ -113,7 +113,7 @@ export class WasmSim implements SimEngine {
 
   constructor(readonly mountain: Mountain, readonly board: BoardParams, readonly core: WasmCore, readonly options: SimOptions) {
     this.loop = options.flow === 'loop' && mountain.route.length ? new Trip(mountain.route) : null;
-    this.riders = options.traffic ? options.riders ?? Traffic.sizeFor(mountain.spline.halfWidth) : 0;
+    this.riders = options.traffic ? options.riders ?? DENSITY.normal : 0;
     this.traffic = options.traffic ? { agents: [] } : null;
   }
 

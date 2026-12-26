@@ -4,6 +4,7 @@ import type { Gate } from '../drills/drills.ts';
 import { GRADE_LABEL } from '../terrain/courses.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import { atmospheric } from './atmosphere.ts';
+import { bake, moves } from './bake.ts';
 import { Forest, type TreeSpot } from './Forest.ts';
 
 export function random(seed: number): () => number {
@@ -56,8 +57,10 @@ export function signTexture(jp: string, en: string, bg: string): THREE.CanvasTex
 
 export class Props {
   readonly group = new THREE.Group();
-  private readonly moving: { mesh: THREE.InstancedMesh; path: { at: (s: number) => THREE.Vector3; length: number }; spacing: number; speed: number; drop: number }[] = [];
+  private readonly moving: { gondola: boolean; count: number; path: { at: (s: number) => THREE.Vector3; length: number }; spacing: number; speed: number; drop: number }[] = [];
   readonly forest: Forest;
+  /** Chairs and cabins of all those lifts, one mesh for each kind. */
+  private readonly carriers: { mesh: THREE.InstancedMesh; gondola: boolean }[] = [];
   private gateMeshes: THREE.Group[] = [];
   private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
   private readonly disposables: { dispose(): void }[] = [this.solid];
@@ -70,7 +73,20 @@ export class Props {
     this.signs();
     // The lifts the player rides are drawn by LiftScenery.
     for (const l of m.lifts) if (!m.route.some((r) => r.lift === l)) this.lift(l.type, l.points);
+    for (const gondola of [false, true]) {
+      const count = this.moving.reduce((n, l) => n + (l.gondola === gondola ? l.count : 0), 0);
+      if (!count) continue;
+      const geo = gondola
+        ? mergeGeometries([box(1.9, 1.9, 2.3, 0, -3.4, 0, '#c8352b'), box(1.94, 0.85, 1.9, 0, -3.1, 0, '#23303d'), box(1.5, 0.85, 2.34, 0, -3.1, 0, '#23303d'), box(1.98, 0.16, 2.4, 0, -2.38, 0, '#f2f5f8'), box(0.09, 2.4, 0.09, 0, -1.2, 0, '#444d57')])
+        : mergeGeometries([box(2.3, 0.1, 0.55, 0, -2.9, 0, '#2d3a48'), box(2.3, 0.6, 0.08, 0, -2.55, -0.28, '#2d3a48'), box(0.07, 2.7, 0.07, 0, -1.3, -0.28, '#59656f')]);
+      this.disposables.push(geo);
+      const mesh = moves(new THREE.InstancedMesh(geo, this.solid, count));
+      mesh.frustumCulled = false;
+      this.group.add(mesh);
+      this.carriers.push({ mesh, gondola });
+    }
     if (m.course.region === 'akakura-kanko' && m.projection) this.hotel();
+    this.disposables.push(...bake(this.group, this.solid));
   }
 
   private h(x: number, z: number): number { return this.m.field.getHeightAt(x, z); }
@@ -136,13 +152,13 @@ export class Props {
     const { spline } = this.m;
     const parts: THREE.BufferGeometry[] = [];
     for (let i = 0; i < 7; i++) {
-      parts.push(tint(new THREE.CylinderGeometry(0.035, 0.035, 0.36, 6).translate(0, 0.18 + i * 0.36, 0), i % 2 ? '#e8462f' : '#f3d36a'));
+      parts.push(tint(new THREE.CylinderGeometry(0.035, 0.035, 0.36, 6, 1, true).translate(0, 0.18 + i * 0.36, 0), i % 2 ? '#e8462f' : '#f3d36a'));
       parts.push(tint(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 6).translate(0, 0.36 + i * 0.36, 0), '#7f6a35'));
     }
     const geo = mergeGeometries(parts);
     this.disposables.push(geo);
     const n = Math.floor(spline.length / 14);
-    const mesh = new THREE.InstancedMesh(geo, this.solid, n * 2);
+    const mesh = moves(new THREE.InstancedMesh(geo, this.solid, n * 2));
     for (let i = 0; i < n; i++) {
       for (const side of [0, 1]) {
         const p = spline.at(i * 14 + 6, (side ? 1 : -1) * (spline.widthAt(i * 14 + 6) + 0.4));
@@ -260,16 +276,9 @@ export class Props {
     towers.castShadow = arms.castShadow = true;
     this.group.add(towers, arms);
 
-    const carrier = gondola
-      ? mergeGeometries([box(1.9, 1.9, 2.3, 0, -3.4, 0, '#c8352b'), box(1.94, 0.85, 1.9, 0, -3.1, 0, '#23303d'), box(1.5, 0.85, 2.34, 0, -3.1, 0, '#23303d'), box(1.98, 0.16, 2.4, 0, -2.38, 0, '#f2f5f8'), box(0.09, 2.4, 0.09, 0, -1.2, 0, '#444d57')])
-      : mergeGeometries([box(2.3, 0.1, 0.55, 0, -2.9, 0, '#2d3a48'), box(2.3, 0.6, 0.08, 0, -2.55, -0.28, '#2d3a48'), box(0.07, 2.7, 0.07, 0, -1.3, -0.28, '#59656f')]);
-    this.disposables.push(carrier);
     const spacing = gondola ? 95 : 32;
     const perSide = Math.floor(length / spacing);
     if (!perSide) return;
-    const mesh = new THREE.InstancedMesh(carrier, this.solid, perSide * 2);
-    mesh.frustumCulled = false;
-    this.group.add(mesh);
     let cursor = 1;
     const at = (s: number) => {
       const back = s > length;
@@ -281,7 +290,7 @@ export class Props {
       const t = (u - cum[cursor - 1]) / (cum[cursor] - cum[cursor - 1] || 1);
       return samples[cursor - 1].clone().lerp(samples[cursor], t).addScaledVector(right, back ? -gauge : gauge);
     };
-    this.moving.push({ mesh, path: { at, length: length * 2 }, spacing: (length * 2) / (perSide * 2), speed: gondola ? 5 : 3.2, drop: yaw });
+    this.moving.push({ gondola, count: perSide * 2, path: { at, length: length * 2 }, spacing: (length * 2) / (perSide * 2), speed: gondola ? 5 : 3.2, drop: yaw });
   }
 
   /** The red-roofed hotel, a simplified original massing at its surveyed position beside Hotel Main. */
@@ -350,13 +359,13 @@ export class Props {
   }
 
   update(time: number, camera: THREE.Vector3): void {
-    for (const l of this.moving) {
-      const n = l.mesh.count;
-      for (let i = 0; i < n; i++) {
-        const p = l.path.at((i * l.spacing + time * l.speed) % l.path.length);
-        l.mesh.setMatrixAt(i, this.tmp.makeRotationY(l.drop).setPosition(p));
+    for (const { mesh, gondola } of this.carriers) {
+      let k = 0;
+      for (const l of this.moving) {
+        if (l.gondola !== gondola) continue;
+        for (let i = 0; i < l.count; i++) mesh.setMatrixAt(k++, this.tmp.makeRotationY(l.drop).setPosition(l.path.at((i * l.spacing + time * l.speed) % l.path.length)));
       }
-      l.mesh.instanceMatrix.needsUpdate = true;
+      mesh.instanceMatrix.needsUpdate = true;
     }
     this.forest.update(camera);
   }

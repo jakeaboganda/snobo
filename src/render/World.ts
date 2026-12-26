@@ -19,6 +19,7 @@ import { Props } from './props.ts';
 import { SnowGrid } from './snowGrid.ts';
 import { SnowTrack } from './SnowTrack.ts';
 import { createBackdrop, TerrainMesh } from './TerrainMesh.ts';
+import type { VrSession } from '../xr/VrSession.ts';
 
 const RAD = Math.PI / 180;
 
@@ -57,6 +58,9 @@ export class World {
   private readonly sunDir = shared.uSunDir.value;
   private readonly pos = new THREE.Vector3();
   private readonly eye = new THREE.Vector3();
+  /** Where the picture is taken from, in the world: the camera itself, or the wearer of a headset. */
+  private readonly seen = new THREE.Vector3();
+  private vr: VrSession | null = null;
   private readonly ahead = new THREE.Vector3();
   /** How far the board tips off the smooth slope. */
   private tip = 0;
@@ -98,6 +102,7 @@ export class World {
   }
 
   resize(): void {
+    if (this.vr) return; // the headset sets its own size
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.renderer.setPixelRatio(this.pixelRatio);
@@ -109,8 +114,38 @@ export class World {
     else this.rig.camera.clearViewOffset();
     this.rig.camera.updateProjectionMatrix();
     const scale = (h * this.pixelRatio) / (2 * Math.tan((this.rig.camera.fov * RAD) / 2));
+    this.grains(scale);
+  }
+
+  /** Pixels a one metre wide snowflake covers one metre away. */
+  private grains(scale: number): void {
     for (const p of [this.spray, this.thrown]) p.material.uniforms.uScale.value = scale;
     (this.snowfall.material as THREE.ShaderMaterial).uniforms.uScale.value = scale;
+  }
+
+  private thin(): void {
+    const on = !!this.vr;
+    if (this.terrain) this.terrain.lite = on;
+    if (this.props) this.props.forest.lite = on;
+    this.backdrop?.geometry.userData.lite(on);
+  }
+
+  /** The scene as it stands, for a headset while there is nobody to follow. */
+  renderIdle(): void { this.renderer.render(this.scene, this.rig.camera); }
+
+  /** Lighter settings while a headset draws everything twice, and back again afterwards. */
+  setVr(vr: VrSession | null): void {
+    if (this.vr === vr) return;
+    if (this.vr) this.scene.remove(this.vr.rig);
+    this.vr = vr;
+    if (vr) this.scene.add(vr.rig);
+    this.sun.wide = !vr;
+    this.crowd.stereo = !!vr;
+    shared.uLite.value = vr ? 1 : 0;
+    this.thin();
+    this.sun.refresh();
+    this.rig.cut();
+    if (!vr) { this.rig.camera.scale.setScalar(1); this.resize(); }
   }
 
   load(m: Mountain): void {
@@ -162,6 +197,7 @@ export class World {
     this.lifts = new LiftScenery(m);
     this.track = new SnowTrack((x, z) => this.terrain!.renderedHeight(x, z), this.fog, this.grid.uniforms);
     this.scene.add(this.terrain.group, this.backdrop, this.props.group, this.lifts.group, this.track.mesh);
+    if (this.vr) this.thin();
     this.terrain.setShade(bakeTreeShade(this.props.forest.spots, m.field, this.sunDir));
     this.courseId = m.course.id;
     this.reflectSky(this.courseId);
@@ -212,6 +248,7 @@ export class World {
     this.time += dt;
     const height = (x: number, z: number) => this.terrain!.renderedHeight(x, z);
     // Detail is worth most in front of the camera, where the next turn goes.
+    const { vr } = this;
     this.rig.camera.getWorldDirection(this.ahead).setY(0).normalize();
     this.terrain.focus(this.renderer, s.x + this.ahead.x * 13, s.z + this.ahead.z * 13);
     this.pos.set(s.x, height(s.x, s.z) + s.air + s.hop, s.z);
@@ -224,32 +261,41 @@ export class World {
     this.avatar.update(s, c, stance, waistFold, this.pos.y, dt, height);
     this.avatar.eye(this.eye);
     if (s.fall) this.avatar.center(this.pos);
-    // A tumbling first-person view is nauseating, so falls are watched from behind.
-    const first = this.rig.mode === 'first' && !s.fall;
-    this.rig.update(s, this.pos, this.eye, height, dt, first);
+    // On a flat screen a tumbling first-person view is nauseating, so falls are watched from behind.
+    // In a headset it is watched from above instead, without turning or tilting the wearer.
+    const first = !!vr || (this.rig.mode === 'first' && !s.fall);
+    if (vr) {
+      if (s.fall) this.eye.copy(this.pos).y += 1.15;
+      this.rig.eyes.update(s, this.eye, this.pos.y, dt, !!s.fall);
+      vr.place(this.rig.eyes, s, dt);
+      const eye = this.renderer.xr.getCamera().cameras[0];
+      this.grains(eye?.viewport ? (eye.viewport.w * eye.projectionMatrix.elements[5]) / 2 : 900);
+    } else this.rig.update(s, this.pos, this.eye, height, dt, first);
+    this.rig.camera.getWorldPosition(this.seen);
     this.avatar.setFirstPerson(first);
     this.spray.update(s, dt, SURFACES[s.surface].depth);
-    this.props?.update(this.time, this.rig.camera.position);
+    this.props?.update(this.time, this.seen);
     this.people(resort, height, dt);
-    this.sky.position.copy(this.rig.camera.position);
+    this.sky.position.copy(this.seen);
     shared.uTime.value = this.time;
     this.sun.follow(this.pos, this.ahead, this.sunDir);
     if (this.snowfall.visible) {
       const u = (this.snowfall.material as THREE.ShaderMaterial).uniforms;
       u.uTime.value = this.time;
-      u.uCam.value.copy(this.rig.camera.position);
+      u.uCam.value.copy(this.seen);
     }
     this.grid.sync(this.renderer, s.x, s.z);
     this.renderer.info.reset();
-    this.pipeline.render();
+    // Post-processing works on one flat picture. A headset is drawn straight to its two eyes.
+    if (vr) this.renderer.render(this.scene, this.rig.camera); else this.pipeline.render();
     this.track?.flushed();
   }
 
   /** Riders, chairs and the snow they kick up. */
   private people(resort: ResortView | null, height: (x: number, z: number) => number, dt: number): void {
     const { crowd } = this;
-    const eye = this.rig.camera.position;
-    crowd.begin(eye, this.time, height);
+    const eye = this.seen;
+    crowd.begin(eye, this.ahead, this.time, height);
     const agents = resort?.agents ?? [];
     for (const a of agents) {
       const x = a.x - a.vx * resort!.behind;
@@ -277,7 +323,7 @@ export class World {
 
   /** Trade contact shading, bloom, then resolution, for frame rate when the GPU cannot hold 60 FPS. */
   adapt(frameMs: number): void {
-    if (frameMs > 100) return; // a stall, not a trend
+    if (frameMs > 100 || this.vr) return; // a stall, not a trend
     this.slow = Math.max(0, this.slow + (frameMs > 18.5 ? 1 : -1.5));
     if (this.slow > 50 && this.pipeline.shadeOn) {
       this.pipeline.shadeOn = false;

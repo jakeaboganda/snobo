@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { AgentView } from '../traffic/riders.ts';
 import { atmospheric } from './atmosphere.ts';
 import { fabricBump, REST_INVERSE } from './body.ts';
-import { figure, memory, Poser, type Act, type Figure, type Memory } from './figure.ts';
+import { figure, memory, Poser, wedgeOf, type Act, type Figure, type Memory } from './figure.ts';
 import { KIT, M, RIG, riderMesh } from './riderMesh.ts';
 
 /** Most riders of the traffic that can be drawn. */
@@ -14,6 +14,11 @@ const SLOTS = MAX_OTHERS + MAX_AGENTS;
 const CLOSE = 55;
 const MID = 140;
 const FULL = 20;
+/** In a headset, where every triangle is drawn twice. */
+const FULL_VR = 11;
+const MID_VR = 60;
+/** Reach of the wider of the two shadow squares left there. */
+const SHADE_VR = 40;
 /** `hue` of lift staff, who wear a uniform. */
 export const STAFF = -1;
 
@@ -84,6 +89,8 @@ const PAINT = `
           c = mix(c, trim, 0.9 * (1.0 - smoothstep(0.0, px, chestSlot)));
         }
         // Cuffs, elastic hem, and pack straps where a pack is worn.
+        // Raglan seam from the collar to the armpit; three panels on a raised hood.
+        c = mix(c, trim, 0.55 * ink(a - 0.085 - max(0.0, 0.56 - y) * 0.5, 0.0022, px) * smoothstep(0.3, 0.34, y));
         c = mix(c, trim, smoothstep(-px, px, a - 0.53)); c = mix(c, trim, 1.0 - smoothstep(-0.058 - px, -0.058 + px, y));
         bool pack = ((int(vLook[0].w) >> ${KIT.pack - 1}) & 1) == 1;
         if (pack) {
@@ -92,6 +99,7 @@ const PAINT = `
           if (vCut.x > 0.0) c = mix(c, web, ink(y - 0.34, 0.009, px) * step(a, 0.11));
         }
       }
+      else c = mix(c, mix(second, dark, 0.35), 0.6 * ink(a - 0.052, 0.0025, px));
     } else if (vPart == ${M.pants}) {
       sheenOf = 0.5; roughOf = 0.8; c = pants;
       vec3 panel = mix(pants, dark, 0.65);
@@ -105,6 +113,7 @@ const PAINT = `
     } else if (vPart == ${M.hat}) { c = mix(hat, dark, 0.9 * ink(vCut.z, 0.009, px) * step(0.05, y) * step(0.5, hashOf(5.0))); roughOf = 0.42; coatOf = 0.5; }
     else if (vPart == ${M.knit}) { c = mix(hat, second, step(0.45, hashOf(6.0)) * step(0.5, fract(y * 22.0)) * step(0.08, y)); roughOf = 0.95; sheenOf = 0.75; }
     else if (vPart == ${M.lens}) { c = vec3(0.02); roughOf = 0.07; metalOf = 0.0; coatOf = 1.0; }
+    else if (vPart == ${M.skin} && y < -0.05 + 0.05 * max(0.0, 0.05 - vCut.x) - 0.010 * cos(vCut.z * 30.0)) { c = mix(second, dark, 0.4) * (0.92 + 0.08 * sin(y * 260.0) * (1.0 - smoothstep(0.001, 0.006, px))); roughOf = 0.95; sheenOf = 0.6; }
     else if (vPart == ${M.skin}) { c = mix(vec3(0.56, 0.33, 0.22), vec3(0.42, 0.22, 0.14), hashOf(8.0)); roughOf = 0.6; }
     else if (vPart == ${M.wool}) { c = mix(second, dark, 0.4) * (0.92 + 0.08 * sin(y * 260.0) * (1.0 - smoothstep(0.001, 0.006, px))); roughOf = 0.95; sheenOf = 0.6; }
     else if (vPart == ${M.glove}) { c = mix(dark * 1.4, vec3(0.30, 0.17, 0.08), step(0.6, hashOf(9.0))); roughOf = 0.7; }
@@ -138,14 +147,18 @@ export class Crowd {
   private readonly data = new Float32Array(TEXELS * SLOTS * 4);
   private readonly table = new THREE.DataTexture(this.data, TEXELS, SLOTS, THREE.RGBAFormat, THREE.FloatType);
   private readonly weave = fabricBump();
-  private readonly levels: { mesh: THREE.Mesh<THREE.InstancedBufferGeometry>; slots: THREE.InstancedBufferAttribute; n: number }[];
+  private readonly levels: { mesh: THREE.Mesh<THREE.InstancedBufferGeometry>; slots: THREE.InstancedBufferAttribute; n: number; shades: number }[];
   private readonly materials: THREE.Material[];
   private readonly hues = new Float32Array(SLOTS).fill(-2);
   private readonly skis = new Uint8Array(SLOTS).fill(9);
   private readonly poled = new Uint8Array(SLOTS);
   private readonly far = new Float32Array(SLOTS);
+  /** Metres in front of the viewer, negative behind. */
+  private readonly front = new Float32Array(SLOTS);
+  private readonly ahead = new THREE.Vector3(0, 0, -1);
   private readonly shown = new Uint8Array(SLOTS);
   private readonly drawn = new Float64Array(SLOTS).fill(-1);
+  private readonly yaws = new Float64Array(SLOTS);
   private readonly memories: Memory[] = Array.from({ length: SLOTS }, memory);
   private readonly order: number[] = [];
   private readonly poser = new Poser();
@@ -153,6 +166,8 @@ export class Crowd {
   private readonly eye = new THREE.Vector3();
   private readonly m = new THREE.Matrix4();
   private readonly c = new THREE.Color();
+  /** Drawing for a headset. */
+  stereo = false;
   private others = 0;
   private frame = 0;
   private time = 0;
@@ -211,13 +226,18 @@ export class Crowd {
       mesh.castShadow = k < 2;
       mesh.receiveShadow = k < 2;
       mesh.matrixAutoUpdate = false;
+      // Riders are sorted by distance, so those too far off to throw a shadow are the last ones.
+      const level = { mesh, slots, n: 0, shades: 0 };
+      mesh.onBeforeShadow = () => { g.instanceCount = level.shades; };
+      mesh.onAfterShadow = () => { g.instanceCount = level.n; };
       this.group.add(mesh);
-      return { mesh, slots, n: 0 };
+      return level;
     });
   }
 
   /** Start a frame seen from `eye`; `height` is the snow as drawn. */
-  begin(eye: THREE.Vector3, time: number, height: (x: number, z: number) => number): void {
+  begin(eye: THREE.Vector3, ahead: THREE.Vector3, time: number, height: (x: number, z: number) => number): void {
+    this.ahead.copy(ahead);
     this.frame++;
     this.others = 0;
     this.time = time;
@@ -240,10 +260,19 @@ export class Crowd {
     const side = downhill && across ? (Math.sin(a.board) > 0 ? -1 : 1) : a.ski ? (a.side > 0 ? 1 : -1) : a.stance;
     const green = Math.max(0, 1 - a.skill / 0.5);
     this.put(MAX_OTHERS + a.id, {
-      x, y, z, yaw: Math.atan2(a.tx, -a.tz) + a.board, act, ski: a.ski, t: a.act === 'parked' ? this.time + a.id * 3 : a.t, phase: p.phase,
+      x, y, z, yaw: this.turn(MAX_OTHERS + a.id, Math.atan2(a.tx, -a.tz) + a.board), act, ski: a.ski, t: a.act === 'parked' ? this.time + a.id * 3 : a.t, phase: p.phase,
       pitch: p.pitch, roll: p.roll, lean: a.lean, hip: a.act === 'ride' && !(novice && !a.ski) ? p.hip : 0, knee: p.knee, twist: p.twist, look: p.look, armL: p.armL, armR: p.armR,
-      side, pole: a.ski ? a.pole : 0, wedge: a.ski && a.act === 'ride' ? 0.36 * Math.max(0, 1 - a.skill / 0.3) : 0, lift: a.lift, stoop: 0.8 * green * green, startle: a.startle, hue: a.hue, poles: a.ski,
+      side, pole: a.ski ? a.pole : 0, wedge: a.ski && a.act === 'ride' ? wedgeOf(a.skill) : 0, lift: a.lift, stoop: 0.8 * green * green, startle: a.startle, hue: a.hue, poles: a.ski,
     });
+  }
+
+  /** Boards and skis swing round, they do not jump: limit how fast the drawn heading follows. */
+  private turn(slot: number, yaw: number): number {
+    const dt = this.shown[slot] && this.drawn[slot] >= 0 ? this.time - this.drawn[slot] : 99;
+    const was = this.yaws[slot];
+    const off = Math.atan2(Math.sin(yaw - was), Math.cos(yaw - was));
+    const most = dt > 1 || dt <= 0 ? 9 : 7 * dt;
+    return (this.yaws[slot] = was + Math.max(-most, Math.min(most, off)));
   }
 
   /** Draw someone at a lift. */
@@ -258,9 +287,14 @@ export class Crowd {
       if (this.shown[i]) order.push(i);
     }
     order.sort((a, b) => this.far[a] - this.far[b]);
-    for (const l of levels) l.n = 0;
+    for (const l of levels) l.n = l.shades = 0;
+    const { stereo } = this;
     order.forEach((slot, rank) => {
-      const l = levels[this.far[slot] < CLOSE && rank < FULL ? 0 : this.far[slot] < MID ? 1 : 2];
+      const far = this.far[slot];
+      // Nobody behind a headset is drawn, except those close enough for their shadow to show.
+      if (stereo && far > 15 && this.front[slot] < -0.15 * far) return;
+      const l = levels[far < CLOSE && rank < (stereo ? FULL_VR : FULL) ? 0 : far < (stereo ? MID_VR : MID) ? 1 : 2];
+      if (!stereo || far < SHADE_VR) l.shades++;
       l.slots.array[l.n++] = slot;
     });
     for (const l of levels) { l.mesh.geometry.instanceCount = l.n; l.mesh.visible = l.n > 0; l.slots.needsUpdate = true; }
@@ -270,6 +304,7 @@ export class Crowd {
   private put(slot: number, f: Figure): void {
     if (this.hues[slot] !== Math.fround(f.hue) || this.skis[slot] !== +f.ski || this.poled[slot] !== +f.poles) this.dress(slot, f);
     this.far[slot] = Math.hypot(f.x - this.eye.x, f.z - this.eye.z);
+    this.front[slot] = (f.x - this.eye.x) * this.ahead.x + (f.z - this.eye.z) * this.ahead.z;
     const near = this.far[slot] < CLOSE;
     const dt = this.shown[slot] && this.drawn[slot] >= 0 ? this.time - this.drawn[slot] : 99;
     this.shown[slot] = 1;

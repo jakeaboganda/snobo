@@ -34,7 +34,7 @@ export function strike(a: Agent, on: Ground): void {
   const calm = smooth(0.4, 0.9, a.skill);
   const tilt = Math.min(1, Math.abs(a.lean));
   const rough = Math.min(1, a.crud + a.ice);
-  const flail = (1 - calm) * (0.1 + 0.5 * rough) * Math.min(1, a.speed / 3) + 0.6 * Math.min(1, a.startle) + (a.lift > 0.05 ? 0.35 : 0);
+  const flail = (1 - calm) * (0.04 + 0.4 * rough) * Math.min(1, a.speed / 3) + 0.6 * Math.min(1, a.startle) + (a.lift > 0.05 ? 0.35 : 0);
   p.phase = a.act === 'ride' ? clamp((a.rel * a.side) / Math.max(0.1, a.swing) / 2 + 0.5, 0, 1) : clamp(a.t / clamp(a.until, 1, 6), 0, 1);
   if (a.act !== 'ride') {
     p.hip = p.twist = p.look = 0;
@@ -48,8 +48,8 @@ export function strike(a: Agent, on: Ground): void {
     p.hip = -0.3;
     p.twist = 0.2 * a.side;
     p.look = 0.7 * a.side;
-    p.armL = 0.7 + 0.25 * sin(a.t * 5 + a.id) + flail * sin(a.t * 9);
-    p.armR = 0.7 - 0.25 * sin(a.t * 5 + a.id) - flail * sin(a.t * 8 + 1);
+    p.armL = 0.5 + 0.12 * sin(a.t * 5 + a.id) + flail * sin(a.t * 9);
+    p.armR = 0.5 - 0.12 * sin(a.t * 5 + a.id) - flail * sin(a.t * 8 + 1);
     return;
   }
   const inside = a.lean > 0 ? 1 : -1;
@@ -57,7 +57,7 @@ export function strike(a: Agent, on: Ground): void {
   // Beginners throw their shoulders the other way to get round; good riders keep them quiet, square to the hill.
   p.twist = -0.5 * a.side * (1 - calm) * Math.min(1, a.slip / 18) - 0.55 * calm * clamp(a.board, -1.1, 1.1);
   p.look = clamp(-0.8 * calm * a.board + 0.25 * a.side, -1.1, 1.1);
-  const base = a.ski ? 0.3 + 0.35 * (1 - calm) : 0.35 + 0.4 * (1 - calm);
+  const base = 0.3 + 0.2 * (1 - calm);
   const reach = calm * smooth(0.62, 0.95, tilt) * (a.ski ? 0.5 : 1);
   p.armL = base + flail * sin(a.t * 9 + a.id) - (inside < 0 ? 1.1 * reach : -0.25 * reach);
   p.armR = base - flail * sin(a.t * 8 + a.id) - (inside > 0 ? 1.1 * reach : -0.25 * reach);

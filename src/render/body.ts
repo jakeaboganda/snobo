@@ -159,25 +159,47 @@ const creases = (size: number, phase: number, from: number, to: number) => (t: n
   return size * bunch * wave;
 };
 
+/** A hood lying on the back: a flat, folded bag under a soft rim that runs round the neck. */
+export function hoodShape(fine: boolean): Shape {
+  const rim: Shape[] = [];
+  const at: P3[] = [[0.02, 0.555, -0.098], [-0.05, 0.6, -0.094], [-0.108, 0.602, -0.045], [-0.108, 0.602, 0.045], [-0.05, 0.6, 0.094], [0.02, 0.555, 0.098]];
+  for (let i = 0; i < 5; i++) rim.push(limb(at[i], at[i + 1], i === 0 ? 0.012 : 0.022, i === 4 ? 0.012 : 0.022));
+  const k = fine ? 1 : 0;
+  return (x, y, z) => {
+    // Hangs to a rounded point between the shoulder blades.
+    let d = blob(x + 0.118 + 0.12 * (y - 0.5), y - 0.5, z, 0.043, 0.115, 0.075 + 0.05 * step01(0.4, 0.56, y));
+    let r = rim[0](x, y, z);
+    for (let i = 1; i < 5; i++) r = join(r, rim[i](x, y, z), 0.02);
+    d = join(d, r, 0.035);
+    d = cut(d, -blob(x + 0.055, y - 0.64, z, 0.05, 0.08, 0.078), 0.02);
+    return d - k * 0.0045 * Math.sin(y * 62 + 9 * Math.abs(z) * 3 + 1.5 * Math.sin(z * 23)) * step01(0.6, 0.5, y);
+  };
+}
+
 export function jacketShape(fine: boolean, hood = true): Shape {
   const k = fine ? 1 : 0;
   const arms = REST.flatMap((r, i) => [
-    limb(mix3(r.shoulder, r.elbow, -0.05), r.elbow, 0.081, 0.069, creases(0.0034 * k, i * 2 + 1, 0, 0.5)),
+    limb(mix3(r.shoulder, r.elbow, -0.02), r.elbow, 0.074, 0.067, creases(0.0034 * k, i * 2 + 1, 0, 0.5)),
     limb(r.elbow, mix3(r.elbow, r.hand, 0.92), 0.069, 0.058, creases(0.0034 * k, i * 2 + 1, 0.5, 1)),
   ]);
-  const yoke = limb([-0.012, 0.462, -0.13], [-0.012, 0.462, 0.13], 0.088, 0.088);
+  // Shoulders slope from the neck to the arms, and the sleeves grow out of them without a corner.
+  const yoke = [-1, 1].map((s) => limb([-0.014, 0.5, s * 0.035], [-0.01, 0.452, s * 0.158], 0.082, 0.07));
+  const bag = hood ? hoodShape(fine) : null;
+  const collar = limb([-0.012, 0.5, 0], [0.004, 0.64, 0], 0.09, 0.084);
   return (x, y, z) => {
     // Trunk: broad chest, eased waist, a hem that hangs clear of the hips.
     const sag = k * (0.0042 * Math.sin(y * 44 + 2 * Math.sin(z * 11) + x * 9) * (step01(0.3, 0.05, y) + 0.3) + 0.002 * Math.sin(z * 58 + y * 17));
-    let d = join(blob(x + 0.005, y - 0.32, z, 0.148, 0.235, 0.2), blob(x, y - 0.03, z, 0.158, 0.27, 0.192), 0.09);
-    d = join(d, yoke(x, y, z), 0.06) - sag;
-    for (const a of arms) d = join(d, a(x, y, z), 0.035);
+    let d = join(blob(x + 0.005, y - 0.32, z, 0.148, 0.235, 0.2), blob(x, y - 0.03, z, 0.166, 0.27, 0.198), 0.09);
+    for (const s of yoke) d = join(d, s(x, y, z), 0.06);
+    d -= sag;
+    for (const a of arms) d = join(d, a(x, y, z), 0.035 + 0.03 * step01(0.3, 0.42, y));
     // Stand-up collar and the hood lying behind it.
-    d = join(d, limb([-0.012, 0.52, 0], [0, 0.6, 0], 0.082, 0.078)(x, y, z), 0.03);
-    if (hood) d = join(d, blob(x + 0.105, y - 0.52, z, 0.062, 0.07, 0.115), 0.025);
+    d = join(d, collar(x, y, z), 0.045);
+    if (bag) d = join(d, bag(x, y, z), 0.015);
     // Open bottom edge and neck.
     d = cut(d, -(y + 0.085 + 0.008 * Math.sin(z * 16)), 0.02);
-    return cut(d, y - 0.6, 0.012);
+    // The collar comes up to the chin, higher behind than in front, over the neck warmer.
+    return cut(d, y - 0.628 + 0.2 * x, 0.012);
   };
 }
 
@@ -191,23 +213,23 @@ export function pantsShape(fine: boolean): Shape {
     const gap = fine ? 0.02 : 0.036;
     return (x: number, y: number, z: number) => cut(cut(join(thigh(x, y, z), shin(x, y, z), 0.03), -(y + 0.845), 0.012), gap * step01(-0.09, -0.15, y) - own * z - 0.2 * step01(-0.12, -0.08, y), 0.02);
   });
-  return (x, y, z) => join(blob(x, y - 0.0, z, 0.128, 0.13, 0.158), join(legs[0](x, y, z), legs[1](x, y, z), 0.02), 0.05);
+  return (x, y, z) => join(blob(x, y - 0.0, z, 0.122, 0.13, 0.152), join(legs[0](x, y, z), legs[1](x, y, z), 0.02), 0.05);
 }
 
 const col = (s: string) => new THREE.Color(s);
 
 /** Outer clothing for the player, about 1.2 cm between vertices. */
-export function outfit(): { jacket: THREE.BufferGeometry; sleeves: THREE.BufferGeometry; pants: THREE.BufferGeometry } {
+export function outfit(): { jacket: THREE.BufferGeometry; torso: THREE.BufferGeometry; pants: THREE.BufferGeometry } {
   const jacket = skin(surface(jacketShape(true), [-0.22, -0.2, -0.72], [0.22, 0.64, 0.72], 0.0125));
-  // The arms alone, for looking out through the rider's own eyes.
+  // The same jacket without its collar and hood, for looking out through the rider's own eyes.
   const index = jacket.getIndex()!.array;
-  const bone = jacket.getAttribute('skinIndex');
-  const arm = (v: number) => bone.getX(v) >= B.upper;
+  const at = jacket.getAttribute('position');
+  const low = (v: number) => at.getY(v) < 0.5 - 0.9 * Math.max(0, 0.1 - Math.abs(at.getZ(v))) || Math.abs(at.getZ(v)) > 0.17;
   const kept: number[] = [];
-  for (let i = 0; i < index.length; i += 3) if (arm(index[i]) && arm(index[i + 1]) && arm(index[i + 2])) kept.push(index[i], index[i + 1], index[i + 2]);
-  const sleeves = new THREE.BufferGeometry();
-  for (const [name, a] of Object.entries(jacket.attributes)) sleeves.setAttribute(name, a);
-  sleeves.setIndex(kept);
+  for (let i = 0; i < index.length; i += 3) if (low(index[i]) && low(index[i + 1]) && low(index[i + 2])) kept.push(index[i], index[i + 1], index[i + 2]);
+  const torso = new THREE.BufferGeometry();
+  for (const [name, a] of Object.entries(jacket.attributes)) torso.setAttribute(name, a);
+  torso.setIndex(kept);
   const pants = skin(surface(pantsShape(true), [-0.2, -0.9, -0.3], [0.22, 0.19, 0.3], 0.0125));
   const cloth = col('#2c3a4b'); const patch = col('#1b242f');
   dye(pants, (x, y, z, c) => {
@@ -215,7 +237,7 @@ export function outfit(): { jacket: THREE.BufferGeometry; sleeves: THREE.BufferG
     // Outer seam.
     c.lerp(patch, 0.7 * step01(0.008, 0.003, Math.abs(x - 0.01)) * step01(0.14, 0.16, Math.abs(z)));
   });
-  return { jacket, sleeves, pants };
+  return { jacket, torso, pants };
 }
 
 export interface Joints { ankle: [V3, V3]; knee: [V3, V3]; hip: [V3, V3]; shoulder: [V3, V3]; elbow: [V3, V3]; hand: [V3, V3] }

@@ -7,7 +7,7 @@ const OVER_HOLD_EDGE = 76;
 const NEUTRAL_FLEX = 0.35;
 
 /** Exponential approach with a slew limit, so keys behave like a body rather than a switch. */
-function approach(v: number, target: number, tau: number, maxRate: number, dt: number): number {
+export function approach(v: number, target: number, tau: number, maxRate: number, dt: number): number {
   const d = (target - v) * (1 - Math.exp(-dt / tau));
   const m = maxRate * dt;
   return v + Math.max(-m, Math.min(m, d));

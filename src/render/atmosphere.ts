@@ -4,6 +4,8 @@ import * as THREE from 'three';
 export const shared = {
   uSunDir: { value: new THREE.Vector3(0, 1, 0) },
   uHaze: { value: new THREE.Color('#ffffff') },
+  /** 1 in a headset: leaves out the finest snow detail far away. */
+  uLite: { value: 0 },
   /** Trees closer than `uTreeNear` to `uTreeCenter` are drawn by the detailed pool instead. */
   uTreeCenter: { value: new THREE.Vector3() },
   uTreeNear: { value: 0 },
@@ -62,8 +64,10 @@ export function atmospheric<M extends THREE.Material>(mat: M, key: string, patch
       .replace('#include <fog_pars_vertex>', '#include <fog_pars_vertex>\nvarying vec3 vFogDir; uniform vec3 uTreeCenter; uniform float uTreeNear;')
       .replace('#include <fog_vertex>', '#include <fog_vertex>\nvFogDir = mvPosition.xyz * mat3(viewMatrix);');
     s.fragmentShader = s.fragmentShader
-      .replace('#include <fog_pars_fragment>', '#include <fog_pars_fragment>\nvarying vec3 vFogDir; uniform vec3 uSunDir, uHaze, uTreeCenter; uniform float uClear, uTime, uHazeBase;' + SCATTER)
-      .replace('#include <fog_fragment>', `{
+      .replace('#include <fog_pars_fragment>', '#include <fog_pars_fragment>\nvarying vec3 vFogDir; uniform vec3 uSunDir, uHaze, uTreeCenter; uniform float uClear, uTime, uHazeBase, uLite;' + SCATTER)
+      .replace('#include <fog_fragment>', '')
+      // Haze belongs to the light in the scene, so it comes before tone mapping wherever that happens.
+      .replace('#include <tonemapping_fragment>', `{
         float far = length(vFogDir);
         vec3 way = vFogDir / max(far, 1e-3);
         // Haze thins out with height, so valleys fill up while the summits stay clear.
@@ -73,7 +77,8 @@ export function atmospheric<M extends THREE.Material>(mat: M, key: string, patch
         vec3 through = mix(vec3(exp(-fogDensity * fogDensity * far * far)), exp(-1.15 * fogDensity * far * thick * vec3(0.72, 0.92, 1.25)), uClear);
         vec3 air = uClear > 0.5 ? scattered(normalize(vec3(way.x, max(way.y, 0.03), way.z)), uSunDir) : fogColor;
         gl_FragColor.rgb = gl_FragColor.rgb * through + air * (1.0 - through);
-      }`);
+      }
+      #include <tonemapping_fragment>`);
     patch?.(s);
   };
   mat.customProgramCacheKey = () => key;
@@ -111,6 +116,7 @@ export function createSky(): THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMateri
         c += uGlow * vec3(1.0, 0.94, 0.84) * (smoothstep(0.99985, 0.99995, s) * 30.0 * (1.0 - uPhoto) + pow(s, 900.0) * 2.0 + pow(s, 60.0) * 0.10);
         c = mix(c, vec3(0.62, 0.68, 0.76) * mix(0.9, 1.0, uGlow), uPhoto * smoothstep(0.01, -0.06, d.y));
         gl_FragColor = vec4(c, 1.0);
+        #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }`,
   }));

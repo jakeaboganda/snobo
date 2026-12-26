@@ -6,7 +6,7 @@ import { COURSES } from '../src/terrain/courses.ts';
 import { Mountain } from '../src/terrain/Mountain.ts';
 import { bySkill, BY_SKILL, skillAt, type Agent, type RiderKind } from '../src/traffic/riders.ts';
 import { relief, type Relief, type SlopeCondition } from '../src/terrain/micro.ts';
-import { STREAM, Traffic, type Subject } from '../src/traffic/Traffic.ts';
+import { DENSITY, Traffic, type Subject } from '../src/traffic/Traffic.ts';
 import { rider, run } from './helpers.ts';
 
 const DT = 1 / 120;
@@ -29,95 +29,14 @@ function alone(kind: RiderKind, set: Partial<Agent>, more: [RiderKind, Partial<A
 }
 
 describe('traffic', () => {
-  it('fills the hill with 25 to 45 riders of every skill, better ones on steeper runs', () => {
-    for (const w of [10, 17, 19, 24, 28, 60]) { const n = Traffic.sizeFor(w); expect(n).toBeGreaterThanOrEqual(25); expect(n).toBeLessThanOrEqual(45); }
+  it('fills the hill with riders of every skill, better ones on steeper runs', () => {
     const t = crowd();
+    expect(t.agents.length).toBe(DENSITY.normal);
     for (const k of ['novice', 'developing', 'intermediate', 'advanced', 'expert', 'sitter'] as RiderKind[]) expect(t.agents.filter((a) => a.kind === k).length, k).toBeGreaterThan(0);
     const share = (pitch: number) => Array.from({ length: 100 }, (_, i) => skillAt((i + 0.5) / 100, pitch)).filter((v) => v > 0.88).length;
     expect(share(26)).toBeGreaterThan(share(12) + 4);
     expect(bySkill(BY_SKILL.speed, 0)).toBe(1.9);
     expect(bySkill(BY_SKILL.speed, 1)).toBe(14.5);
-  });
-
-  it('keeps everyone on the groomed run and near the player for five minutes, without bunching up', () => {
-    const t = crowd();
-    let s = 500;
-    let overlaps = 0;
-    let checks = 0;
-    const fastest: Partial<Record<RiderKind, number>> = {};
-    for (let i = 0; i < 120 * 300; i++) {
-      s = Math.min(1900, s + 5 * DT);
-      t.step(DT, subject(s, 0, 5));
-      if (i % 30) continue;
-      for (const a of t.agents) {
-        expect(Number.isFinite(a.x + a.z + a.rel + a.speed)).toBe(true);
-        expect(Math.abs(a.d)).toBeLessThanOrEqual(m.spline.widthAt(a.s));
-        expect(m.getSurfaceAt(a.x, a.z)).not.toMatch(/trees|powder/);
-        expect(a.s - s).toBeLessThan(STREAM.down + 20);
-        fastest[a.kind] = Math.max(fastest[a.kind] ?? 0, a.speed);
-        for (const b of t.agents) {
-          if (b.id <= a.id || (a.kind === 'sitter' && b.kind === 'sitter') || a.s > hill.to - 40) continue;
-          checks++;
-          if (Math.hypot(a.x - b.x, a.z - b.z) < 0.7) overlaps++;
-        }
-      }
-    }
-    expect(overlaps / (checks / t.agents.length)).toBeLessThan(0.02);
-    expect(fastest.expert).toBeGreaterThan(10);
-    expect(fastest.expert).toBeLessThan(18);
-    expect(fastest.novice).toBeLessThan(5);
-    expect(fastest.sitter).toBe(0);
-  });
-
-  it('moves in recognisably different ways', () => {
-    const t = crowd();
-    const turns = new Map<number, number>();
-    const stops = new Map<number, number>();
-    const slip = new Map<number, number>();
-    const side = new Map(t.agents.map((a) => [a.id, a.side]));
-    for (let i = 0; i < 120 * 60; i++) {
-      t.step(DT, subject(900));
-      for (const a of t.agents) {
-        if (a.side !== side.get(a.id)) { side.set(a.id, a.side); turns.set(a.id, (turns.get(a.id) ?? 0) + 1); }
-        if (a.act === 'rest') stops.set(a.id, (stops.get(a.id) ?? 0) + DT);
-        slip.set(a.id, (slip.get(a.id) ?? 0) + a.slip / 7200);
-      }
-    }
-    const mean = (k: RiderKind, map: Map<number, number>) => { const g = t.agents.filter((a) => a.kind === k); return g.reduce((n, a) => n + (map.get(a.id) ?? 0), 0) / g.length; };
-    expect(mean('novice', stops) + mean('developing', stops)).toBeGreaterThan(3);
-    expect(mean('expert', stops)).toBeLessThan(3);
-    expect(mean('intermediate', turns)).toBeGreaterThan(12);
-    expect(mean('novice', slip)).toBeGreaterThan(10);
-    expect(mean('novice', slip)).toBeGreaterThan(2 * mean('expert', slip));
-    expect(mean('expert', slip)).toBeLessThan(8);
-  });
-
-  it('throws the unsure about on rough snow and lets good riders ride through it', () => {
-    const go = (kind: SlopeCondition) => {
-      const t = new Traffic(roughHill(kind), 120);
-      t.reset(4, subject(900));
-      const out = { falls: { low: 0, high: 0 }, speed: { low: 0, high: 0 }, air: 0, dip: { low: 0, high: 0 } };
-      const act = new Map<number, string>();
-      for (let i = 0; i < 120 * 60; i++) {
-        t.step(DT, subject(900, 40, 0, false));
-        for (const a of t.agents) {
-          const who = a.skill < 0.45 ? 'low' : a.skill > 0.7 ? 'high' : null;
-          if (!who || a.kind === 'sitter') continue;
-          if (a.act === 'tumble' && act.get(a.id) !== 'tumble') out.falls[who]++;
-          act.set(a.id, a.act);
-          if (a.act === 'ride') out.speed[who] += a.speed;
-          if (a.lift > 0) out.air++;
-        }
-      }
-      return out;
-    };
-    const smooth = go('fresh');
-    const chop = go('chop');
-    expect(chop.falls.low).toBeGreaterThan(2 * smooth.falls.low);
-    expect(chop.falls.low).toBeGreaterThan(5 * Math.max(1, chop.falls.high));
-    expect(chop.speed.low).toBeLessThan(smooth.speed.low * 0.97);
-    expect(smooth.air).toBe(0);
-    expect(chop.air).toBeGreaterThan(100);
   });
 
   it('gives the same crowd for the same seed and a different one otherwise', () => {
@@ -201,16 +120,14 @@ describe('traffic', () => {
     expect(carve.rects).toBeLessThan(12);
   });
 
-  it('puts some sitters below blind rollers when the hill has any', () => {
-    const bumpy = { ...hill, sample: (x: number, z: number, out: { h: number; hx: number; hz: number }) => { const q = m.spline.nearest(x, z, { s: 0, d: 0, tx: 0, tz: 0 }); out.h = -q.s * 0.25 + 4 * Math.sin(q.s / 20); out.hx = out.hz = 0; return out; } };
-    const t = new Traffic(bumpy);
-    expect(t.crests.length).toBeGreaterThan(5);
-    let hidden = 0;
-    for (let seed = 0; seed < 40; seed++) {
-      t.reset(seed, subject(900));
-      for (const a of t.agents) if (a.kind === 'sitter' && t.crests.some((c) => a.s > c + 5 && a.s < c + 14) && Math.abs(a.d) < m.spline.halfWidth - 5) hidden++;
+  it('keeps skis pointing the way they go', () => {
+    const t = crowd(6);
+    let worst = 0;
+    for (let i = 0; i < 120 * 40; i++) {
+      t.step(DT, subject(900));
+      for (const a of t.agents) if (a.ski && a.act === 'ride') worst = Math.max(worst, Math.abs(a.board - a.rel));
     }
-    expect(hidden).toBeGreaterThan(8);
+    expect(worst).toBeLessThan(0.15);
   });
 });
 

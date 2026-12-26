@@ -25,6 +25,7 @@ import type { LiftView } from './render/LiftScenery.ts';
 import { MAX_AGENTS } from './render/Crowd.ts';
 import { World } from './render/World.ts';
 import { loopPrompt, type UnloadGrade } from './resort/ResortLoopState.ts';
+import { DENSITY } from './traffic/Traffic.ts';
 import { ResortSim, type SimOptions } from './resort/ResortSim.ts';
 import { SnowField, type Rect, type SnowSource } from './snow/SnowField.ts';
 import { CONDITIONS, type SlopeCondition } from './terrain/micro.ts';
@@ -36,8 +37,13 @@ import { CalibrationWizard } from './ui/CalibrationWizard.ts';
 import { h } from './ui/dom.ts';
 import { Hud, type Cue, type LiftPanel } from './ui/Hud.ts';
 import { ReplayBar } from './ui/ReplayBar.ts';
-import { askPngScale, renderMenu, renderPause, renderReport, type Settings } from './ui/screens.ts';
+import { askPngScale, renderMenu, renderPause, renderReport, type Settings, type VrSupport } from './ui/screens.ts';
 import { drawPose } from './ui/WebcamPip.ts';
+import { Haptics } from './xr/haptics.ts';
+import type { Readings } from './xr/panels.ts';
+import { PicoInputController } from './xr/PicoInputController.ts';
+import { change, reportLines, samePlan, settingRows, stanceLines, type Plan } from './xr/screens.ts';
+import { VR_DEFAULTS, VrSession, vrSupport } from './xr/VrSession.ts';
 
 type Mode = 'menu' | 'countdown' | 'running' | 'paused' | 'report' | 'replay' | 'busy';
 const STORE = 'carving-trainer';
@@ -53,9 +59,12 @@ function storedEngine(): EngineKind {
 }
 
 function loadSettings(): Settings {
-  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'carve', roll: true, flow: 'loop', traffic: true, crowd: 'normal', slope: 'chop', engine: 'wasm' };
+  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'carve', roll: true, flow: 'loop', traffic: true, crowd: 'normal', slope: 'chop', engine: 'wasm', vr: { ...VR_DEFAULTS } };
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(STORE) ?? '{}'), ...FORCED, ...SLOPE };
+    const saved: Settings = { ...defaults, ...JSON.parse(localStorage.getItem(STORE) ?? '{}'), ...FORCED, ...SLOPE };
+    if (!(saved.crowd in DENSITY)) saved.crowd = 'normal';
+    saved.vr = { ...defaults.vr, ...saved.vr };
+    return saved;
   } catch {
     return defaults;
   }
@@ -127,6 +136,7 @@ class App {
   /** The live resort, set aside while an earlier lap is replayed. */
   private aside: unknown = null;
   private readonly gaze = { yaw: 0, pitch: -0.12 };
+  private dragging = false;
   private demo: DemoRider | null = null;
   private drill: Drill = createDrill('free', null as never, 'heel', 1);
   private telemetry = new TelemetryRecorder();
@@ -145,8 +155,20 @@ class App {
   private stoppedFor = 0;
   private waistBreak = false;
   private shown: Lap | null = null;
+  private carryOn = false;
   private bankedFor = 0;
   private eyesDownFor = 0;
+
+  private support: VrSupport = 'asking';
+  private vr: VrSession | null = null;
+  private readonly pico = new PicoInputController();
+  private readonly haptics = new Haptics();
+  /** Changes made in the headset's menu, waiting for the next run. */
+  private plan: Plan = { course: '', slope: 'chop', crowd: 'normal' };
+  /** Taking the neutral stance: seconds left of holding still, or null while waiting for the trigger. */
+  private stance: { left: number | null; note: string | null; resume: boolean } | null = null;
+  private notice: { text: string; until: number } | null = null;
+  private readonly readings: Readings = { speed: 0, pitch: 0, elevation: 0, edge: 0, natural: null, purity: null, cue: null, fps: 72, target: 72, ms: 0 };
 
   constructor() {
     this.ui.append(this.pip, this.count, this.menuEl, this.overlay, this.bar.root, h('div.in-run-credit', {}, `${GSI_ATTRIBUTION} · © OpenStreetMap`));
@@ -157,7 +179,10 @@ class App {
     this.setupGaze();
     this.showMenu();
     void this.selectCourse(this.settings.course);
-    requestAnimationFrame((t) => { this.last = t; this.frame(t); });
+    void vrSupport().then((v) => { this.support = v; this.menu(); });
+    // The renderer's own loop, because a headset runs at its own pace. Physics keeps its 120 Hz either way.
+    this.last = performance.now();
+    this.world.renderer.setAnimationLoop(this.frame);
   }
 
   // --- Terrain ---
@@ -235,10 +260,11 @@ class App {
     });
   }
 
-  /** Drag the mountain to look around from the chair. */
+  /** Drag the mountain to look around, from the chair or in first person. */
   private setupGaze(): void {
     const canvas = this.world.renderer.domElement;
-    canvas.addEventListener('pointerdown', (e) => canvas.setPointerCapture(e.pointerId));
+    canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); this.dragging = true; });
+    for (const end of ['pointerup', 'pointercancel'] as const) canvas.addEventListener(end, () => { this.dragging = false; });
     canvas.addEventListener('pointermove', (e) => {
       if (!canvas.hasPointerCapture(e.pointerId)) return;
       this.turnGaze(-e.movementX * 0.005, e.movementY * 0.004);
@@ -247,7 +273,7 @@ class App {
 
   private turnGaze(yaw: number, pitch: number): void {
     this.gaze.yaw = Math.max(-2.8, Math.min(2.8, this.gaze.yaw + yaw));
-    this.gaze.pitch = Math.max(-1, Math.min(0.6, this.gaze.pitch + pitch));
+    this.gaze.pitch = Math.max(this.world.rig.mode === 'first' ? -1.4 : -1, Math.min(0.6, this.gaze.pitch + pitch));
   }
 
   // --- Screens ---
@@ -259,7 +285,7 @@ class App {
 
   private menu(): void {
     if (this.mode !== 'menu') return;
-    renderMenu(this.menuEl, this.courses, this.settings, this.mountain, this.status, {
+    renderMenu(this.menuEl, this.courses, this.settings, this.mountain, this.status, this.support, {
       change: (s) => {
         this.status = '';
         const { course, ...rest } = s;
@@ -277,6 +303,7 @@ class App {
         this.audio.start();
         this.begin = 'corral';
         if (kind === 'webcam') void this.useWebcam();
+        else if (kind === 'vr') void this.enterVr();
         else { this.input = this.keyboard; this.startRun(); }
       },
       importFiles: (f) => void this.importFiles(f),
@@ -297,6 +324,7 @@ class App {
   }
 
   private showMenu(): void {
+    this.vr?.exit();
     this.releaseWebcam();
     this.setScreen('menu');
     this.startDemo();
@@ -318,8 +346,8 @@ class App {
   private newSim(board: BoardParams, flow: Settings['flow'], traffic: boolean): void {
     // Every run meets different people; the seed is all a replay needs to meet the same ones.
     const seed = Number(query.get('seed')) || 1 + Math.floor(Math.random() * 1e6);
-    const riders = Number(query.get('riders')) || { normal: undefined, busy: 120, packed: 250 }[this.settings.crowd];
-    const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: riders && Math.min(MAX_AGENTS, riders), slope: this.settings.slope };
+    const riders = Number(query.get('riders')) || DENSITY[this.settings.crowd] || DENSITY.normal;
+    const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: Math.min(MAX_AGENTS, riders), slope: this.settings.slope };
     this.sim = this.settings.engine === 'wasm' && this.core ? new WasmSim(this.mountain!, board, this.core, options) : new ResortSim(this.mountain!, board, this.field, options);
     this.snow.source = this.sim.kind === 'wasm' ? this.core! : this.field;
     this.world.setBoard(board);
@@ -363,10 +391,13 @@ class App {
     this.input.reset();
     this.place();
     (document.activeElement as HTMLElement | null)?.blur();
-    // Webcam riders need time to get set; keyboard riders do not.
-    this.countdown = this.input.kind === 'webcam' ? 3.99 : 0;
+    this.countdown = this.getSet;
     this.setScreen(this.countdown ? 'countdown' : 'running');
+    this.vr?.cut();
   }
+
+  /** Seconds to get into position. Those who steer with their body need them. */
+  private get getSet(): number { return this.input.kind === 'webcam' || (this.input.kind === 'vr' && this.pico.control === 'body') ? 3.99 : 0; }
 
   /** Straight back to the start of the run, without the lift. */
   private quickReset(): void { this.begin = 'top'; this.startRun(); }
@@ -381,11 +412,12 @@ class App {
       finish: () => this.finish(false),
       menu: () => this.showMenu(),
     });
+    this.vrPause();
   }
 
   private resume(): void {
     this.keyboard.reset();
-    this.countdown = this.input.kind === 'webcam' ? 3.99 : 0;
+    this.countdown = this.getSet;
     this.setScreen(this.countdown ? 'countdown' : 'running');
   }
 
@@ -411,6 +443,8 @@ class App {
       menu: () => this.showMenu(),
       replay: lap.log ? () => this.startReplay(lap.log!, carryOn) : null,
     });
+    this.carryOn = carryOn;
+    this.vrReport();
   }
 
   /** Look at the trip just finished while the lift waits. */
@@ -439,6 +473,8 @@ class App {
       close: () => this.closeReplay(),
     });
     this.setScreen('replay');
+    this.vr?.cut();
+    if (this.presenting) this.say('Trigger plays and pauses. Y opens the controls', 4);
     (document.activeElement as HTMLElement | null)?.blur();
   }
 
@@ -485,7 +521,8 @@ class App {
     const sim = this.sim!;
     const { moments, meetings, state } = sim;
     if (this.mode !== 'menu') { this.resortAudio.loop(moments); this.resortAudio.meet(meetings); }
-    if (moments.includes('skip') || moments.includes('transfer')) { this.snapshot(); this.world.rig.cut(); }
+    if (this.presenting) this.haptics.hit(sim.events, meetings, state);
+    if (moments.includes('skip') || moments.includes('transfer')) { this.snapshot(); this.world.rig.cut(); this.vr?.cut(); }
     if (moments.includes('load')) Object.assign(this.gaze, { yaw: 0, pitch: -0.12 });
     for (const m of meetings) {
       if (m.type === 'crash' || m.type === 'bump') this.world.burst(m.x, m.z, state.vx, state.vz, m.type === 'crash' ? 1 : 0.4);
@@ -548,7 +585,217 @@ class App {
     this.releaseWebcam();
     if (this.mode === 'running') this.setScreen('running');
     else this.startRun();
-    this.hud.showToast(message, 5);
+    this.say(message, 5);
+  }
+
+  // --- Headset ---
+
+  private get presenting(): boolean { return this.vr?.presenting ?? false; }
+
+  /** A short message, wherever the rider is looking. */
+  private say(text: string, seconds = 1.6): void {
+    this.hud.showToast(text, seconds);
+    this.notice = { text, until: performance.now() + seconds * 1000 };
+  }
+
+  private async enterVr(): Promise<void> {
+    if (!this.vr) {
+      const vr = new VrSession(this.world.renderer, this.world.rig.camera, this.pico, this.settings.vr);
+      this.vr = vr;
+      vr.onPick = (id) => this.vrPick(id);
+      vr.onSelect = () => {
+        if (this.stance) { if (this.stance.left === null) this.holdStill(); }
+        else if (this.mode === 'replay' && !vr.menu.open) this.toggleReplay();
+      };
+      vr.onButton = (b) => this.vrButton(b);
+      vr.onHidden = () => this.pause();
+      vr.onRecenter = () => { if (this.mode !== 'replay' && this.mode !== 'report') this.askStance(true, 'The headset was recentred, so your stance is needed again.'); };
+      vr.onEnd = () => this.leftVr();
+    }
+    const { vr } = this;
+    try {
+      await vr.enter();
+    } catch (err) {
+      this.status = `VR could not start: ${(err as Error).message}`;
+      this.menu();
+      return;
+    }
+    this.world.setVr(vr);
+    this.input = this.pico;
+    this.startRun();
+    this.askStance(false, null);
+  }
+
+  /** Back on the flat screen, with the run waiting where it was. */
+  private leftVr(): void {
+    const { mode } = this;
+    this.world.setVr(null);
+    this.stance = null;
+    this.haptics.reset();
+    this.input = this.keyboard;
+    if (mode === 'running' || mode === 'countdown') this.pause();
+    else if (mode === 'busy') { this.setScreen('running'); this.pause(); }
+    this.vr!.menu.hide();
+  }
+
+  private askStance(resume: boolean, note: string | null): void {
+    this.stance = { left: null, note, resume };
+    this.setScreen('busy');
+    this.showStance();
+  }
+
+  private showStance(): void {
+    const { stance, vr, settings } = this;
+    if (!stance || !vr) return;
+    if (stance.left !== null) { vr.openMenu('Hold still', [`${Math.ceil(stance.left)}`], []); return; }
+    vr.openMenu('Set your stance', stanceLines(settings.vr.control, settings.stance, stance.note), [
+      { id: 'set', label: 'Set neutral stance' },
+      { id: 'stance', label: 'Stance', value: settings.stance === 'regular' ? 'Regular' : 'Goofy' },
+      { id: 'control', label: 'Control', value: settings.vr.control === 'body' ? 'Lean your body' : 'Sticks and triggers' },
+      { id: 'exit', label: 'Exit VR' },
+    ]);
+  }
+
+  private holdStill(): void {
+    const { stance, settings } = this;
+    if (!stance) return;
+    // Leaning needs a careful average; sticks only need to know which way is ahead.
+    stance.left = settings.vr.control === 'body' ? 5 : 1;
+    this.pico.control = settings.vr.control;
+    this.pico.begin(settings.stance);
+  }
+
+  private takeStance(dt: number): void {
+    const { stance } = this;
+    if (!stance || stance.left === null) return;
+    const before = Math.ceil(stance.left);
+    stance.left -= dt;
+    if (stance.left > 0) { if (Math.ceil(stance.left) !== before) this.audio.tone('tick'); this.showStance(); return; }
+    const neutral = this.pico.settle();
+    if (!neutral) { this.askStance(stance.resume, 'The headset lost track of you. Try again.'); return; }
+    this.stance = null;
+    this.audio.tone('go');
+    this.vr!.menu.hide();
+    this.vr!.cut();
+    const turned = neutral.stance !== this.settings.stance;
+    this.settings.stance = neutral.stance;
+    this.save();
+    if (stance.resume && !turned) this.resume(); else this.startRun();
+  }
+
+  private vrPause(): void {
+    if (!this.presenting) return;
+    const { course, slope, traffic, crowd } = this.settings;
+    this.plan = { course, slope, crowd: traffic ? crowd : 'off' };
+    this.vrPauseRows();
+  }
+
+  private vrPauseRows(): void {
+    const { settings, plan } = this;
+    const same = samePlan(plan, { course: settings.course, slope: settings.slope, crowd: settings.traffic ? settings.crowd : 'off' });
+    this.vr!.openMenu('Paused', [], [
+      same ? { id: 'resume', label: 'Resume' } : { id: 'go', label: 'Start with these' },
+      ...settingRows(plan, this.courses, settings.vr),
+      ...(this.log && this.log.ticks > 60 ? [{ id: 'finish', label: 'Report and replay' }] : []),
+      { id: 'restart', label: 'Restart from the top' }, { id: 'recalibrate', label: 'Set stance again' }, { id: 'exit', label: 'Exit VR' },
+    ]);
+  }
+
+  private vrReport(): void {
+    if (!this.presenting || !this.shown) return;
+    const { report, log } = this.shown;
+    this.vr!.openMenu(report.finished ? 'Run complete' : 'Run ended early', reportLines(report), [
+      this.carryOn ? { id: 'resume', label: 'Back to the lift' } : { id: 'again', label: 'Ride again' },
+      ...(log ? [{ id: 'replay', label: 'Slow-motion replay' }] : []),
+      { id: 'exit', label: 'Exit VR' },
+    ]);
+  }
+
+  private vrReplayRows(): void {
+    const p = this.player!;
+    this.vr!.openMenu('Replay', [], [
+      { id: 'play', label: p.playing ? 'Pause' : 'Play' }, { id: 'rate', label: 'Speed', value: `${p.rate}×` },
+      { id: 'back', label: 'Back 3 seconds' }, { id: 'ahead', label: 'Forward 3 seconds' }, { id: 'close', label: 'Close replay' },
+    ]);
+  }
+
+  private vrPick(id: string): void {
+    const vr = this.vr!;
+    const { settings } = this;
+    if (id === 'exit') { vr.exit(); return; }
+    if (this.stance) {
+      if (id === 'set') this.holdStill();
+      else if (id === 'stance') { settings.stance = settings.stance === 'regular' ? 'goofy' : 'regular'; this.showStance(); }
+      else if (id === 'control') { change(id, this.plan, this.courses, settings.vr); this.save(); this.showStance(); }
+      return;
+    }
+    if (this.mode === 'paused' && change(id, this.plan, this.courses, settings.vr)) { this.pico.control = settings.vr.control; this.save(); this.vrPauseRows(); return; }
+    const p = this.player;
+    if (this.mode === 'replay' && p) {
+      if (id === 'play') this.toggleReplay();
+      else if (id === 'rate') p.rate = REPLAY_RATES[(REPLAY_RATES.indexOf(p.rate as never) + 1) % REPLAY_RATES.length];
+      else if (id === 'back') this.seekTo = Math.max(0, p.tick - 360);
+      else if (id === 'ahead') this.seekTo = p.tick + 360;
+      else if (id === 'close') { vr.menu.hide(); this.closeReplay(); return; }
+      this.vrReplayRows();
+      return;
+    }
+    vr.menu.hide();
+    if (id === 'resume') this.resume();
+    else if (id === 'go') void this.vrGo();
+    else if (id === 'restart') this.quickReset();
+    else if (id === 'recalibrate') this.askStance(true, null);
+    else if (id === 'finish') this.finish(false);
+    else if (id === 'again') this.startRun();
+    else if (id === 'replay' && this.shown?.log) this.startReplay(this.shown.log, this.carryOn);
+  }
+
+  /** Start again on another slope, other snow or with other company. */
+  private async vrGo(): Promise<void> {
+    const { plan, settings } = this;
+    settings.slope = plan.slope;
+    settings.traffic = plan.crowd !== 'off';
+    if (plan.crowd !== 'off') settings.crowd = plan.crowd;
+    this.save();
+    this.setScreen('busy');
+    if (plan.course !== settings.course) {
+      this.vr!.openMenu('One moment', ['Shaping the terrain…'], []);
+      await this.selectCourse(plan.course);
+      this.vr!.menu.hide();
+      if (!this.mountain) { this.vr!.exit(); this.showMenu(); return; }
+    }
+    if (!this.presenting) { this.showMenu(); return; }
+    this.begin = 'corral';
+    this.startRun();
+  }
+
+  private vrButton(b: 'reset' | 'menu' | 'skip'): void {
+    const vr = this.vr!;
+    const riding = this.mode === 'running' || this.mode === 'countdown';
+    if (this.stance) return;
+    if (b === 'reset') { if (riding || this.mode === 'paused') { vr.menu.hide(); this.quickReset(); } }
+    else if (b === 'skip') this.fastForward();
+    else if (riding) this.pause();
+    else if (this.mode === 'paused') { vr.menu.hide(); this.resume(); }
+    else if (this.mode === 'replay') { if (vr.menu.open) vr.menu.hide(); else this.vrReplayRows(); }
+  }
+
+  /** What the wrist and the goggles show. */
+  private vrReadouts(now: number): void {
+    const { readings: r, telemetry: t } = this;
+    const s = this.view;
+    r.speed = s.speed * 3.6; r.pitch = s.pitch; r.elevation = s.y; r.edge = s.edgeAngle;
+    r.natural = s.fall || s.speed <= 1.5 ? null : s.naturalEdge;
+    const engaged = t.toe.time + t.heel.time;
+    r.purity = engaged > 1 ? (t.toe.pureTime + t.heel.pureTime) / engaged : null;
+    const cue = this.mode === 'running' ? this.cue() : null;
+    r.cue = cue && { text: cue.text, good: cue.tone === 'good' };
+    const lift = this.mode === 'running' ? this.liftPanel() : null;
+    const said = this.notice && now < this.notice.until ? this.notice.text : null;
+    const body = this.pico.control === 'body';
+    const prompt = lift && (this.sim!.loop!.data.phase === 'BASE_CORRAL_SKATE' ? `${lift.title}: ${body ? 'dip toward the nose' : 'flick the left stick'}`
+      : lift.fast ? 'Fast-forward' : lift.skippable && lift.climbed !== null && lift.climbed < 0.12 ? 'X fast-forwards the lift' : lift.title);
+    this.vr!.readouts(r, now / 1000, this.mode === 'countdown' ? String(Math.max(1, Math.floor(this.countdown))) : said ?? (cue ? null : prompt || null));
   }
 
   // --- Keys ---
@@ -562,7 +809,7 @@ class App {
       else if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) this.toggleReplay(); }
       else if (!onScrub && e.code === 'ArrowLeft') this.seekTo = Math.max(0, p.tick - 360);
       else if (!onScrub && e.code === 'ArrowRight') this.seekTo = p.tick + 360;
-      else if (e.code === 'KeyV' && !e.repeat) this.hud.showToast(CAMERA_LABEL[this.world.rig.cycle()]);
+      else if (e.code === 'KeyV' && !e.repeat) this.say(CAMERA_LABEL[this.world.rig.cycle()]);
       else if (/^Digit[1-4]$/.test(e.code)) p.rate = REPLAY_RATES[Number(e.code[5]) - 1];
       if (e.code !== 'KeyM') return;
     }
@@ -573,7 +820,7 @@ class App {
     }
     if (e.code === 'KeyM' && this.mode !== 'busy') {
       this.audio.muted = !this.audio.muted;
-      this.hud.showToast(this.audio.muted ? 'Sound off' : 'Sound on');
+      this.say(this.audio.muted ? 'Sound off' : 'Sound on');
     }
     if (!riding) return;
     if (e.code === 'Tab' && this.sim?.loop?.onChair) { e.preventDefault(); if (!e.repeat) this.fastForward(); return; }
@@ -583,16 +830,16 @@ class App {
       case 'KeyR': this.quickReset(); break;
       case 'KeyT': this.lapReport(); break;
       case 'Enter': case 'NumpadEnter': this.skipLift(); break;
-      case 'KeyV': this.hud.showToast(CAMERA_LABEL[this.world.rig.cycle()]); break;
+      case 'KeyV': this.say(CAMERA_LABEL[this.world.rig.cycle()]); break;
       case 'KeyH': this.hud.root.style.opacity = this.hud.root.style.opacity === '0' ? '1' : '0'; break;
       case 'KeyG':
         this.settings.roll = !this.settings.roll;
         this.world.rig.rollStrength = this.settings.roll ? 0.42 : 0;
         this.save();
-        this.hud.showToast(this.settings.roll ? 'Horizon roll on' : 'Horizon roll off');
+        this.say(this.settings.roll ? 'Horizon roll on' : 'Horizon roll off');
         break;
       case 'KeyC':
-        if (this.input.kind === 'webcam') { this.releaseWebcam(); this.setScreen('running'); this.hud.showToast('Keyboard control'); }
+        if (this.input.kind === 'webcam') { this.releaseWebcam(); this.setScreen('running'); this.say('Keyboard control'); }
         else { this.begin = 'top'; void this.useWebcam(); }
         break;
     }
@@ -680,17 +927,17 @@ class App {
       if (e === 'load') this.log?.chapter(loop.line.lift.name);
       else if (e === 'unload') this.log?.chapter('Unload');
       else if (e === 'drop-in') { this.log?.chapter('Drop in'); this.stoppedFor = 0; }
-      else if (e === 'transfer') this.hud.showToast(`Across to ${loop.line.lift.name}`, 2.5);
+      else if (e === 'transfer') this.say(`Across to ${loop.line.lift.name}`, 2.5);
       else if (e === 'unloaded') {
         const grade = loop.data.grades[loop.data.grades.length - 1];
         this.telemetry.unloads.push(grade);
-        this.hud.showToast(GRADE_TOAST[grade], 2.5);
+        this.say(GRADE_TOAST[grade], 2.5);
       } else if (e === 'arrive') {
         this.lap = this.lapNow(true);
         this.newLap();
         this.sim!.forgetBefore(this.log!);
         this.log = new ReplayLog(this.log!.start, { ...sim.board }, sim.save());
-        this.hud.showToast('Run complete. Press T for the report', 5);
+        this.say('Run complete. Press T for the report', 5);
       }
     }
   }
@@ -748,15 +995,25 @@ class App {
     return null;
   }
 
-  private frame = (now: number): void => {
-    requestAnimationFrame(this.frame);
+  private frame = (now: number, xrFrame?: XRFrame): void => {
+    const began = performance.now();
     const ms = now - this.last;
     this.last = now;
     const real = Math.min(0.1, Math.max(0, ms / 1000));
     const player = this.mode === 'replay' ? this.player : null;
     // Slow motion slows everything drawn, not just the solver.
     const dt = player ? (player.playing ? real * player.rate : 0) : real;
-    if (!this.sim || !this.mountain) return;
+    const vr = this.presenting ? this.vr! : null;
+    if (vr && xrFrame) {
+      vr.meter.fps += (1000 / Math.max(1, ms) - vr.meter.fps) * 0.05;
+      vr.sample(xrFrame, now / 1000, real);
+      this.takeStance(real);
+    }
+    if (!this.sim || !this.mountain) {
+      // Between two slopes the headset still needs a picture, or its wearer is left in the dark.
+      if (vr) { vr.readouts(this.readings, now / 1000, null); this.world.renderIdle(); }
+      return;
+    }
     this.world.adapt(ms);
 
     if (this.mode === 'countdown') {
@@ -771,7 +1028,7 @@ class App {
       if (this.seekTo !== null) {
         const at = player.tick;
         if (player.seek(this.seekTo, () => { this.sim!.clear(); this.trackStep(); }, () => this.world.resetRun(), 60)) this.seekTo = null;
-        if (player.tick !== at) { this.world.rig.cut(); this.control = player.log.inputAt(Math.max(0, player.tick - 1)); }
+        if (player.tick !== at) { this.world.rig.cut(); this.vr?.cut(); this.control = player.log.inputAt(Math.max(0, player.tick - 1)); }
         this.snapshot();
         this.acc = 0;
       } else if (player.playing) {
@@ -792,6 +1049,8 @@ class App {
     const { loop } = sim;
     sim.sync();
     if (loop?.onChair && this.mode === 'running' && this.input === this.keyboard && !this.demo) this.turnGaze((this.control.edgeAngleTarget / 64) * 1.5 * dt, (this.control.foreAftWeight - 0.05) * -0.9 * dt);
+    // In first person the head comes back to the line of travel once nobody is dragging it about.
+    if (this.world.rig.mode === 'first' && !loop?.onChair && !this.dragging) { const back = Math.exp(-real / 0.35); this.gaze.yaw *= back; this.gaze.pitch *= back; }
     // Turning your head looks further round than the head itself turns: the screen stays in front of you.
     this.world.rig.gaze.yaw = this.gaze.yaw + (this.control.look * 2.2 * Math.PI) / 180;
     this.world.rig.gaze.pitch = this.gaze.pitch;
@@ -806,15 +1065,19 @@ class App {
     }
     const fold = this.webcam?.analysis ? Math.max(0, this.webcam.analysis.foldAngle - 8) : 0;
     // Mirror the rider before the start too, so they can see they are being tracked.
-    const waiting = this.mode === 'countdown' && this.input.kind === 'webcam';
+    const waiting = this.mode === 'countdown' && this.input.kind !== 'keyboard';
     if (waiting) this.control = this.input.update(dt);
+    if (vr) this.vrReadouts(now);
     this.world.render(v, this.control, sim.board.stance, fold, live || waiting || player ? dt : 0, { lift: this.liftView(behind), agents: sim.traffic?.agents ?? [], behind });
     if (this.mode === 'running' || player?.playing) {
       this.audio.update(sim.state);
       this.resortAudio.update(this.world.rig.camera, v, sim.traffic?.agents ?? [], this.mountain.route, loop?.onChair ? loop.climbed : null, loop?.data.time ?? v.time);
     } else if (player) { this.audio.silence(); this.resortAudio.silence(); }
     if (this.mode === 'running') this.world.props?.updateGates(this.drill.gates);
-    if (!this.hud.root.hidden) this.hud.update(v, this.drill, this.cue(), (sim.q.s - this.mountain.runStart) / (this.lastMetre - this.mountain.runStart), dt, this.liftPanel());
+    if (vr) {
+      if (this.mode === 'running') vr.buzz(this.haptics.next(v, real));
+      vr.meter.ms += (performance.now() - began - vr.meter.ms) * 0.05;
+    } else if (!this.hud.root.hidden) this.hud.update(v, this.drill, this.cue(), (sim.q.s - this.mountain.runStart) / (this.lastMetre - this.mountain.runStart), dt, this.liftPanel());
     if (!this.pip.hidden && this.webcam) drawPose(this.pip, this.webcam, true);
   };
 
@@ -844,10 +1107,17 @@ class App {
   inspect() {
     const s = this.sim?.state;
     const info = this.world.renderer.info.render;
-    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, engine: this.sim?.kind, riders: this.sim?.traffic?.agents.length ?? 0, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.calls,
+    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, engine: this.sim?.kind, riders: this.sim?.traffic?.agents.length ?? 0, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.calls, vr: this.presenting ? { ...this.vr!.meter, neutral: this.pico.neutral, menu: this.vr!.menu.open ? this.vr!.menu.rows.map((r) => r.id) : null } : null,
       pose: this.webcam && { tracking: this.webcam.tracking, latency: this.webcam.tracker.latency, fps: this.webcam.tracker.fps, delegate: this.webcam.tracker.delegate, frame: this.webcam.analysis?.frame } };
   }
 }
 
+// Try VR without a headset while developing: http://localhost:5173/?xr=emulate
+if (import.meta.env.DEV && query.get('xr') === 'emulate') {
+  const { XRDevice, metaQuest3 } = await import('iwer');
+  const device = new XRDevice(metaQuest3);
+  device.installRuntime({ forceInstall: true });
+  (window as unknown as { __xr: unknown }).__xr = device;
+}
 const app = new App();
 if (import.meta.env.DEV || query.has('inspect')) (window as unknown as { __app: App }).__app = app;

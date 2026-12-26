@@ -24,7 +24,7 @@ pub fn strike(w: World, slope: i32, a: Agent) -> Pose {
     let calm = smooth(0.4, 0.9, a.skill)
     let tilt = fmin(1.0, a.lean.abs())
     let rough = fmin(1.0, a.crud + a.ice)
-    let flail = (1.0 - calm) * (0.1 + 0.5 * rough) * fmin(1.0, a.speed / 3.0) + 0.6 * fmin(1.0, a.startle) + (if a.lift > 0.05 { 0.35 } else { 0.0 })
+    let flail = (1.0 - calm) * (0.04 + 0.4 * rough) * fmin(1.0, a.speed / 3.0) + 0.6 * fmin(1.0, a.startle) + (if a.lift > 0.05 { 0.35 } else { 0.0 })
     p.phase = if a.act == RIDE { clamp((a.rel * a.side) / fmax(0.1, a.swing) / 2.0 + 0.5, 0.0, 1.0) } else { clamp(a.t / clamp(a.until, 1.0, 6.0), 0.0, 1.0) }
     if a.act != RIDE {
         p.knee = 0.1
@@ -39,8 +39,8 @@ pub fn strike(w: World, slope: i32, a: Agent) -> Pose {
         p.hip = -0.3
         p.twist = 0.2 * a.side
         p.look = 0.7 * a.side
-        p.arm_l = 0.7 + 0.25 * sin(a.t * 5.0 + id) + flail * sin(a.t * 9.0)
-        p.arm_r = 0.7 - 0.25 * sin(a.t * 5.0 + id) - flail * sin(a.t * 8.0 + 1.0)
+        p.arm_l = 0.5 + 0.12 * sin(a.t * 5.0 + id) + flail * sin(a.t * 9.0)
+        p.arm_r = 0.5 - 0.12 * sin(a.t * 5.0 + id) - flail * sin(a.t * 8.0 + 1.0)
         return p
     }
     let inside: f64 = if a.lean > 0.0 { 1.0 } else { -1.0 }
@@ -48,7 +48,7 @@ pub fn strike(w: World, slope: i32, a: Agent) -> Pose {
     // Beginners throw their shoulders the other way to get round; good riders keep them quiet, square to the hill.
     p.twist = -0.5 * a.side * (1.0 - calm) * fmin(1.0, a.slip / 18.0) - 0.55 * calm * clamp(a.board, -1.1, 1.1)
     p.look = clamp(-0.8 * calm * a.board + 0.25 * a.side, -1.1, 1.1)
-    let base: f64 = if a.ski { 0.3 + 0.35 * (1.0 - calm) } else { 0.35 + 0.4 * (1.0 - calm) }
+    let base = 0.3 + 0.2 * (1.0 - calm)
     let reach = calm * smooth(0.62, 0.95, tilt) * (if a.ski { 0.5 } else { 1.0 })
     p.arm_l = base + flail * sin(a.t * 9.0 + id) - (if inside < 0.0 { 1.1 * reach } else { -0.25 * reach })
     p.arm_r = base - flail * sin(a.t * 8.0 + id) - (if inside > 0.0 { 1.1 * reach } else { -0.25 * reach })
