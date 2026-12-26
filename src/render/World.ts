@@ -1,0 +1,289 @@
+import * as THREE from 'three';
+import type { RiderControlFrame, Stance } from '../input/types.ts';
+import type { RiderState } from '../physics/CarvingPhysics.ts';
+import type { BoardParams } from '../physics/boards.ts';
+import type { SnowField } from '../snow/SnowField.ts';
+import type { Mountain } from '../terrain/Mountain.ts';
+import type { Agent } from '../traffic/riders.ts';
+import { SURFACES } from '../terrain/surface.ts';
+import { createSky, shared } from './atmosphere.ts';
+import { Avatar } from './Avatar.ts';
+import { CameraRig } from './CameraRig.ts';
+import { Crowd } from './Crowd.ts';
+import { LiftScenery, type LiftView } from './LiftScenery.ts';
+import { bakeTreeShade } from './Forest.ts';
+import { createSnowfall, Spray } from './particles.ts';
+import { Pipeline } from './Pipeline.ts';
+import { Props } from './props.ts';
+import { SnowGrid } from './snowGrid.ts';
+import { SnowTrack } from './SnowTrack.ts';
+import { createBackdrop, TerrainMesh } from './TerrainMesh.ts';
+
+const RAD = Math.PI / 180;
+
+/** What the renderer needs from the rest of the resort. */
+export interface ResortView {
+  lift: LiftView;
+  agents: readonly Agent[];
+  /** Seconds the drawn moment lies behind the last tick. */
+  behind: number;
+}
+
+/** Owns the renderer and everything drawn for the current mountain. */
+export class World {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly rig = new CameraRig();
+  readonly avatar = new Avatar();
+  props: Props | null = null;
+  private lifts: LiftScenery | null = null;
+  private readonly crowd = new Crowd();
+  private terrain: TerrainMesh | null = null;
+  private track: SnowTrack | null = null;
+  private readonly spray = new Spray();
+  /** Snow thrown up by everyone else. */
+  private readonly thrown = new Spray();
+  private readonly snowfall = createSnowfall();
+  private readonly sun = new THREE.DirectionalLight();
+  private readonly hemi = new THREE.HemisphereLight('#cfe2fa', '#c9d8ea', 1);
+  private readonly fog = new THREE.FogExp2('#ffffff', 0.0001);
+  private readonly sky = createSky();
+  private readonly pipeline: Pipeline;
+  private readonly pmrem: THREE.PMREMGenerator;
+  /** One small reflection map per course, reused when the rider comes back to it. */
+  private readonly skies = new Map<string, THREE.Texture>();
+  private backdrop: THREE.Mesh | null = null;
+  private readonly sunDir = shared.uSunDir.value;
+  private readonly pos = new THREE.Vector3();
+  private readonly eye = new THREE.Vector3();
+  private time = 0;
+  private pixelRatio = Math.min(window.devicePixelRatio, 1.75);
+  private slow = 0;
+  private panelWidth = 0;
+  private courseId = '';
+  private readonly grid: SnowGrid;
+
+  constructor(canvas: HTMLCanvasElement, field: SnowField) {
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+    this.grid = new SnowGrid(field, this.renderer);
+    this.renderer.toneMapping = THREE.NeutralToneMapping;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.info.autoReset = false;
+    this.pipeline = new Pipeline(this.renderer, this.scene, this.rig.camera);
+    this.pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.fog = this.fog;
+    this.sun.castShadow = true;
+    this.sun.shadow.mapSize.set(2048, 2048);
+    const cam = this.sun.shadow.camera;
+    cam.left = cam.bottom = -42;
+    cam.right = cam.top = 42;
+    cam.near = 10;
+    cam.far = 260;
+    this.sun.shadow.bias = -0.0006;
+    this.sun.shadow.normalBias = 0.05;
+    this.scene.add(this.sky, this.sun, this.sun.target, this.hemi, this.avatar.root, this.crowd.group, this.spray.points, this.thrown.points, this.snowfall);
+    window.addEventListener('resize', () => this.resize());
+    // three.js re-uploads everything else after the GPU resets, but rendered reflections must be redrawn.
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.skies.clear();
+      this.props?.forest.capture(this.renderer);
+      if (this.courseId) this.reflectSky(this.courseId);
+    });
+    this.resize();
+  }
+
+  /** Pixels on the left covered by an opaque panel. */
+  setPanel(width: number): void {
+    if (width === this.panelWidth) return;
+    this.panelWidth = width;
+    this.resize();
+  }
+
+  resize(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.setPixelRatio(this.pixelRatio);
+    this.renderer.setSize(w, h, false);
+    this.pipeline.resize(w, h, this.pixelRatio);
+    this.rig.camera.aspect = w / h;
+    // Centre the scene in the space beside the menu panel.
+    if (this.panelWidth > 0 && w - this.panelWidth > 200) this.rig.camera.setViewOffset(w, h, -this.panelWidth / 2, 0, w, h);
+    else this.rig.camera.clearViewOffset();
+    this.rig.camera.updateProjectionMatrix();
+    const scale = (h * this.pixelRatio) / (2 * Math.tan((this.rig.camera.fov * RAD) / 2));
+    for (const p of [this.spray, this.thrown]) p.material.uniforms.uScale.value = scale;
+    (this.snowfall.material as THREE.ShaderMaterial).uniforms.uScale.value = scale;
+  }
+
+  load(m: Mountain): void {
+    if (this.terrain) {
+      this.scene.remove(this.terrain.group);
+      this.terrain.dispose();
+    }
+    if (this.props) {
+      this.scene.remove(this.props.group);
+      this.props.dispose();
+    }
+    if (this.lifts) {
+      this.scene.remove(this.lifts.group);
+      this.lifts.dispose();
+    }
+    if (this.track) {
+      this.scene.remove(this.track.mesh);
+      this.track.dispose();
+    }
+    if (this.backdrop) {
+      this.scene.remove(this.backdrop);
+      this.backdrop.geometry.dispose();
+      (this.backdrop.material as THREE.Material).dispose();
+    }
+    const l = m.course.lighting;
+    this.fog.color.set(l.fog);
+    this.fog.density = l.fogDensity;
+    this.sky.material.uniforms.uTop.value.set(l.skyTop);
+    this.sky.material.uniforms.uHorizon.value.set(l.skyHorizon);
+    this.sky.material.uniforms.uGlow.value = l.snowfall ? 0 : 1;
+    this.sky.material.uniforms.uOvercast.value = l.snowfall ? 1 : 0;
+    shared.uClear.value = l.snowfall ? 0 : 1;
+    shared.uHaze.value.set(l.snowfall ? l.fog : l.sunColor);
+    this.sun.color.set(l.sunColor);
+    this.sun.intensity = l.sunIntensity * 0.92;
+    this.hemi.intensity = l.ambient * 1.65;
+    // Under cloud the light is neutral; under clear sky it is blue from above.
+    this.hemi.color.set(l.snowfall ? '#e9ecee' : '#cfe2fa');
+    this.hemi.groundColor.set(l.snowfall ? '#dde1e6' : '#c9d8ea');
+    const az = l.sunAzimuth * RAD;
+    const el = l.sunElevation * RAD;
+    this.sunDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
+    this.snowfall.visible = l.snowfall > 0;
+
+    this.terrain = new TerrainMesh(m, this.grid.uniforms);
+    this.grid.uniforms.uIce.value = SURFACES[m.course.surface].ice;
+    this.backdrop = createBackdrop(m);
+    this.props = new Props(m, this.renderer);
+    this.lifts = new LiftScenery(m);
+    this.track = new SnowTrack((x, z) => this.terrain!.renderedHeight(x, z), this.fog, this.grid.uniforms);
+    this.scene.add(this.terrain.group, this.backdrop, this.props.group, this.lifts.group, this.track.mesh);
+    this.terrain.setShade(bakeTreeShade(this.props.forest.spots, m.field, this.sunDir));
+    this.courseId = m.course.id;
+    this.reflectSky(this.courseId);
+    this.pipeline.compile(this.scene, this.rig.camera);
+  }
+
+  /** Helmet, goggles and board reflect the current sky. */
+  private reflectSky(id: string): void {
+    const known = this.skies.get(id);
+    if (known) return this.avatar.setEnvironment(known);
+    const scene = new THREE.Scene();
+    this.sky.position.set(0, 0, 0);
+    scene.add(this.sky);
+    const { texture } = this.pmrem.fromScene(scene, 0.02, 1, 30000);
+    this.scene.add(this.sky);
+    this.skies.set(id, texture);
+    this.avatar.setEnvironment(texture);
+  }
+
+  setBoard(b: BoardParams): void { this.avatar.setBoard(b); }
+
+  resetRun(): void {
+    this.avatar.reset();
+    this.track?.reset();
+    this.spray.reset();
+    this.thrown.reset();
+    this.rig.cut();
+  }
+
+  /** Record the track at physics rate so fast skids stay smooth. */
+  trackStep(s: RiderState, edgeLength: number, stance: Stance): void {
+    this.track?.update(s, edgeLength, stance === 'regular' ? 1 : -1);
+  }
+
+  render(s: RiderState, c: RiderControlFrame, stance: Stance, waistFold: number, dt: number, resort: ResortView | null = null): void {
+    if (!this.terrain) return;
+    this.time += dt;
+    const height = (x: number, z: number) => this.terrain!.renderedHeight(x, z);
+    this.pos.set(s.x, height(s.x, s.z) + s.air, s.z);
+    this.avatar.update(s, c, stance, waistFold, this.pos.y, dt, height);
+    this.avatar.eye(this.eye);
+    if (s.fall) this.avatar.center(this.pos);
+    // A tumbling first-person view is nauseating, so falls are watched from behind.
+    const first = this.rig.mode === 'first' && !s.fall;
+    this.rig.update(s, this.pos, this.eye, height, dt, first);
+    this.avatar.setFirstPerson(first);
+    this.spray.update(s, dt, SURFACES[s.surface].depth);
+    this.props?.update(this.time, this.rig.camera.position);
+    this.people(resort, height, dt);
+    this.sky.position.copy(this.rig.camera.position);
+    this.sky.material.uniforms.uTime.value = this.time;
+    // Snap the shadow frustum to whole texels so shadows do not crawl.
+    const texel = 84 / 2048;
+    const cx = Math.round((s.x + s.vx * 0.9) / texel) * texel;
+    const cz = Math.round((s.z + s.vz * 0.9) / texel) * texel;
+    this.sun.target.position.set(cx, this.pos.y, cz);
+    shared.uShadowCenter.value.copy(this.sun.target.position);
+    this.sun.position.copy(this.sun.target.position).addScaledVector(this.sunDir, 130);
+    if (this.snowfall.visible) {
+      const u = (this.snowfall.material as THREE.ShaderMaterial).uniforms;
+      u.uTime.value = this.time;
+      u.uCam.value.copy(this.rig.camera.position);
+    }
+    this.grid.sync(this.renderer, s.x, s.z);
+    this.renderer.info.reset();
+    this.pipeline.render();
+    this.track?.flushed();
+  }
+
+  /** Riders, chairs and the snow they kick up. */
+  private people(resort: ResortView | null, height: (x: number, z: number) => number, dt: number): void {
+    const { crowd } = this;
+    const eye = this.rig.camera.position;
+    crowd.begin();
+    const agents = resort?.agents ?? [];
+    for (const a of agents) {
+      const x = a.x - a.vx * resort!.behind;
+      const z = a.z - a.vz * resort!.behind;
+      const distance = Math.hypot(x - eye.x, z - eye.z);
+      if (!crowd.due(a.id, distance)) continue;
+      const y = height(x, z);
+      const yaw = Math.atan2(a.tx, -a.tz) + a.board;
+      let pitch = 0;
+      let roll = 0;
+      if (distance < 90) {
+        const fx = Math.sin(yaw) * 0.6;
+        const fz = -Math.cos(yaw) * 0.6;
+        pitch = Math.atan((height(x + fx, z + fz) - y) / 0.6);
+        // Seated and sliding bodies lie on the slope; riders on their feet stand up from it.
+        if (a.act === 'tumble' || a.act === 'sit' || a.act === 'parked') roll = Math.atan((y - height(x - fz, z + fx)) / 0.6);
+      } else pitch = -Math.asin(Math.min(0.6, a.grade)) * Math.cos(a.board);
+      crowd.agent(a, x, z, y, pitch, roll, distance, this.time);
+      if (dt > 0 && distance < 60 && a.speed > 1) this.thrown.puff(x, y, z, a.vx, a.vz, a.act === 'tumble' ? 1 : Math.min(1, a.slip / 40) * Math.min(1, a.speed / 5), a.id % 2 ? 1 : -1, dt);
+    }
+    this.lifts?.update(resort?.lift ?? { time: 600 + this.time, seed: 1, leg: -1, chair: 0, aboard: false, bar: 0, swingA: 0, swingB: 0, gate: 0 }, eye, crowd, height);
+    crowd.end(agents.length);
+    this.thrown.advance(dt);
+  }
+
+  /** A burst of snow where two riders meet. */
+  burst(x: number, z: number, vx: number, vz: number, strength: number): void {
+    const y = this.terrain?.renderedHeight(x, z) ?? 0;
+    for (let i = 0; i < 10; i++) this.thrown.puff(x, y, z, vx, vz, strength, i % 2 ? 1 : -1, 0.05);
+  }
+
+  /** Trade contact shading, bloom, then resolution, for frame rate when the GPU cannot hold 60 FPS. */
+  adapt(frameMs: number): void {
+    if (frameMs > 100) return; // a stall, not a trend
+    this.slow = Math.max(0, this.slow + (frameMs > 18.5 ? 1 : -1.5));
+    if (this.slow > 50 && this.pipeline.shadeOn) {
+      this.pipeline.shadeOn = false;
+      this.slow = 0;
+    } else if (this.slow > 50 && this.pipeline.bloomOn) {
+      this.pipeline.bloomOn = false;
+      this.slow = 0;
+    } else if (this.slow > 50 && this.pixelRatio > 0.7) {
+      this.pixelRatio = Math.max(0.7, this.pixelRatio * 0.85);
+      this.slow = 0;
+      this.resize();
+    }
+  }
+}

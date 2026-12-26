@@ -1,0 +1,30 @@
+{
+  "id": "akakura-kanko",
+  "name": "Akakura Kanko Resort, Mt. Myoko",
+  "width": 1104,
+  "height": 666,
+  "cellSize": 5,
+  "originX": -3098.264102911072,
+  "originZ": -1586.8709999998498,
+  "origin": {
+    "lat": 36.8917,
+    "lon": 138.1568
+  },
+  "minElevation": 654.3131713867188,
+  "maxElevation": 2077.99365234375,
+  "source": "GSI DEM5A / DEM5B / DEM10B",
+  "attribution": "Source: Geospatial Information Authority of Japan / 国土地理院",
+  "coverage": {
+    "dem5a": 0.9974166870117187,
+    "dem5b": 0,
+    "dem10b": 0.00258331298828125
+  },
+  "context": {
+    "file": "akakura-kanko.context.f32",
+    "width": 326,
+    "height": 326,
+    "cellSize": 80,
+    "originX": -13000,
+    "originZ": -13000
+  }
+}

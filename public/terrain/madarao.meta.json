@@ -1,0 +1,30 @@
+{
+  "id": "madarao",
+  "name": "Madarao Mountain Resort",
+  "width": 749,
+  "height": 578,
+  "cellSize": 5,
+  "originX": -1959.7934502072737,
+  "originZ": -1331.6400000000503,
+  "origin": {
+    "lat": 36.848,
+    "lon": 138.276
+  },
+  "minElevation": 747.9391479492188,
+  "maxElevation": 1380.9927978515625,
+  "source": "GSI DEM5A / DEM5B / DEM10B",
+  "attribution": "Source: Geospatial Information Authority of Japan / 国土地理院",
+  "coverage": {
+    "dem5a": 0.8715675354003907,
+    "dem5b": 0,
+    "dem10b": 0.12843246459960939
+  },
+  "context": {
+    "file": "madarao.context.f32",
+    "width": 326,
+    "height": 326,
+    "cellSize": 80,
+    "originX": -13000,
+    "originZ": -13000
+  }
+}

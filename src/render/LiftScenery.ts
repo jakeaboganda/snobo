@@ -1,0 +1,309 @@
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { LANE_LENGTH, LANE_START, laneR, laneTurn, leaving, queue } from '../resort/LiftCrowd.ts';
+import { HANGER, roll, SEATS, type CablePoint, type LiftLine } from '../resort/LiftSystem.ts';
+import { GATE_AT, WAIT_AT } from '../resort/ResortLoopState.ts';
+import { GAUGE, LOAD_A, RAMP, UNLOAD_A, type Station } from '../resort/stations.ts';
+import type { Mountain } from '../terrain/Mountain.ts';
+import { atmospheric } from './atmosphere.ts';
+import { STAFF, type Crowd } from './Crowd.ts';
+import { box, signTexture, tint } from './props.ts';
+
+/** The part of the resort loop the scenery needs: which chair is the player's, and what it is doing. */
+export interface LiftView {
+  /** Lift clock of the lift the player is using, or a free-running one. */
+  time: number;
+  seed: number;
+  leg: number;
+  chair: number;
+  /** Player is on that chair. */
+  aboard: boolean;
+  bar: number;
+  swingA: number;
+  swingB: number;
+  gate: number;
+}
+
+interface Staff { x: number; y: number; z: number; yaw: number }
+
+/** Passengers are drawn on chairs this close to the camera. */
+const SEE = 230;
+const cylinder = (r0: number, r1: number, h: number, x: number, y: number, z: number, color: string) => tint(new THREE.CylinderGeometry(r0, r1, h, 12).translate(x, y, z), color);
+
+/** Pipe across the chair. */
+const tube = (w: number, y: number, z: number, r: number, color: string) => tint(new THREE.CylinderGeometry(r, r, w, 10).rotateZ(Math.PI / 2).translate(0, y, z), color);
+
+/** Cables, towers, chairs and both stations of every lift the player can ride. */
+export class LiftScenery {
+  readonly group = new THREE.Group();
+  private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
+  private readonly disposables: { dispose(): void }[] = [this.solid];
+  private readonly lines: { line: LiftLine; chairs: THREE.InstancedMesh; bars: THREE.InstancedMesh; wheels: THREE.Mesh[]; flaps: THREE.Object3D[]; staff: Staff[] }[] = [];
+  private readonly m = new THREE.Matrix4();
+  private readonly tilt = new THREE.Matrix4();
+  private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly g: CablePoint = { x: 0, y: 0, z: 0, tx: 0, ty: 0, tz: 0 };
+
+  constructor(private readonly mountain: Mountain) {
+    for (const line of mountain.route) this.build(line);
+    this.group.traverse((o) => { if (o instanceof THREE.Mesh) { o.castShadow = true; o.receiveShadow = false; } });
+  }
+
+  private h(x: number, z: number): number { return this.mountain.field.getHeightAt(x, z); }
+
+  private mesh(parts: THREE.BufferGeometry[]): THREE.Mesh {
+    const g = mergeGeometries(parts);
+    for (const p of parts) p.dispose();
+    this.disposables.push(g);
+    return new THREE.Mesh(g, this.solid);
+  }
+
+  private build(line: LiftLine): void {
+    const cable = new THREE.LineBasicMaterial({ color: '#46515c' });
+    this.disposables.push(cable);
+    for (const side of [1, -1] as const) {
+      const g = new THREE.BufferGeometry().setFromPoints(line.cable(side).map((p) => new THREE.Vector3(p.x, p.y, p.z)));
+      this.disposables.push(g);
+      this.group.add(new THREE.Line(g, cable));
+    }
+    // Towers, never planted in the middle of the run.
+    const { spline } = this.mountain;
+    const q = { s: 0, d: 0, tx: 0, tz: 0 };
+    const stand = line.towers.filter((t) => { spline.nearest(t.x, t.z, q); return !(Math.abs(q.d) < spline.widthAt(q.s) - 1 && q.s > 2 && q.s < spline.length - 2); });
+    const sheave = (x: number) => [box(0.22, 0.2, 2.2, x, 0.06, 0, '#39434e'), ...[-0.9, -0.45, 0, 0.45, 0.9].map((z) => tint(new THREE.CylinderGeometry(0.2, 0.2, 0.12, 10).rotateZ(Math.PI / 2).translate(x, -0.12, z), '#20262c'))];
+    const arm = mergeGeometries([box(GAUGE * 2 + 0.9, 0.34, 0.42, 0, 0.35, 0, '#7f8c98'), ...sheave(-GAUGE), ...sheave(GAUGE), box(0.08, 0.5, 0.08, -GAUGE, 0.2, 0, '#7f8c98'), box(0.08, 0.5, 0.08, GAUGE, 0.2, 0, '#7f8c98')]);
+    const post = tint(new THREE.CylinderGeometry(0.34, 0.5, 1, 10).translate(0, 0.5, 0), '#7f8c98');
+    this.disposables.push(arm, post);
+    const posts = new THREE.InstancedMesh(post, this.solid, stand.length);
+    const arms = new THREE.InstancedMesh(arm, this.solid, stand.length);
+    const yaw = -line.base.yaw;
+    stand.forEach((t, i) => {
+      posts.setMatrixAt(i, this.m.makeScale(1, t.top - t.ground + 1.5, 1).setPosition(t.x, t.ground - 1, t.z));
+      arms.setMatrixAt(i, this.m.makeRotationY(yaw).setPosition(t.x, t.top + 0.25, t.z));
+    });
+    this.group.add(posts, arms);
+
+    // Chair: grip at the origin, seat HANGER below, facing -z.
+    const y = -HANGER;
+    const chair = mergeGeometries([
+      box(0.16, 0.16, 0.5, 0, 0.02, 0, '#2a323a'), cylinder(0.048, 0.048, 1.75, 0, -0.85, 0.16, '#5d6a76'), tube(2.4, -1.72, 0.16, 0.045, '#5d6a76'),
+      ...[-1.17, 1.17].flatMap((x) => [cylinder(0.034, 0.034, 1.3, x, -2.36, 0.24, '#5d6a76')]),
+      tube(2.3, y - 0.66 + 0.6, -0.27, 0.05, '#1b2b3c'), tube(2.3, y + 0.6, 0.25, 0.04, '#5d6a76'),
+      ...SEATS.flatMap((x) => [box(0.53, 0.1, 0.48, x, y - 0.06, -0.02, '#2b3f55'), box(0.53, 0.42, 0.07, x, y + 0.34, 0.26, '#2b3f55'), box(0.44, 0.33, 0.02, x, y + 0.34, 0.3, '#1b2b3c')]),
+      ...[-0.56, 0, 0.56].map((x) => box(0.025, 0.06, 0.48, x, y + 0.02, -0.02, '#17293c')),
+    ]);
+    // Safety bar and footrest, hinged up at the back rest.
+    const bar = mergeGeometries([
+      ...[-1.12, 1.12].map((x) => box(0.045, 0.045, 0.72, x, 0, -0.36, '#d8a51e')), tube(2.28, 0, -0.72, 0.026, '#d8a51e'),
+      ...[-0.56, 0.56].map((x) => box(0.035, 0.72, 0.035, x, -0.36, -0.72, '#d8a51e')), tube(1.9, -0.72, -0.72, 0.026, '#d8a51e'),
+    ]);
+    this.disposables.push(chair, bar);
+    const chairs = new THREE.InstancedMesh(chair, this.solid, line.count);
+    const bars = new THREE.InstancedMesh(bar, this.solid, line.count);
+    chairs.frustumCulled = bars.frustumCulled = false;
+    this.group.add(chairs, bars);
+
+    const wheels: THREE.Mesh[] = [];
+    const staff: Staff[] = [];
+    const flaps: THREE.Object3D[] = [];
+    this.station(line, line.base, wheels, staff);
+    this.station(line, line.top, wheels, staff);
+    this.corral(line, flaps);
+    this.arrivals(line);
+    this.lines.push({ line, chairs, bars, wheels, flaps, staff });
+  }
+
+  /** A group in station axes: +x right of the lift, -z up the line, origin on the snow under the wheel. */
+  private frame(st: Station): THREE.Group {
+    const g = new THREE.Group();
+    g.position.set(st.x, this.h(st.x, st.z), st.z);
+    g.rotation.y = -st.yaw;
+    this.group.add(g);
+    return g;
+  }
+
+  private station(line: LiftLine, st: Station, wheels: THREE.Mesh[], staff: Staff[]): void {
+    const root = this.frame(st);
+    const cable = line.gripAt(st.end === 'base' ? 0 : line.length, this.g).y - root.position.y;
+    const into = st.end === 'base' ? -1 : 1; // the roof covers the line side of the wheel
+    const roof = cable + 1.15;
+    const shell = this.mesh([
+      box(6.4, 1.3, 13, 0, roof, into * 4.2, '#e8edf1'), box(6.5, 0.32, 13.1, 0, roof - 0.35, into * 4.2, '#c23a2b'), box(5.6, 0.5, 12, 0, roof + 0.85, into * 4.2, '#f7fafc'),
+      box(0.7, roof + 2, 0.7, 0, roof / 2 - 1, into * 1.2, '#8b98a4'), box(0.7, roof + 2, 0.7, 0, roof / 2 - 1, into * 8.4, '#8b98a4'),
+      box(0.2, 0.2, 12, GAUGE, cable + 0.32, into * 4.2, '#55616c'), box(0.2, 0.2, 12, -GAUGE, cable + 0.32, into * 4.2, '#55616c'),
+    ]);
+    root.add(shell);
+    const wheel = this.mesh([
+      tint(new THREE.TorusGeometry(GAUGE, 0.13, 8, 36).rotateX(Math.PI / 2), '#d8a51e'), tint(new THREE.CylinderGeometry(0.35, 0.35, 0.4, 14), '#39434e'),
+      ...[0, 1, 2, 3].map((i) => tint(new THREE.BoxGeometry(GAUGE * 2, 0.1, 0.16).rotateY((i * Math.PI) / 4), '#d8a51e')),
+    ]);
+    wheel.position.set(0, cable + 0.05, 0);
+    root.add(wheel);
+    wheels.push(wheel);
+
+    // Attendant's cabin on the downhill-cable side, with somebody in a yellow jacket outside it.
+    const bz = st.end === 'base' ? -5 : 1.5;
+    const ground = (r: number, z: number) => { const p = st.at(-z, r); return this.h(p.x, p.z) - root.position.y; };
+    const hut = this.mesh([
+      box(2.2, 2.9, 2.2, 0, 1.2, 0, '#d9c7a4'), box(2.24, 0.9, 1.7, 0, 1.75, 0, '#27394a'), box(1.7, 0.9, 2.24, 0, 1.75, 0, '#27394a'),
+      box(2.7, 0.16, 2.7, 0, 2.72, 0, '#7a3b2e'), box(2.6, 0.2, 2.6, 0, 2.88, 0, '#f7fafc'),
+    ]);
+    hut.position.set(-6.2, ground(-6.2, bz), bz);
+    root.add(hut);
+    // Beside the loading line, or beside the ramp, always out of the riders' way.
+    const [pr, pz] = st.end === 'base' ? [4.6, -LOAD_A - 2.4] : [-3.4, -1];
+    const p = st.at(-pz, pr);
+    staff.push({ x: p.x, y: this.h(p.x, p.z), z: p.z, yaw: st.yaw + (st.end === 'base' ? Math.PI / 2 : 0) });
+  }
+
+  private board(st: Station, a: number, r: number, jp: string, en: string, color: string, turn = 0, size = 1): void {
+    const tex = signTexture(jp, en, color);
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    const face = new THREE.PlaneGeometry(1.9 * size, 1.11 * size);
+    this.disposables.push(tex, mat, face);
+    const group = new THREE.Group();
+    const y = 1.7 + 0.4 * size;
+    const front = new THREE.Mesh(face, mat);
+    front.position.set(0, y, 0.05);
+    group.add(front, this.mesh([box(2 * size, 1.2 * size, 0.06, 0, y, 0, '#6d5a45'), box(0.09, y + 0.8, 0.09, 0, y / 2 - 0.3, -0.06, '#6d5a45')]));
+    const p = st.at(a, r);
+    group.position.set(p.x, this.h(p.x, p.z) - 0.1, p.z);
+    group.rotation.y = -st.yaw + turn; // faces riders coming up the line
+    this.group.add(group);
+  }
+
+  /** Ticket gate, rope lane, wait line and red loading line. */
+  private corral(line: LiftLine, flaps: THREE.Object3D[]): void {
+    const { base } = line;
+    const root = this.frame(base);
+    const parts: THREE.BufferGeometry[] = [];
+    const y = (a: number, r: number) => { const p = base.at(a, r); return this.h(p.x, p.z) - root.position.y; };
+    const lane = (along: number) => { const a = LANE_START + along; return { a, r: laneR(a), turn: laneTurn(a) }; };
+    for (const side of [-1, 1]) {
+      // The far side leaves room for the rest of the group.
+      const off = side < 0 ? -1.1 : 2.6;
+      let prev: THREE.Vector3 | null = null;
+      for (let s = -1; s <= (side < 0 ? 8 : 14); s += 2.5) {
+        const p = lane(s);
+        const r = p.r + off;
+        const top = new THREE.Vector3(r, y(p.a, r) + 0.92, -p.a);
+        parts.push(cylinder(0.035, 0.035, 1.1, r, top.y - 0.45, -p.a, '#d3482f'));
+        if (prev) {
+          const mid = prev.clone().add(top).multiplyScalar(0.5);
+          const dir = top.clone().sub(prev);
+          const g = new THREE.CylinderGeometry(0.018, 0.018, dir.length(), 5);
+          g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize())).translate(mid.x, mid.y - 0.07, mid.z);
+          parts.push(tint(g, '#f0b429'));
+        }
+        prev = top;
+      }
+    }
+    const g = lane(GATE_AT);
+    for (const off of [-0.95, 0.95, 2.4]) parts.push(box(0.34, 1.15, 0.9, g.r + off, y(g.a, g.r) + 0.5, -g.a, '#eef2f5'), box(0.36, 0.2, 0.5, g.r + off, y(g.a, g.r) + 1.05, -g.a + 0.1, '#1c5f9e'));
+    const stripe = (along: number, color: string, width: number, wide: number) => {
+      const p = lane(along);
+      const bar = new THREE.BoxGeometry(wide, 0.05, width).rotateY(-p.turn).translate(p.r + 0.35, y(p.a, p.r) + 0.02, -p.a);
+      parts.push(tint(bar, color));
+    };
+    stripe(LANE_LENGTH + 0.35, '#d3261c', 0.3, 3.2);
+    stripe(WAIT_AT + 0.35, '#1c5f9e', 0.16, 2.6);
+    root.add(this.mesh(parts));
+    for (const side of [-1, 1]) {
+      const flap = new THREE.Group();
+      const pane = this.mesh([box(0.62, 0.5, 0.04, -side * 0.31, 0, 0, '#d8a51e')]);
+      flap.add(pane);
+      flap.position.set(g.r + side * 0.78, y(g.a, g.r) + 0.72, -g.a);
+      flap.userData.side = side;
+      root.add(flap);
+      flaps.push(flap);
+    }
+    this.board(base, LANE_START + GATE_AT, laneR(LANE_START + GATE_AT) + 4.2, 'ICリフト券', 'TICKET GATE', '#1c5f9e', -0.35);
+    this.board(base, LOAD_A + 0.6, 6.4, '停止位置', 'STOP HERE', '#c22a1f', -0.5);
+    this.board(base, 17, 5.4, 'セーフティーバーを下げてください', 'LOWER THE SAFETY BAR', '#1c5f9e', -0.15);
+    this.board(base, -9, -4.2, line.lift.name, 'QUAD LIFT', '#22405f', 0.2, 1.1);
+  }
+
+  /** Signs, ramp edges and the strap-in bench at the top. */
+  private arrivals(line: LiftLine): void {
+    const { top } = line;
+    this.board(top, -30, 5.2, 'セーフティーバーを上げてください', 'RAISE THE SAFETY BAR', '#1c5f9e', -0.15);
+    this.board(top, -13, 6.6, '降り場注意', 'UNLOADING AHEAD', '#d98a00', -0.3);
+    const root = this.frame(top);
+    const parts: THREE.BufferGeometry[] = [];
+    const y = (a: number, r: number) => { const p = top.at(a, r); return this.h(p.x, p.z) - root.position.y; };
+    // Striped wands mark the sides of the ramp.
+    for (let a = UNLOAD_A; a <= RAMP.to; a += 2.1) {
+      for (const r of [-1.4, 5.1]) for (let i = 0; i < 3; i++) parts.push(cylinder(0.03, 0.03, 0.3, r, y(a, r) + 0.12 + i * 0.3, -a, i % 2 ? '#f7fafc' : '#e8462f'));
+    }
+    parts.push(box(4.4, 0.05, 0.25, 2.1, y(UNLOAD_A, 2.1) + 0.02, -UNLOAD_A, '#1c5f9e'));
+    if (top.exit) {
+      const r = top.exit * 10;
+      const by = y(17, r);
+      for (const dx of [-2.6, 0, 2.6]) parts.push(box(2.2, 0.09, 0.5, r + dx, by + 0.45, -17.4, '#a9743f'), box(0.1, 0.5, 0.4, r + dx - 0.9, by + 0.2, -17.4, '#6d5a45'), box(0.1, 0.5, 0.4, r + dx + 0.9, by + 0.2, -17.4, '#6d5a45'));
+      this.board(top, 19, top.exit * 13.5, '装着エリア', 'STRAP IN HERE', '#1f9d55', -top.exit * 0.3);
+    }
+    root.add(this.mesh(parts));
+  }
+
+  /** Everything that moves, as a function of the lift clock. */
+  update(view: LiftView, camera: THREE.Vector3, crowd: Crowd | null, height: (x: number, z: number) => number): void {
+    this.lines.forEach(({ line, chairs, bars, wheels, flaps, staff }, leg) => {
+      const mine = leg === view.leg;
+      const { time, seed } = view;
+      const last = line.lastChair(time);
+      const near = Math.min(Math.hypot(camera.x - line.base.x, camera.z - line.base.z), Math.hypot(camera.x - line.top.x, camera.z - line.top.z));
+      staff.forEach((p, i) => {
+        if (Math.hypot(p.x - camera.x, p.z - camera.z) > SEE) return;
+        crowd?.extra({ ...p, lean: 0, pitch: 0, roll: 0, pose: 'stand', ski: true, crouch: 0, t: time * (i ? 3.4 : 2.6), side: 1, pole: 0, startle: 0, hue: STAFF, poles: false });
+      });
+      for (let i = 0; i < line.count; i++) {
+        const k = last - ((((last - i) % line.count) + line.count) % line.count);
+        const age = time - k * line.interval;
+        const g = line.gripAt(line.distanceAt(age), this.g);
+        const player = mine && view.aboard && k === view.chair;
+        const up = age < line.rideTime;
+        const away = Math.min(1, Math.max(0, Math.min(age - 6, Math.abs(line.rideTime - age) - 6, line.period - age - 6) / 6));
+        const a = player ? view.swingA : 0.045 * away * Math.sin(time * 1.75 + k * 2.1);
+        const b = player ? view.swingB : 0.03 * away * Math.sin(time * 1.6 + k);
+        const yaw = Math.atan2(g.tx, -g.tz);
+        this.m.makeRotationFromEuler(this.e.set(a, -yaw, b)).setPosition(g.x, g.y, g.z);
+        // A chair swinging through the camera would fill the screen with its back rest.
+        if (!player && (g.x - camera.x) ** 2 + (g.z - camera.z) ** 2 < 5 && Math.abs(g.y - HANGER - camera.y) < 3) this.m.makeScale(0, 0, 0);
+        chairs.setMatrixAt(i, this.m);
+        const loaded = up && line.passengers(seed, k);
+        const bar = player ? view.bar : loaded ? Math.min(1, Math.max(0, Math.min(age - 4, line.rideTime - age - 9) / 1.2)) : 0;
+        this.tilt.makeRotationX((1 - bar) * 1.9).setPosition(0, -HANGER + 0.38, 0.2);
+        bars.setMatrixAt(i, this.m.multiply(this.tilt));
+        if (!crowd || !loaded || (g.x - camera.x) ** 2 + (g.z - camera.z) ** 2 > SEE * SEE) continue;
+        for (let seat = 0; seat < SEATS.length; seat++) {
+          if (!(loaded & (1 << seat))) continue;
+          const side = SEATS[seat] + Math.sin(b) * HANGER;
+          const along = Math.sin(a) * HANGER;
+          crowd.extra({
+            x: g.x - g.tz * side + g.tx * along, y: g.y - HANGER * Math.cos(a), z: g.z + g.tx * side + g.tz * along, yaw, lean: 0, pitch: 0, roll: 0,
+            pose: 'chair', ski: roll(seed, k, seat, 5) < 0.6, crouch: 0, t: time + seat * 2, side: 1, pole: 0, startle: 0, hue: roll(seed, k, seat), poles: false,
+          });
+        }
+      }
+      chairs.instanceMatrix.needsUpdate = bars.instanceMatrix.needsUpdate = true;
+      if (near > SEE) return;
+      for (const w of wheels) w.rotation.y = -(time * line.speedAt(0)) / GAUGE;
+      for (const f of flaps) f.rotation.y = f.userData.side * (mine ? view.gate : 0) * -1.5;
+      if (!crowd) return;
+      for (const [list, walking] of [[queue(line, time, seed), true], [leaving(line, time, seed), false]] as const) {
+        for (const p of list) {
+          if (Math.hypot(p.x - camera.x, p.z - camera.z) > SEE) continue;
+          crowd.extra({
+            x: p.x, y: height(p.x, p.z), z: p.z, yaw: p.yaw, lean: 0, pitch: 0, roll: 0, pose: p.down ? 'sit' : p.ski ? 'ski' : 'board', ski: p.ski,
+            crouch: walking ? 0.15 : 0.35, t: time, side: walking && p.speed > 1 ? (Math.sin(time * 6) > 0 ? 1 : -1) : 1, pole: walking && p.speed > 1 ? Math.abs(Math.sin(time * 6)) : 0, startle: 0, hue: p.hue, poles: p.ski,
+          });
+        }
+      }
+    });
+  }
+
+  dispose(): void {
+    this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
+    for (const d of this.disposables) d.dispose();
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "hakuba-happo",
+  "name": "Hakuba Happo-One",
+  "width": 929,
+  "height": 489,
+  "cellSize": 5,
+  "originX": -2499.183888539559,
+  "originZ": -1387.1250000003154,
+  "origin": {
+    "lat": 36.6975,
+    "lon": 137.818
+  },
+  "minElevation": 739.9832153320312,
+  "maxElevation": 2010.001708984375,
+  "source": "GSI DEM5A / DEM5B / DEM10B",
+  "attribution": "Source: Geospatial Information Authority of Japan / 国土地理院",
+  "coverage": {
+    "dem5a": 0.9997829861111112,
+    "dem5b": 0,
+    "dem10b": 0.00021701388888888888
+  },
+  "context": {
+    "file": "hakuba-happo.context.f32",
+    "width": 326,
+    "height": 326,
+    "cellSize": 80,
+    "originX": -13000,
+    "originZ": -13000
+  }
+}

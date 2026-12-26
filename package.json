@@ -1,0 +1,35 @@
+{
+  "name": "snobo-carving-trainer",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "prebuild": "npm run typecheck && tsx scripts/setup-pose.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "serve": "node scripts/serve.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "fetch-dem": "tsx scripts/fetch-gsi-dem.ts",
+    "fetch-pistes": "tsx scripts/fetch-osm-pistes.ts",
+    "setup-pose": "tsx scripts/setup-pose.ts",
+    "predev": "tsx scripts/setup-pose.ts"
+  },
+  "dependencies": {
+    "@fontsource/barlow-semi-condensed": "^6.0.0",
+    "@mediapipe/tasks-vision": "^1.5.0",
+    "fast-png": "^8.0.0",
+    "geotiff": "^3.0.5",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.188.0",
+    "playwright-core": "^1.66.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

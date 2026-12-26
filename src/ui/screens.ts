@@ -1,0 +1,180 @@
+import type { DrillId } from '../drills/drills.ts';
+import { DRILLS } from '../drills/drills.ts';
+import { purityOf, type RunReport, type SideStats } from '../drills/Telemetry.ts';
+import { GSI_ATTRIBUTION } from '../geo/gsi.ts';
+import { BOARDS, type BoardId } from '../physics/boards.ts';
+import { FAILURE_TEXT, type FailureCause } from '../physics/failures.ts';
+import type { Stance } from '../input/types.ts';
+import { GRADE_LABEL, OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts';
+import type { Mountain } from '../terrain/Mountain.ts';
+import type { PngScale } from '../terrain/import.ts';
+import { h } from './dom.ts';
+
+export interface Settings {
+  course: string;
+  drill: DrillId;
+  garlandEdge: 'toe' | 'heel';
+  stance: Stance;
+  board: BoardId;
+  roll: boolean;
+  /** Ride the lifts between runs, or start each run at the top. */
+  flow: 'loop' | 'quick';
+  traffic: boolean;
+}
+
+export interface MenuActions {
+  change(s: Partial<Settings>): void;
+  ride(mode: 'keyboard' | 'webcam'): void;
+  importFiles(files: File[]): void;
+}
+
+const KEYS: [string, string][] = [
+  ['A / D', 'Heel / toe edge'], ['W / S', 'Weight to nose / tail'], ['Space', 'Retract knees to unweight'], ['Shift', 'Crouch, release to pop'],
+  ['Q / E', 'Twist shoulders'], ['V', 'Camera'], ['C', 'Keyboard or webcam'], ['R', 'Back to the top'], ['Tab', 'Fast-forward the lift'], ['Enter', 'Skip to the unload ramp'], ['T', 'Last run report'], ['H', 'Hide HUD'], ['G', 'Horizon roll'], ['M', 'Mute'], ['Esc', 'Pause'],
+];
+
+function radios<T extends string>(name: string, options: [T, string][], value: T, on: (v: T) => void): HTMLElement {
+  return h('div.segmented', { attrs: { role: 'radiogroup', 'aria-label': name } }, ...options.map(([v, label]) =>
+    h('button', { type: 'button', onclick: () => on(v), attrs: { role: 'radio', 'aria-checked': String(v === value) } }, label)));
+}
+
+/** Side profile of the run drawn from the live terrain. */
+function profile(m: Mountain): HTMLElement {
+  const n = 90;
+  const run = m.runEnd - m.runStart;
+  const pts = Array.from({ length: n + 1 }, (_, i) => {
+    const p = m.spline.at(m.runStart + (run * i) / n);
+    return m.field.getHeightAt(p.x, p.z);
+  });
+  const hi = Math.max(...pts);
+  const lo = Math.min(...pts);
+  const d = pts.map((y, i) => `${((i / n) * 300).toFixed(1)} ${(8 + ((hi - y) / (hi - lo || 1)) * 62).toFixed(1)}`).join('L');
+  const wrap = h('div.profile');
+  wrap.innerHTML = `<svg viewBox="0 0 300 76" preserveAspectRatio="none" aria-hidden="true"><path class="p-fill" d="M0 76L${d}L300 76Z"/><path class="p-line" d="M${d}"/></svg>`;
+  const pitches: number[] = [];
+  const step = 40;
+  for (let s = m.runStart; s + step <= m.runEnd; s += step) {
+    const a = m.spline.at(s);
+    const b = m.spline.at(s + step);
+    pitches.push((Math.atan((m.field.getHeightAt(a.x, a.z) - m.field.getHeightAt(b.x, b.z)) / step) * 180) / Math.PI);
+  }
+  const mean = (Math.atan((pts[0] - pts[n]) / run) * 180) / Math.PI;
+  wrap.append(h('dl.facts', {},
+    ...([['Length', `${(run / 1000).toFixed(2)} km`], ['Vertical', `${Math.round(pts[0] - pts[n])} m`], ['Average', `${mean.toFixed(0)}°`], ['Steepest', `${Math.max(...pitches).toFixed(0)}°`]] as const)
+      .map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))));
+  return wrap;
+}
+
+export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, act: MenuActions): void {
+  const course = courses.find((c) => c.id === s.course) ?? courses[0];
+  const board = BOARDS.find((b) => b.id === s.board) ?? BOARDS[1];
+  const picker = h('input', { type: 'file', multiple: true, accept: '.f32,.json,.tif,.tiff,.png', hidden: true, onchange: () => { if (picker.files?.length) act.importFiles([...picker.files]); picker.value = ''; } });
+  const focusKey = (document.activeElement as HTMLElement | null)?.dataset.key;
+  root.replaceChildren(
+    h('header.menu-head', {}, h('h1', {}, 'Carving Trainer'), h('p', {}, 'Real Japanese slopes, steered only by your edges.')),
+    h('nav.courses', { attrs: { 'aria-label': 'Slopes' } }, ...courses.map((c) => {
+      const b = h('button.course', { type: 'button', onclick: () => act.change({ course: c.id }), attrs: { 'aria-pressed': String(c.id === course.id) } },
+        h('span.grade', { style: `background:${GRADE_LABEL[c.grade].color}`, title: GRADE_LABEL[c.grade].en }, GRADE_LABEL[c.grade].jp),
+        h('span.course-name', {}, h('b', {}, c.title), h('small', {}, c.resort)));
+      b.dataset.key = c.id;
+      return b;
+    }), h('button.import', { type: 'button', onclick: () => picker.click() }, 'Import terrain…', h('small', {}, 'Drop .f32 + .meta.json, GeoTIFF or 16-bit PNG')), picker),
+    h('section.detail', {},
+      h('p.jp', {}, course.titleJp),
+      h('h2', {}, course.title),
+      h('p.focus', {}, course.focus),
+      m ? profile(m) : h('div.profile.loading', {}, 'Shaping the terrain…'),
+      m?.procedural ? h('p.notice', {}, 'Procedural Fallback — run npm run fetch-dem for GSI 5m LiDAR') : null,
+      h('div.modes', { attrs: { role: 'radiogroup', 'aria-label': 'Training mode' } }, ...DRILLS.map((d) =>
+        h('button', { type: 'button', onclick: () => act.change({ drill: d.id }), attrs: { role: 'radio', 'aria-checked': String(d.id === s.drill) } }, h('b', {}, d.title), h('small', {}, d.summary)))),
+      h('div.options', {},
+        m && !m.route.length ? h('p.board-note', {}, 'No lift data for this terrain, so runs start at the top.')
+          : radios('Resort flow', [['loop', 'Full Lift Loop'], ['quick', 'Quick Drop-In Drill']], s.flow, (v) => act.change({ flow: v })),
+        radios('Other riders', [['on', 'Other riders'], ['off', 'Empty slope']], s.traffic ? 'on' : 'off', (v) => act.change({ traffic: v === 'on' })),
+        s.drill === 'garland' ? radios('Garland edge', [['heel', 'Heel only'], ['toe', 'Toe only']], s.garlandEdge, (v) => act.change({ garlandEdge: v })) : null,
+        radios('Stance', [['regular', 'Regular'], ['goofy', 'Goofy']], s.stance, (v) => act.change({ stance: v })),
+radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (v) => act.change({ board: v })),
+        h('p.board-note', {}, `${board.length}, ${board.sidecutRadius} m sidecut. ${board.note}`)),
+      h('div.go', {},
+        h('button.primary', { type: 'button', disabled: !m, onclick: () => act.ride('keyboard') }, 'Ride with keyboard'),
+        h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam')),
+      h('p.status', { attrs: { role: 'status' } }, status)),
+    h('footer.credits', {},
+      h('dl.keys', {}, ...KEYS.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
+      h('p', {}, `${GSI_ATTRIBUTION}. Pistes and lifts ${OSM_ATTRIBUTION}. Webcam video never leaves this computer.`)),
+  );
+  if (focusKey) root.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+}
+
+export function renderPause(root: HTMLElement, act: { resume(): void; restart(): void; recalibrate: (() => void) | null; finish(): void; menu(): void }): void {
+  root.replaceChildren(h('div.panel', {}, h('h2', {}, 'Paused'), h('div.actions', {},
+    h('button.primary', { onclick: act.resume }, 'Resume'),
+    h('button.secondary', { onclick: act.restart }, 'Quick reset to the top'),
+    act.recalibrate ? h('button.secondary', { onclick: act.recalibrate }, 'Recalibrate webcam') : null,
+    h('button.secondary', { onclick: act.finish }, 'End run and see report'),
+    h('button.quiet', { onclick: act.menu }, 'Choose another slope'))));
+  root.querySelector('button')!.focus();
+}
+
+export function renderReport(root: HTMLElement, r: RunReport, act: { again(): void; /** Back to the resort waiting behind the report. */ carryOn: (() => void) | null; menu(): void; replay: (() => void) | null }): void {
+  const pct = (v: number) => `${Math.round(v * 100)}%`;
+  const sideRow = (name: string, s: SideStats) => {
+    const p = purityOf(s);
+    return h('div.side', {}, h('h3', {}, name),
+      h('div.side-purity', {}, h('b', {}, s.time > 0.5 ? pct(p) : '–'), h('span', {}, 'pure carve')),
+      h('div.bar', { attrs: { 'aria-hidden': 'true' } }, h('i', { style: `transform:scaleX(${p.toFixed(3)})` })),
+      h('p', {}, `Max edge ${Math.round(s.maxEdge)}°, ${s.turns} turn${s.turns === 1 ? '' : 's'}`));
+  };
+  const time = `${Math.floor(r.duration / 60)}:${String(Math.floor(r.duration % 60)).padStart(2, '0')}`;
+  const facts: [string, string][] = [
+    ['Vertical drop', `${Math.round(r.verticalDrop)} m`], ['Distance', `${(r.distance / 1000).toFixed(2)} km`], ['Time', time],
+    ['Top speed', `${Math.round(r.topSpeed * 3.6)} km/h`], ['Peak load', `${r.maxG.toFixed(1)} g`],
+    ['Longest pure carve', `${r.streakSeconds.toFixed(1)} s, ${Math.round(r.streakMeters)} m`],
+    ['Counter-rotations', `${r.counterRotations}`], ['Waist breaks', `${r.waistBreaks}`], ['Edge catches', `${r.edgeCatches}`], ['Falls', `${r.fallCount}`],
+  ];
+  const e = r.etiquette;
+  const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const worst = r.unloads.includes('stumble') ? 'Ramp stumble' : r.unloads.includes('shaky') ? 'Shaky' : 'Clean';
+  const flat = r.unloads.filter((u) => u === 'clean').length;
+  const resort = [
+    r.unloads.length ? h('div', {}, h('h3', {}, 'Lift Unload Grade'), h('b', {}, worst),
+      h('p', {}, r.unloads.length > 1 ? `${flat} of ${r.unloads.length} lifts left flat and clean` : worst === 'Clean' ? 'Flat base all the way off the ramp' : worst === 'Shaky' ? 'Close to the 12° limit on one foot' : 'Keep the board under 12° of edge')) : null,
+    e ? h('div', {}, h('h3', {}, 'Mountain Etiquette'), h('b', {}, e.score === null ? '–' : `${e.score}`),
+      h('p', {}, e.score === null ? 'You met nobody on the way down' : [count(e.passes, 'clean pass', 'clean passes'), count(e.closeCalls, 'close call'), count(e.bumps + e.collisions, 'collision'), ...(e.struck ? [`hit from behind ${e.struck}×`] : [])].join(', '))) : null,
+  ].filter((x) => x !== null);
+  const causes = (Object.entries(r.causes) as [FailureCause, number][]).sort((a, b) => b[1] - a[1]).slice(0, 4);
+  root.replaceChildren(h('div.panel.report', {},
+    h('p.eyebrow', {}, `${r.course}, ${r.mode}`),
+    h('h2', {}, r.finished ? 'Run complete' : 'Run ended early'),
+    r.score !== null ? h('p.score', {}, `${r.score.toLocaleString('en-US')} points`) : null,
+    h('div.sides', {}, sideRow('Heel side', r.heel), sideRow('Toe side', r.toe)),
+    resort.length ? h('div.resort-facts', {}, ...resort) : null,
+    h('h3', {}, 'Work on next'),
+    h('ol.tips', {}, ...r.tips.map((t) => h('li', {}, t))),
+    causes.length ? h('p.causes', {}, h('b', {}, 'Where it let go: '), causes.map(([k, n]) => `${FAILURE_TEXT[k]} ×${n}`).join(', ')) : null,
+    h('dl.report-facts', {}, ...facts.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
+    h('div.actions', {}, act.carryOn ? h('button.primary', { onclick: act.carryOn }, 'Back to the lift') : h('button.primary', { onclick: act.again }, 'Ride again'), act.replay ? h('button.secondary', { onclick: act.replay }, 'Watch replay') : null, h('button.secondary', { onclick: act.menu }, 'Choose another slope'))));
+  root.querySelector<HTMLElement>('button.primary')!.focus({ preventScroll: true });
+  root.scrollTop = 0;
+}
+
+/** Ask for the scale a PNG heightmap does not carry. */
+export function askPngScale(container: HTMLElement, name: string): Promise<PngScale | null> {
+  return new Promise((resolve) => {
+    const field = (label: string, key: string, value: string, min?: string) => h('label', {}, label, h('input', { name: key, type: 'number', step: 'any', required: true, value, ...(min ? { min } : {}) }));
+    const error = h('p.notice', { hidden: true });
+    const done = (v: PngScale | null) => { dialog.close(); dialog.remove(); resolve(v); };
+    const form: HTMLFormElement = h('form', { onsubmit: (e: SubmitEvent) => {
+      e.preventDefault();
+      const d = new FormData(form);
+      const v = { cellSize: Number(d.get('cell')), minElevation: Number(d.get('min')), maxElevation: Number(d.get('max')) };
+      if (v.maxElevation <= v.minElevation) { error.textContent = 'White elevation must be higher than black elevation.'; error.hidden = false; return; }
+      done(v);
+    } }, h('h2', {}, 'Heightmap scale'), h('p', {}, `${name} has no scale of its own.`),
+    field('Metres per pixel', 'cell', '5', '0.1'), field('Elevation at black, m', 'min', '700'), field('Elevation at white, m', 'max', '1500'), error,
+    h('div.actions', {}, h('button.primary', { type: 'submit' }, 'Import'), h('button.quiet', { type: 'button', onclick: () => done(null) }, 'Cancel')));
+    const dialog = h('dialog', { oncancel: (e) => { e.preventDefault(); done(null); } }, form);
+    container.append(dialog);
+    dialog.showModal();
+  });
+}
