@@ -254,7 +254,7 @@ export class LiftScenery {
       const near = Math.min(Math.hypot(camera.x - line.base.x, camera.z - line.base.z), Math.hypot(camera.x - line.top.x, camera.z - line.top.z));
       staff.forEach((p, i) => {
         if (Math.hypot(p.x - camera.x, p.z - camera.z) > SEE) return;
-        crowd?.extra({ ...p, lean: 0, pitch: 0, roll: 0, pose: 'stand', ski: true, crouch: 0, t: time * (i ? 3.4 : 2.6), side: 1, pole: 0, startle: 0, hue: STAFF, poles: false });
+        crowd?.extra({ ...p, act: 'stand', ski: true, t: time * (i ? 3.4 : 2.6), hue: STAFF, poles: false });
       });
       for (let i = 0; i < line.count; i++) {
         const k = last - ((((last - i) % line.count) + line.count) % line.count);
@@ -280,8 +280,8 @@ export class LiftScenery {
           const side = SEATS[seat] + Math.sin(b) * HANGER;
           const along = Math.sin(a) * HANGER;
           crowd.extra({
-            x: g.x - g.tz * side + g.tx * along, y: g.y - HANGER * Math.cos(a), z: g.z + g.tx * side + g.tz * along, yaw, lean: 0, pitch: 0, roll: 0,
-            pose: 'chair', ski: roll(seed, k, seat, 5) < 0.6, crouch: 0, t: time + seat * 2, side: 1, pole: 0, startle: 0, hue: roll(seed, k, seat), poles: false,
+            x: g.x - g.tz * side + g.tx * along, y: g.y - HANGER * Math.cos(a), z: g.z + g.tx * side + g.tz * along, yaw,
+            act: 'chair', ski: roll(seed, k, seat, 5) < 0.6, t: time + seat * 2, hue: roll(seed, k, seat), poles: false,
           });
         }
       }
@@ -294,8 +294,8 @@ export class LiftScenery {
         for (const p of list) {
           if (Math.hypot(p.x - camera.x, p.z - camera.z) > SEE) continue;
           crowd.extra({
-            x: p.x, y: height(p.x, p.z), z: p.z, yaw: p.yaw, lean: 0, pitch: 0, roll: 0, pose: p.down ? 'sit' : p.ski ? 'ski' : 'board', ski: p.ski,
-            crouch: walking ? 0.15 : 0.35, t: time, side: walking && p.speed > 1 ? (Math.sin(time * 6) > 0 ? 1 : -1) : 1, pole: walking && p.speed > 1 ? Math.abs(Math.sin(time * 6)) : 0, startle: 0, hue: p.hue, poles: p.ski,
+            x: p.x, y: height(p.x, p.z), z: p.z, yaw: p.yaw, act: p.down ? 'sit' : p.speed > 0.2 ? 'ride' : 'rest', ski: p.ski, t: time, knee: walking ? 0.15 : 0.35,
+            side: walking && p.speed > 1 ? (Math.sin(time * 6) > 0 ? 1 : -1) : 1, pole: walking && p.speed > 1 ? Math.abs(Math.sin(time * 6)) : 0, hue: p.hue,
           });
         }
       }

@@ -1,3 +1,4 @@
+import { cos, hyp } from '../math/exact.ts';
 import type { Agent } from '../traffic/riders.ts';
 import type { Subject, Traffic } from '../traffic/Traffic.ts';
 import type { CarvingPhysics } from './CarvingPhysics.ts';
@@ -21,10 +22,10 @@ interface Body { x: number; z: number; vx: number; vz: number; mass: number }
 export function impact(a: Body, b: Body): { speed: number; tier: 1 | 2; a: [number, number]; b: [number, number]; nx: number; nz: number } {
   let nx = b.x - a.x;
   let nz = b.z - a.z;
-  const l = Math.hypot(nx, nz);
+  const l = hyp(nx, nz);
   const rx = a.vx - b.vx;
   const rz = a.vz - b.vz;
-  const speed = Math.hypot(rx, rz);
+  const speed = hyp(rx, rz);
   if (l > 1e-4) { nx /= l; nz /= l; } else { nx = speed > 0 ? rx / speed : 1; nz = speed > 0 ? rz / speed : 0; }
   const closing = Math.max(0, rx * nx + rz * nz);
   const reduced = 1 / (1 / a.mass + 1 / b.mass);
@@ -49,12 +50,12 @@ export class CollisionResolver {
     for (const a of traffic.agents) {
       const dx = a.x - p.x;
       const dz = a.z - p.z;
-      const dist = Math.hypot(dx, dz);
+      const dist = hyp(dx, dz);
       const { pass } = a;
       const ahead = Math.sign(a.s - player.s);
       if (dist > 14) { pass.side = ahead; pass.near = 99; pass.close = pass.hit = false; continue; }
       pass.near = Math.min(pass.near, dist);
-      const rel = Math.hypot(p.vx - a.vx, p.vz - a.vz);
+      const rel = hyp(p.vx - a.vx, p.vz - a.vz);
       if (dist < CONTACT && !pass.hit) { pass.hit = true; this.collide(physics, traffic, a, player, ahead); continue; }
       // Coming apart again after getting within arm's reach at speed.
       if (!pass.close && !pass.hit && !p.fall && pass.near < CLOSE_CALL && dist > pass.near + 0.12 && rel > 2.5 && p.speed > 5) {
@@ -73,7 +74,7 @@ export class CollisionResolver {
     const p = physics.state;
     const hit = impact({ x: p.x, z: p.z, vx: p.vx, vz: p.vz, mass: PLAYER_MASS }, a);
     // Whoever was uphill had the view, and the duty to use it.
-    const struck = ahead < 0 && Math.cos(a.rel) * a.speed > player.vs;
+    const struck = ahead < 0 && cos(a.rel) * a.speed > player.vs;
     const fault: FailureCause = a.act === 'parked' ? 'sitter' : struck ? 'struck' : 'uphill';
     const hard = hit.tier === 2;
     const cause = hard || fault === 'sitter' ? fault : 'bump';
@@ -83,7 +84,7 @@ export class CollisionResolver {
       else outcome = physics.bump(hit.a[0], hit.a[1], cause);
     }
     // Sitting riders are already down; the rest topple when hit hard, or when they were barely standing.
-    const down = a.act !== 'parked' && a.act !== 'sit' && (hard || (a.kind === 'beginner' && hit.speed > 2.4));
+    const down = a.act !== 'parked' && a.act !== 'sit' && (hard || (a.skill < 0.35 && hit.speed > 2.4));
     if (a.act === 'parked' && !hard) a.startle = 1.5;
     else traffic.shove(a, hit.b[0], hit.b[1], down || (hard && a.act === 'parked'));
     this.meetings.push({ type: hard ? 'crash' : 'bump', agent: a.id, x: (p.x + a.x) / 2, z: (p.z + a.z) / 2, speed: hit.speed, cause, outcome });

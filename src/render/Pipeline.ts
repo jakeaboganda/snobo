@@ -10,7 +10,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 export class Pipeline {
   private readonly composer: EffectComposer;
   private readonly shade: ContactShade;
-  private readonly bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.22, 0.55, 1.25);
+  private readonly bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.16, 0.5, 2.4);
   private readonly grade = new ShaderPass({
     uniforms: { tDiffuse: { value: null } },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',

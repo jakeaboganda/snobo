@@ -1,7 +1,13 @@
 import type { SurfaceSample } from '../src/terrain/DemTerrainField.ts';
 import type { SurfaceType } from '../src/terrain/surface.ts';
+import { relief, type Relief, type SlopeCondition } from '../src/terrain/micro.ts';
 import { CarvingPhysics, DEFAULT_BOARD, PHYSICS_DT, type BoardParams } from '../src/physics/CarvingPhysics.ts';
 import { neutralFrame, type RiderControlFrame } from '../src/input/types.ts';
+
+/** The same plane with a day's traffic on it. The run is 48 m wide and points north. */
+export function rough(pitchDeg: number, condition: SlopeCondition, surface: SurfaceType = 'firm_corduroy') {
+  return { ...plane(pitchDeg, surface), relief: (x: number, z: number, out: Relief) => relief(condition, x, z, 500 - z, x, 24, pitchDeg, 1, out) };
+}
 
 /** Infinite plane descending toward -z (north) at `pitchDeg`. */
 export function plane(pitchDeg: number, surface: SurfaceType = 'firm_corduroy') {

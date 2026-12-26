@@ -1,3 +1,4 @@
+import { hyp } from '../math/exact.ts';
 import type { BoardParams } from '../physics/boards.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 import { SURFACES, type SurfaceType } from '../terrain/surface.ts';
@@ -19,6 +20,9 @@ export interface Stroke { x: number; z: number; ax: number; az: number }
 /** Cell rectangle, inclusive of x0/z0 and exclusive of x1/z1, already wrapped into the grid. */
 export interface Rect { x0: number; z0: number; x1: number; z1: number }
 
+/** A snow grid the renderer can show: the solver's own buffer and the parts of it that changed. */
+export interface SnowSource { readonly data: Float32Array; takeDirty(): Rect[] }
+
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 /**
@@ -29,7 +33,7 @@ const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
  * The grid is toroidal: a world cell always lives at (ix mod n, iz mod n), and rows or columns are
  * cleared as they scroll into view.
  */
-export class SnowField {
+export class SnowField implements SnowSource {
   readonly data = new Float32Array(SNOW_CELLS * SNOW_CELLS * 4);
   /** World cell index of the window's low corner. */
   private ox = 0;
@@ -92,6 +96,21 @@ export class SnowField {
     return out;
   }
 
+  /** How much deeper the packed tracks are on the right of a point than on the left, metres. (rx, rz) points right. */
+  rut(x: number, z: number, rx: number, rz: number): number {
+    if (!this.placed) return 0;
+    let sum = 0;
+    for (const side of [-0.16, 0.16]) {
+      const ix = Math.floor((x + rx * side) / SNOW_CELL);
+      const iz = Math.floor((z + rz * side) / SNOW_CELL);
+      if (!this.holds(ix, iz)) continue;
+      const k = ((iz & MASK) * SNOW_CELLS + (ix & MASK)) * 4;
+      const deep = this.data[k + 2] * this.data[k + 1];
+      sum += side > 0 ? deep : -deep;
+    }
+    return sum;
+  }
+
   private holds(ix: number, iz: number): boolean {
     return ix >= this.ox && iz >= this.oz && ix < this.ox + SNOW_CELLS && iz < this.oz + SNOW_CELLS;
   }
@@ -130,14 +149,16 @@ export class SnowField {
    * Cut the track of somebody else's board or skis from where they last were. `writer` keeps each rider's
    * changes in their own rectangle, so a crowd never forces the whole grid to be uploaded.
    */
-  trace(writer: number, last: Stroke | null, to: Stroke, skid: number, pair: number, bite: number): Stroke {
-    if (!last || Math.hypot(to.x - last.x, to.z - last.z) > 1.5) return to;
+  // `berm` is how far to the right of the edge its ridge lies, metres; 0 for none.
+  trace(writer: number, last: Stroke | null, to: Stroke, skid: number, pair: number, bite: number, berm = 0): Stroke {
+    if (!last || hyp(to.x - last.x, to.z - last.z) > 1.5) return to;
     const own = this.touched;
     this.touched = this.others.get(writer) ?? null;
-    const sweep = Math.hypot(to.x - last.x, to.z - last.z) + Math.hypot(to.ax - last.ax, to.az - last.az);
+    const sweep = hyp(to.x - last.x, to.z - last.z) + hyp(to.ax - last.ax, to.az - last.az);
     const across = Math.max(1, Math.ceil((sweep * (0.15 + 0.85 * skid)) / (SNOW_CELL * 1.1)));
-    const l = Math.hypot(to.ax, to.az) || 1;
-    const along = Math.ceil((l * 2) / SNOW_CELL);
+    const l = hyp(to.ax, to.az) || 1;
+    // Skis are exactly 32 cells long: a hair less, so that rounding in `l` never adds a stamp.
+    const along = Math.ceil((l * 2) / SNOW_CELL - 1e-6);
     const trench = 0.028 * bite * (1 - 0.75 * skid) + 0.003;
     for (let i = 1; i <= across; i++) {
       const t = i / across;
@@ -145,7 +166,9 @@ export class SnowField {
       const z = last.z + (to.z - last.z) * t;
       for (let j = 0; j <= along; j++) {
         const u = (j / along) * 2 - 1;
-        for (const side of pair ? [-pair, pair] : [0]) this.press(x + to.ax * u - (to.az / l) * side, z + to.az * u + (to.ax / l) * side, trench, 0.1, skid * 0.05, i === across && skid > 0.4 && j % 3 === 0 ? 0.002 * skid : 0);
+        for (const side of pair ? [-pair, pair] : [0]) this.press(x + to.ax * u - (to.az / l) * side, z + to.az * u + (to.ax / l) * side, trench, 0.1, skid * 0.07, i === across && skid > 0.4 && j % 3 === 0 ? 0.002 * skid : 0);
+        // A carved edge leaves a low ridge on the outside of the turn.
+        if (berm !== 0 && i === across && skid < 0.4 && j % 2 === 0) this.press(x + to.ax * u - (to.az / l) * berm, z + to.az * u + (to.ax / l) * berm, 0, 0, 0, 0.0012);
       }
     }
     if (this.touched) this.others.set(writer, this.touched);
@@ -259,12 +282,12 @@ export class SnowField {
     const z = s.z + s.rz * toeSide * roll * 0.12;
     const half = board.effectiveEdgeLength / 2;
     // A fallen body drags sideways to its slide; otherwise the working edge does the cutting.
-    const v = Math.hypot(s.vx, s.vz) || 1;
+    const v = hyp(s.vx, s.vz) || 1;
     const ax = s.fall ? (-s.vz / v) * 0.5 : s.fx * half;
     const az = s.fall ? (s.vx / v) * 0.5 : s.fz * half;
     const { last } = this;
     this.last = { x, z, ax, az };
-    if (!last || s.speed < 0.15 || Math.hypot(x - last.x, z - last.z) > 1.5) return;
+    if (!last || s.speed < 0.15 || hyp(x - last.x, z - last.z) > 1.5) return;
 
     const skid = s.fall ? 1 : flat ? 0 : clamp01((s.slip - 5) / 8);
     const hard = 1 - 0.65 * s.ice;
@@ -273,7 +296,7 @@ export class SnowField {
     const trench = flat ? 0.0035 + 0.05 * depth : sink * (1 - 0.7 * skid) * (0.7 + 0.3 * load);
     const scrape = skid * 0.1 * (1 - depth);
     const pack = flat ? 0.03 : 0.12 + 0.1 * skid;
-    const sweep = Math.hypot(x - last.x, z - last.z) + Math.hypot(ax - last.ax, az - last.az);
+    const sweep = hyp(x - last.x, z - last.z) + hyp(ax - last.ax, az - last.az);
     const across = Math.max(1, Math.ceil((sweep * (0.15 + 0.85 * skid)) / (SNOW_CELL * 0.8)));
     const along = Math.ceil((half * 2) / (SNOW_CELL * 0.9));
     for (let i = 1; i <= across; i++) {
@@ -289,6 +312,9 @@ export class SnowField {
         // Skidding ploughs loose snow to the outside of the slide.
         if (skid > 0.25 && i === across && j % 2 === 0) {
           this.press(cx + bx * u + (s.vx / v) * 0.11, cz + bz * u + (s.vz / v) * 0.11, 0, 0, 0, 0.004 * skid * Math.min(1, s.speed / 6));
+        } else if (!flat && !s.fall && i === across && j % 2 === 0) {
+          // A clean edge squeezes a low ridge out of the trench, on the outside of the turn.
+          this.press(cx + bx * u - s.rx * s.turnSide * 0.1, cz + bz * u - s.rz * s.turnSide * 0.1, 0, 0, 0, 0.0012 * (1 - s.ice));
         }
       }
     }

@@ -1,3 +1,4 @@
+import { atan, hyp } from '../math/exact.ts';
 import { LiftLine } from '../resort/LiftSystem.ts';
 import { gradeLinks, gradeStations, planRoute, type Lift, type RoutePlan, type Station } from '../resort/stations.ts';
 import { EnuProjection } from '../geo/projection.ts';
@@ -7,6 +8,7 @@ import { DemTerrainField, type HeightGrid, type SurfaceSample } from './DemTerra
 import { groomCorridor } from './groom.ts';
 import { PisteSpline, type PisteQuery } from './PisteSpline.ts';
 import { proceduralGrid } from './procedural.ts';
+import { clearOf, relief, type Relief, type SlopeCondition } from './micro.ts';
 import type { SurfaceType } from './surface.ts';
 
 export type { Lift } from '../resort/stations.ts';
@@ -26,6 +28,10 @@ export class Mountain {
   /** Where the surveyed run itself begins and ends along the spline, between the links to the lifts. */
   readonly runStart: number;
   readonly runEnd: number;
+  /** State of the snow today. Set before a run starts. */
+  condition: SlopeCondition = 'fresh';
+  /** Slope of the run itself every two metres, degrees. */
+  readonly pitches: Float64Array;
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 1 };
 
   private constructor(readonly course: Course, readonly procedural: boolean, readonly context: HeightGrid | null, grid: HeightGrid, spline: PisteSpline, projection: EnuProjection | null, readonly lifts: Lift[], plan: RoutePlan | null) {
@@ -43,6 +49,11 @@ export class Mountain {
     } else this.field = new DemTerrainField(groomed);
     const height = (x: number, z: number) => this.field.getHeightAt(x, z);
     this.route = plan?.lifts.map((l) => new LiftLine(l.lift, l.base, l.top, height)) ?? [];
+    this.pitches = Float64Array.from({ length: spline.count }, (_, i) => {
+      const a = spline.at(i * 2 - 8);
+      const b = spline.at(i * 2 + 8);
+      return atan((height(a.x, a.z) - height(b.x, b.z)) / 16) * 57.29577951308232;
+    });
     const features = REGION_FEATURES[course.region];
     if (features && projection) this.others = features.pistes.map((p) => new PisteSpline(p.map(([lat, lon]) => projection.toLocal(lat, lon)), OTHER_HALF_WIDTH));
   }
@@ -83,10 +94,31 @@ export class Mountain {
     return this.field.sample(x, z, out);
   }
 
+  /** The bumps on top of the elevation model at a point. */
+  relief(x: number, z: number, out: Relief): Relief {
+    if (this.condition === 'fresh') { out.h = out.crud = out.ice = 0; return out; }
+    const q = this.spline.nearest(x, z, this.q);
+    return this.reliefOn(x, z, q.s, q.d, out);
+  }
+
+  /** The same for someone whose place on the run is known. */
+  reliefOn(x: number, z: number, s: number, d: number, out: Relief): Relief {
+    const [, width, pitch, keep] = this.reliefTerms(x, z, s);
+    return relief(this.condition, x, z, s, d, width, pitch, keep, out);
+  }
+
+  /** What `relief` needs besides the place itself, for the snow shader: distance along the run, half width, pitch, and how much of it to keep. */
+  reliefTerms(x: number, z: number, s: number): [number, number, number, number] {
+    const width = this.spline.widthAt(s);
+    // Past either end of the run, and on the narrow paths to the lifts, the snow is left smooth.
+    const ends = Math.min(1, Math.max(0, Math.min(s, this.spline.length - s) / 12)) * Math.min(1, Math.max(0, (width - 8) / 6));
+    return [s, width, this.pitches[Math.min(this.pitches.length - 1, Math.max(0, Math.floor(s / 2)))], ends > 0 ? ends * clearOf(this.stations, x, z) : 0];
+  }
+
   /** Lateral distance beyond the groomed edge; negative while on piste. */
   offPisteDistance(x: number, z: number): number {
     const q = this.spline.nearest(x, z, this.q);
-    return Math.hypot(q.d, Math.max(0, -q.s - 30, q.s - this.spline.length - 60)) - this.spline.widthAt(q.s);
+    return hyp(q.d, Math.max(0, -q.s - 30, q.s - this.spline.length - 60)) - this.spline.widthAt(q.s);
   }
 
   /** On the levelled snow around a lift station. */
@@ -101,7 +133,7 @@ export class Mountain {
       const r = o.length + 60;
       if (Math.abs(o.xs[0] - x) > r || Math.abs(o.zs[0] - z) > r) return false;
       o.nearest(x, z, q);
-      return Math.hypot(q.d, Math.max(0, -q.s, q.s - o.length)) < o.halfWidth + margin;
+      return hyp(q.d, Math.max(0, -q.s, q.s - o.length)) < o.halfWidth + margin;
     });
   }
 

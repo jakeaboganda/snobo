@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { SNOW_CELL, SNOW_CELLS, SNOW_SPAN, type SnowField } from '../snow/SnowField.ts';
+import { SNOW_CELL, SNOW_CELLS, SNOW_SPAN, type SnowSource } from '../snow/SnowField.ts';
 import { ICE_GLSL } from '../snow/noise.ts';
 
 /** Distance from the rider over which the live snow grid hands over to the long-lived track ribbon, metres. */
@@ -22,7 +22,7 @@ export class SnowGrid {
   private readonly at = new THREE.Vector2();
   private sent = false;
 
-  constructor(private readonly field: SnowField, renderer: THREE.WebGLRenderer) {
+  constructor(private readonly field: SnowSource, renderer: THREE.WebGLRenderer) {
     const make = () => new THREE.DataTexture(field.data, SNOW_CELLS, SNOW_CELLS, THREE.RGBAFormat, THREE.FloatType);
     this.texture = make();
     this.source = make();
@@ -38,6 +38,8 @@ export class SnowGrid {
   sync(renderer: THREE.WebGLRenderer, x: number, z: number): void {
     this.uniforms.uSnowCenter.value.set(x, z);
     const dirty = this.field.takeDirty();
+    // The buffer moves when the engine is switched or its memory grows.
+    if (this.source.image.data !== this.field.data) this.texture.image.data = this.source.image.data = this.field.data;
     if (!this.sent) {
       this.sent = true;
       renderer.initTexture(this.texture);

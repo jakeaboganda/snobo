@@ -1,3 +1,4 @@
+import { asin, atan2, cos, hyp, tan } from '../math/exact.ts';
 /**
  * Steady carved-turn mechanics after Michaud & Duncumb, "Physics of a Snowboard Carved Turn".
  *
@@ -24,7 +25,7 @@ export function decamber(loadG: number, camberStiffness: number): number {
 /** R = C cos(phi), tightened by any extra load on the board. */
 export function carveRadius(sidecut: number, edgeDeg: number, loadG = 1, camberStiffness = 1): number {
   const e = Math.min(MAX_EDGE_DEG, Math.abs(edgeDeg)) * RAD;
-  return Math.max(2.2, sidecut * Math.cos(e) * (1 - decamber(loadG, camberStiffness)));
+  return Math.max(2.2, sidecut * cos(e) * (1 - decamber(loadG, camberStiffness)));
 }
 
 /**
@@ -32,9 +33,9 @@ export function carveRadius(sidecut: number, edgeDeg: number, loadG = 1, camberS
  * centre. Null when the speed is too high for any inclination to balance this sidecut.
  */
 export function naturalEdge(speed: number, sidecut: number, g = G, gSide = 0): number | null {
-  const need = (speed * speed) / (sidecut * Math.hypot(g, gSide));
+  const need = (speed * speed) / (sidecut * hyp(g, gSide));
   if (need >= 1) return null;
-  return Math.max(0, (Math.asin(need) - Math.atan2(gSide, g)) / RAD);
+  return Math.max(0, (asin(need) - atan2(gSide, g)) / RAD);
 }
 
 export interface Equilibrium { radius: number; theta: number; delta: number }
@@ -42,12 +43,12 @@ export interface Equilibrium { radius: number; theta: number; delta: number }
 /** Inclination that balances the arc carved at total edge angle `phi`, and the angulation that leaves. */
 export function equilibrium(phi: number, speed: number, sidecut: number, g = G, gSide = 0): Equilibrium {
   const radius = carveRadius(sidecut, phi);
-  const theta = Math.atan2((speed * speed) / radius - gSide, g) / RAD;
+  const theta = atan2((speed * speed) / radius - gSide, g) / RAD;
   return { radius, theta, delta: phi - theta };
 }
 
 /** Lateral edge force per unit mass that keeps a rider at this inclination in balance. */
-export const supportedLateral = (theta: number, g: number) => g * Math.tan(clamp(theta, 0, 80) * RAD);
+export const supportedLateral = (theta: number, g: number) => g * tan(clamp(theta, 0, 80) * RAD);
 
 export interface Posture {
   /** 1 = driven from the hips, 0 = folded at the waist. */

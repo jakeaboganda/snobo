@@ -51,7 +51,7 @@ export class ReplayLog {
   private held = 0;
   private down = false;
 
-  constructor(readonly start: { x: number; z: number; yaw: number; speed: number }, readonly board: BoardParams, /** Set when the run carries on from an earlier one instead of a fresh start. */ private readonly from: unknown = null) {}
+  constructor(readonly start: { x: number; z: number; yaw: number; speed: number }, readonly board: BoardParams, /** Set when the run carries on from an earlier one instead of a fresh start. */ readonly from: unknown = null) {}
 
   get seconds(): number { return this.ticks * PHYSICS_DT; }
   get full(): boolean { return this.ticks >= MAX_TICKS; }

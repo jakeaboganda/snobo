@@ -1,3 +1,4 @@
+import { atan2, hyp } from '../math/exact.ts';
 import type { HeightGrid } from '../terrain/DemTerrainField.ts';
 
 export interface Lift { name: string; type: string; points: { x: number; z: number }[] }
@@ -24,7 +25,7 @@ export class Station {
     const dz = z - this.z;
     return { a: dx * this.ux + dz * this.uz, r: -dx * this.uz + dz * this.ux };
   }
-  get yaw(): number { return Math.atan2(this.ux, -this.uz); }
+  get yaw(): number { return atan2(this.ux, -this.uz); }
   /** The groomed platform, in (a, r). */
   get pad(): { a0: number; a1: number; r0: number; r1: number } {
     if (this.end === 'base') return { a0: -17, a1: 11, r0: -5, r1: 11 };
@@ -65,7 +66,7 @@ export function planRoute(courseId: string, lifts: Lift[], run: { at(s: number):
   const legs = (chosen as Lift[]).map((lift, i) => {
     const from = lift.points[0];
     const to = lift.points[lift.points.length - 1];
-    const l = Math.hypot(to.x - from.x, to.z - from.z);
+    const l = hyp(to.x - from.x, to.z - from.z);
     const ux = (to.x - from.x) / l;
     const uz = (to.z - from.z) / l;
     let exit = 0;
@@ -90,21 +91,21 @@ export function planRoute(courseId: string, lifts: Lift[], run: { at(s: number):
     for (let i = 1; i < pts.length; i++) {
       const a = pts[i - 1];
       const b = pts[i];
-      const k = Math.max(1, Math.round(Math.hypot(b.x - a.x, b.z - a.z) / 40));
+      const k = Math.max(1, Math.round(hyp(b.x - a.x, b.z - a.z) / 40));
       for (let j = 1; j <= k; j++) out.push({ x: a.x + ((b.x - a.x) * j) / k, z: a.z + ((b.z - a.z) * j) / k });
     }
     return out;
   };
-  const measure = (pts: Point[]) => pts.slice(1).reduce((s, p, i) => s + Math.hypot(p.x - pts[i].x, p.z - pts[i].z), 0);
+  const measure = (pts: Point[]) => pts.slice(1).reduce((s, p, i) => s + hyp(p.x - pts[i].x, p.z - pts[i].z), 0);
   const side = top.exit;
   const above = link([top.bench, top.at(2, side * 15), top.at(-22, side * 15), body[0]]);
   const below = link([body[body.length - 1], base.at(34, 17), base.at(-6, 15)]);
   const lead = measure(above);
   const tail = measure(below);
   let d = lead;
-  const headed = above.slice(0, -1).map((p, i) => { if (i) d -= Math.hypot(p.x - above[i - 1].x, p.z - above[i - 1].z); return { ...p, h: body[0].h + d * 0.2 }; });
+  const headed = above.slice(0, -1).map((p, i) => { if (i) d -= hyp(p.x - above[i - 1].x, p.z - above[i - 1].z); return { ...p, h: body[0].h + d * 0.2 }; });
   d = 0;
-  const footed = below.slice(1).map((p, i) => { d += Math.hypot(p.x - below[i].x, p.z - below[i].z); return { ...p, h: body[body.length - 1].h - d * 0.12 }; });
+  const footed = below.slice(1).map((p, i) => { d += hyp(p.x - below[i].x, p.z - below[i].z); return { ...p, h: body[body.length - 1].h - d * 0.12 }; });
   return { lifts: legs, path: [...headed, ...body, ...footed], lead, tail };
 }
 
@@ -135,7 +136,7 @@ export function gradeStations(grid: HeightGrid, stations: Station[], levels = gr
     for (let j = r0; j <= r1; j++) {
       for (let i = c0; i <= c1; i++) {
         const { a, r } = st.local(originX + i * cellSize, originZ + j * cellSize);
-        const off = Math.hypot(Math.max(0, p.a0 - a, a - p.a1), Math.max(0, p.r0 - r, r - p.r1));
+        const off = hyp(Math.max(0, p.a0 - a, a - p.a1), Math.max(0, p.r0 - r, r - p.r1));
         const blend = 1 - ease(off / FEATHER);
         if (blend === 0) continue;
         let want = level;

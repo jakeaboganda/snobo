@@ -1,3 +1,4 @@
+import { cos, hyp, hyp3, sin } from '../math/exact.ts';
 import { GAUGE, LOAD_A, UNLOAD_A, type Lift, type Station } from './stations.ts';
 
 /** Cable to seat, metres, and cable height over the snow inside a station. */
@@ -11,6 +12,9 @@ const STEP = 0.5;
 
 export interface CablePoint { x: number; y: number; z: number; /** Unit direction of travel. */ tx: number; ty: number; tz: number }
 export interface Tower { x: number; z: number; ground: number; top: number; /** Cable distance from the base wheel. */ s: number }
+
+/** Remainder that is never negative. */
+const wrap = (v: number, m: number) => v - Math.floor(v / m) * m;
 
 /** Mixes integers into 0..1. */
 export function roll(...n: number[]): number {
@@ -36,16 +40,16 @@ export class LiftLine {
   readonly rideTime: number;
   readonly loadS: number;
   readonly unloadS: number;
-  private readonly px: number[] = [];
-  private readonly py: number[] = [];
-  private readonly pz: number[] = [];
-  private readonly cum: number[] = [0];
+  readonly px: number[] = [];
+  readonly py: number[] = [];
+  readonly pz: number[] = [];
+  readonly cum: number[] = [0];
   /** Seconds since the loading line at each STEP of the loop. */
-  private readonly clock: Float64Array;
-  private readonly loadClock: number;
+  readonly clock: Float64Array;
+  readonly loadClock: number;
 
   constructor(readonly lift: Lift, readonly base: Station, readonly top: Station, height: (x: number, z: number) => number) {
-    const span = Math.hypot(top.x - base.x, top.z - base.z);
+    const span = hyp(top.x - base.x, top.z - base.z);
     // Crowded survey points are dropped so towers stay plausibly spaced. All are laid onto the straight line.
     const along = [0];
     for (const p of lift.points.slice(1, -1)) {
@@ -61,7 +65,7 @@ export class LiftLine {
       const p = on(a);
       const i = this.px.length;
       this.px.push(p.x); this.py.push(y); this.pz.push(p.z);
-      if (i) this.cum.push(this.cum[i - 1] + Math.hypot(p.x - this.px[i - 1], y - this.py[i - 1], p.z - this.pz[i - 1]));
+      if (i) this.cum.push(this.cum[i - 1] + hyp3(p.x - this.px[i - 1], y - this.py[i - 1], p.z - this.pz[i - 1]));
     };
     for (let i = 1; i < posts.length; i++) {
       const p = posts[i - 1];
@@ -99,10 +103,10 @@ export class LiftLine {
   speedAt(s: number): number {
     const { length: L } = this;
     const half = L + Math.PI * GAUGE;
-    const u = ((s % half) + half) % half; // both stations look the same from the cable
+    const u = wrap(s, half); // both stations look the same from the cable
     // Distance beyond the slow zone, which covers 14 m of line either side of the wheel.
     const out = Math.max(0, Math.min(u - 14, L - 14 - u));
-    return Math.min(LINE_SPEED, Math.sqrt(STATION_SPEED ** 2 + 2 * 0.9 * out));
+    return Math.min(LINE_SPEED, Math.sqrt(STATION_SPEED * STATION_SPEED + 2 * 0.9 * out));
   }
 
   private timeAt(s: number): number {
@@ -113,7 +117,7 @@ export class LiftLine {
 
   /** Cable distance from the base wheel, `age` seconds after a chair passed the loading line. */
   distanceAt(age: number): number {
-    const t = (((age + this.loadClock) % this.period) + this.period) % this.period;
+    const t = wrap(age + this.loadClock, this.period);
     let lo = 0;
     let hi = this.clock.length - 1;
     while (hi - lo > 1) { const m = (lo + hi) >> 1; if (this.clock[m] <= t) lo = m; else hi = m; }
@@ -125,15 +129,15 @@ export class LiftLine {
     const { length: L, base, top } = this;
     const arc = Math.PI * GAUGE;
     const { ux, uz } = base;
-    let u = ((s % this.loop) + this.loop) % this.loop;
+    let u = wrap(s, this.loop);
     const wheel = (st: Station, y: number, angle: number) => {
       // From the uphill side round the outside of the wheel to the downhill side, or back again.
       const dir = st.end === 'top' ? 1 : -1;
-      const a = Math.sin(angle) * GAUGE * dir;
-      const r = Math.cos(angle) * GAUGE * dir;
+      const a = sin(angle) * GAUGE * dir;
+      const r = cos(angle) * GAUGE * dir;
       const p = st.at(a, r);
-      const ta = Math.cos(angle) * dir;
-      const tr = -Math.sin(angle) * dir;
+      const ta = cos(angle) * dir;
+      const tr = -sin(angle) * dir;
       out.x = p.x; out.y = y; out.z = p.z;
       out.tx = ux * ta - uz * tr; out.ty = 0; out.tz = uz * ta + ux * tr;
       return out;
@@ -152,10 +156,10 @@ export class LiftLine {
     out.x = this.px[lo] + (this.px[hi] - this.px[lo]) * t - uz * side;
     out.y = this.py[lo] + (this.py[hi] - this.py[lo]) * t;
     out.z = this.pz[lo] + (this.pz[hi] - this.pz[lo]) * t + ux * side;
-    const k = (down ? -1 : 1) / len;
-    out.tx = (this.px[hi] - this.px[lo]) * k;
-    out.ty = (this.py[hi] - this.py[lo]) * k;
-    out.tz = (this.pz[hi] - this.pz[lo]) * k;
+    const k = down ? -1 : 1;
+    out.tx = ((this.px[hi] - this.px[lo]) / len) * k;
+    out.ty = ((this.py[hi] - this.py[lo]) / len) * k;
+    out.tz = ((this.pz[hi] - this.pz[lo]) / len) * k;
     return out;
   }
 

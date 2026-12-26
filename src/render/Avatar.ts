@@ -35,16 +35,16 @@ export class Avatar {
   private readonly jacket: THREE.SkinnedMesh;
   private readonly sleeves: THREE.SkinnedMesh;
   private readonly mat = {
-    jacket: new THREE.MeshStandardMaterial({ roughness: 0.72 }),
-    pants: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85 }),
+    jacket: new THREE.MeshPhysicalMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30' }),
+    pants: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.82, sheen: 1, sheenRoughness: 0.72, sheenColor: '#3a4450' }),
     boot: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }),
     glove: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 }),
-    helmet: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.38 }),
+    helmet: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.42, clearcoat: 0.6, clearcoatRoughness: 0.15 }),
     face: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 }),
     dark: new THREE.MeshStandardMaterial({ color: '#15181d', roughness: 0.55 }),
-    lens: new THREE.MeshStandardMaterial({ color: '#c0561c', roughness: 0.06, metalness: 0.92 }),
-    board: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.24 }),
-    pack: new THREE.MeshStandardMaterial({ color: '#263238', roughness: 0.8 }),
+    lens: new THREE.MeshPhysicalMaterial({ color: '#c0561c', roughness: 0.08, metalness: 0.92, clearcoat: 1, clearcoatRoughness: 0.03 }),
+    board: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.34, clearcoat: 0.8, clearcoatRoughness: 0.08 }),
+    pack: new THREE.MeshPhysicalMaterial({ color: '#263238', roughness: 0.8, sheen: 1, sheenRoughness: 0.72, sheenColor: '#39444a' }),
     metal: new THREE.MeshStandardMaterial({ color: '#9aa3ad', roughness: 0.35, metalness: 0.7 }),
     accent: new THREE.MeshStandardMaterial({ color: '#14766f', roughness: 0.6 }),
   };
@@ -341,7 +341,7 @@ export class Avatar {
     const angled = s.angulation * toe * RAD;
     const lean = sp.lean.step(inclined * 0.84 + angled * 0.55 + toe * RAD * (body?.legLean ?? 0) * 0.8 * (1 - Math.min(1, Math.abs(s.edgeAngle) / 40)), dt, -jerk * 0.05) + s.balance * toe * 0.16;
     const bounce = (s.normalLoad / 9.81 - 1) * -0.1;
-    const height = clamp(sp.height.step(0.86 - 0.42 * s.kneeFlex - 0.07 * load + 0.05 * s.unweight + bounce, dt) + 0.008 * wobble(0.45, 0) + tremor, 0.36, 0.94);
+    const height = clamp(sp.height.step(0.86 - 0.42 * s.kneeFlex - 0.07 * load + 0.05 * s.unweight + bounce, dt) + 0.008 * wobble(0.45, 0) + tremor - clamp(s.compression, -0.12, 0.34), 0.3, 0.96);
     const fore = sp.fore.step(s.foreAft * 0.17, dt);
     const sit = heel ? edge : 0;
     const crouch = clamp((0.86 - height) / 0.42, 0, 1);
@@ -491,7 +491,7 @@ export class Avatar {
   }
 
   setEnvironment(map: THREE.Texture): void {
-    for (const [m, k] of [[this.mat.lens, 1.2], [this.mat.helmet, 0.4], [this.mat.board, 0.5], [this.mat.metal, 0.9], [this.mat.boot, 0.25], [this.mat.glove, 0.2], [this.mat.jacket, 0.18]] as const) {
+    for (const [m, k] of [[this.mat.lens, 1.2], [this.mat.helmet, 0.6], [this.mat.board, 0.6], [this.mat.metal, 0.9]] as const) {
       m.envMap = map;
       m.envMapIntensity = k;
       m.needsUpdate = true;

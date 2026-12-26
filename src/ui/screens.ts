@@ -6,8 +6,10 @@ import { BOARDS, type BoardId } from '../physics/boards.ts';
 import { FAILURE_TEXT, type FailureCause } from '../physics/failures.ts';
 import type { Stance } from '../input/types.ts';
 import { GRADE_LABEL, OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts';
+import { CONDITIONS, type SlopeCondition } from '../terrain/micro.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { PngScale } from '../terrain/import.ts';
+import type { EngineKind } from '../engine/SimEngine.ts';
 import { h } from './dom.ts';
 
 export interface Settings {
@@ -19,7 +21,13 @@ export interface Settings {
   roll: boolean;
   /** Ride the lifts between runs, or start each run at the top. */
   flow: 'loop' | 'quick';
+  /** How many other riders share the run. */
   traffic: boolean;
+  crowd: 'normal' | 'busy' | 'packed';
+  /** What the day has done to the snow. */
+  slope: SlopeCondition;
+  /** Which build of the simulation runs: Blood compiled to WebAssembly, or the original TypeScript. */
+  engine: EngineKind;
 }
 
 export interface MenuActions {
@@ -90,7 +98,9 @@ export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m:
       h('div.options', {},
         m && !m.route.length ? h('p.board-note', {}, 'No lift data for this terrain, so runs start at the top.')
           : radios('Resort flow', [['loop', 'Full Lift Loop'], ['quick', 'Quick Drop-In Drill']], s.flow, (v) => act.change({ flow: v })),
-        radios('Other riders', [['on', 'Other riders'], ['off', 'Empty slope']], s.traffic ? 'on' : 'off', (v) => act.change({ traffic: v === 'on' })),
+        radios('Snow', CONDITIONS.map((c): [SlopeCondition, string] => [c.id, c.name]), s.slope, (v) => act.change({ slope: v })),
+        h('p.board-note', {}, CONDITIONS.find((c) => c.id === s.slope)!.note),
+        radios('Other riders', [['off', 'Empty'], ['normal', 'Normal'], ['busy', '120 riders'], ['packed', '250 riders']], s.traffic ? s.crowd : 'off', (v) => act.change(v === 'off' ? { traffic: false } : { traffic: true, crowd: v })),
         s.drill === 'garland' ? radios('Garland edge', [['heel', 'Heel only'], ['toe', 'Toe only']], s.garlandEdge, (v) => act.change({ garlandEdge: v })) : null,
         radios('Stance', [['regular', 'Regular'], ['goofy', 'Goofy']], s.stance, (v) => act.change({ stance: v })),
 radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (v) => act.change({ board: v })),
@@ -100,6 +110,7 @@ radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (
         h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam')),
       h('p.status', { attrs: { role: 'status' } }, status)),
     h('footer.credits', {},
+      h('div.engine', {}, h('span', {}, 'Simulation'), radios('Simulation', [['wasm', 'Blood (WebAssembly)'], ['ts', 'TypeScript']], s.engine, (v) => act.change({ engine: v }))),
       h('dl.keys', {}, ...KEYS.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
       h('p', {}, `${GSI_ATTRIBUTION}. Pistes and lifts ${OSM_ATTRIBUTION}. Webcam video never leaves this computer.`)),
   );

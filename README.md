@@ -11,6 +11,8 @@ npm test
 npm run build && npm run preview
 ```
 
+You do not need the Blood compiler for any of this: the compiled simulation is in `public/wasm/`.
+
 Webcam mode needs `localhost` or HTTPS. Video is processed in a worker on your machine and is never uploaded.
 
 ### Host it from this PC
@@ -24,6 +26,28 @@ sudo tailscale serve --bg 8788           # share with your own devices
 sudo tailscale serve --https=443 off     # stop sharing
 systemctl --user disable --now carving-trainer   # stop the server
 ```
+
+## The simulation: Blood and TypeScript
+
+The 120 Hz simulation (carving, terrain, snow, lifts, other riders, collisions, replay) is written in [Blood](https://github.com/anomalyco/blood) in `sim-core/` and compiled to WebAssembly. TypeScript keeps the drawing, pose tracking, sound and menus. The original TypeScript simulation is still here and gives the same ride. Switch at the bottom of the menu, or add `?engine=wasm` or `?engine=ts` to the address. If the module cannot load, the app uses TypeScript.
+
+```sh
+npm run build:wasm     # sim-core/ -> public/wasm/carve_sim.wasm
+npm run test:wasm      # Blood tests: carved-turn numbers, random extreme input, exact repeats
+npm run bench:sim      # both engines, 10,000 ticks with 250 riders (-- 5000 40 storm for other sizes and snow)
+```
+
+Building needs Blood **0.0.23**, `wasm-ld` (Fedora: `lld`) and `clang`. The language is pre-alpha and changes between releases, so stay on that version unless you mean to upgrade. `npm run dev` rebuilds the module when a `.blood` file changes. Commit the rebuilt `.wasm` with its sources.
+
+| File | What it holds |
+| --- | --- |
+| `sim-core/src/model.blood`, `solver.blood` | Carve model and the rider |
+| `terrain.blood`, `micro.blood`, `snow.blood` | Height field, runs, bumps and ice, snow grid |
+| `lift.blood`, `traffic.blood`, `pose.blood` | Lifts and the resort loop, other riders, collisions and how riders stand |
+| `sim.blood`, `abi.blood` | One tick of everything, the replay tape, and the calls the browser makes |
+| `src/engine/` | The interface both engines share, and the views into WebAssembly memory |
+
+`src/engine/layout.ts` mirrors the constants and the report layout in `abi.blood`; change them together. A change to how the ride behaves has to go into both engines, and `tests/engine.test.ts` fails if they part ways. TypeScript still grades the runs and lift platforms into the terrain, because drawing needs that too, and hands the finished height grid over once per slope.
 
 ## Terrain
 
@@ -72,13 +96,34 @@ The lifts follow OpenStreetMap lines over the real terrain. Joshi Kokutai and Ri
 
 ### Other riders
 
-About 35 skiers and snowboarders share the slope: beginners, rhythm skiers, carvers, cruisers, and groups sitting at the edge or below a roller. They turn away from people downhill of them, and do not look behind. You can hear riders coming up behind you.
+About 35 skiers and snowboarders share the slope (the menu also offers none, 120 or 250). Each has a skill from first day out to expert, and it sets their speed, line, stance and how they cope with rough snow:
+
+- **Novices** snowplough or slide down on their heels, arms out, and fall when ice or a pile catches them.
+- **Intermediates** link steady turns and plant their poles.
+- **Experts** carve hard, reach for the snow and pop off bumps.
+
+A fall runs its course: tumble, slide, sit up, catch breath, push up, dust off, ride on. Some groups sit at the edge or below a roller. Riders turn away from people downhill of them and do not look behind. You can hear them coming up behind you.
 
 - **Within 1.2 m at speed:** a close call.
 - **Contact below 4.5 m/s:** a knock. Low and balanced, you ride it out; stiff or leaning too far, you wash out or fall.
 - **Contact above that:** you both go down.
 
 The report scores this as Mountain Etiquette, from 100. Close calls cost 8, bumps 18 and crashes 30, and clean passes earn back up to 20. Being hit from behind costs nothing. "Empty slope" in the menu turns everyone off.
+
+## Snow conditions
+
+Pick "Snow" next to the run, or add `?slope=fresh|chop|mogul|storm`.
+
+| Condition | What you ride |
+| --- | --- |
+| Fresh corduroy | Smooth, firm and even |
+| Afternoon chop (default) | Piles up to a third of a metre where people turn, scraped ice on steeper pitches |
+| Moguls | Bumps up to 0.7 m along the edges and on the steeps, icy troughs between them |
+| Heavy crud | Deep, uneven, tracked-out snow with wind-scoured crests |
+
+Ice is grey-blue and mirrors the sun, so you can spot it ahead. **Bend your legs in the rough:** relaxed knees soak bumps up, locked ones launch the board and break the edge loose. On ice the board chatters, ruts pull at the nose, and crud slows you down. Traffic wears the snow too: skids scrape it toward ice and push up small ridges.
+
+The bumps come from `src/terrain/micro.ts`, which the solver and the snow mesh near you both read. `reliefMap.ts` repeats it in GLSL for the distance and `micro.blood` for the simulation; change all three together.
 
 ## How the carving works
 
@@ -127,7 +172,7 @@ The gauge outline turns red before you go. The marker under your feet in the web
 | `src/terrain` | DEM sampling, grooming, run splines, fallback terrain, import |
 | `src/resort` | Lifts, stations, the lift loop, and the combined 120 Hz simulation |
 | `src/traffic` | Other riders: types, steering, right of way |
-| `src/render` | Three.js scene, sky and haze, snow shader, forest, track, avatar, cameras, post-processing |
+| `src/render` | Three.js scene. `atmosphere.ts` sky and haze, `cascades.ts` shadows, `reliefMap.ts` and `snowMaterial.ts` snow, `riderMesh.ts`, `figure.ts` and `Crowd.ts` other riders, `Avatar.ts` you |
 | `src/audio` | Web Audio edge synth |
 | `src/drills`, `src/ui` | Training modes, telemetry, HUD, menus, report |
 | `scripts` | GSI tile baker, OSM helper, pose model setup |

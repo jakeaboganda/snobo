@@ -1,0 +1,362 @@
+//! Checks on the simulation core: the published carved-turn numbers, invariants under violent random
+//! input, and exact repetition. Agreement with the TypeScript engine is tested from tests/engine.test.ts.
+namespace carve
+
+fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+// --- Analytic benchmarks: flat ground, g = 9.81, C = 12 m ---
+
+fn natural_on_flat(speed: f64) -> Equilibrium {
+    let phi = natural_edge(speed, 12.0, G, 0.0)
+    equilibrium(phi, speed, 12.0, G, 0.0)
+}
+
+test "pure inclination at 9 m/s: 43.5 degrees on an 8.7 m arc" {
+    let e = natural_on_flat(9.0)
+    assert near(e.theta, 43.5, 0.3)
+    assert near(e.radius, 8.7, 0.15)
+    assert near(e.delta, 0.0, 0.01)
+}
+
+test "50 degrees of edge at 9 m/s: 46.9 of lean, 3.1 of angulation, 7.7 m" {
+    let e = equilibrium(50.0, 9.0, 12.0, G, 0.0)
+    assert near(e.theta, 46.9, 0.3)
+    assert near(e.delta, 3.1, 0.3)
+    assert near(e.radius, 7.7, 0.15)
+}
+
+test "at 10 m/s: 58.3 degrees on 6.3 m, and 65 needs only 1.5 of angulation" {
+    let n = natural_on_flat(10.0)
+    assert near(n.theta, 58.3, 0.3)
+    assert near(n.radius, 6.3, 0.15)
+    let e = equilibrium(65.0, 10.0, 12.0, G, 0.0)
+    assert near(e.theta, 63.5, 0.3)
+    assert near(e.delta, 1.5, 0.3)
+}
+
+test "no lean balances once V squared exceeds C g" {
+    let n = natural_edge(11.0, 12.0, G, 0.0)
+    assert n != n
+}
+
+// --- A synthetic hill: a straight run north, with rollers when asked ---
+
+const W: u64 = 60
+const H: u64 = 260
+
+fn hill(pitch: f64, bumps: f64, snow: i32) -> World {
+    let cell: f64 = 5.0
+    let slope = tan(pitch * RAD)
+    let data: Vec<f32> = []
+    for r in 0..H {
+        for c in 0..W {
+            let z = r.to_f64() * cell
+            let x = c.to_f64() * cell
+            data.push((z * slope + bumps * sin(z / 9.0) * cos(x / 13.0)).to_f32())
+        }
+    }
+    let xs: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let tx: Vec<f64> = []
+    let tz: Vec<f64> = []
+    for i in 0u64..601 {
+        xs.push(150.0)
+        zs.push(1250.0 - i.to_f64() * 2.0)
+        tx.push(0.0)
+        tz.push(-1.0)
+    }
+    let heights = heights_new(data.view_of(), W, H, cell, 0.0, 0.0)
+    let piste = Piste { xs, zs, tx, tz, count: 601, length: 1200.0, half: 25.0, lead: 0.0, tail: 0.0 }
+    let steepness = pitches(heights, piste)
+    World {
+        heights, pitches: steepness, piste,
+        others: [], stations: [], route: [], snow, powder: 20.0,
+    }
+}
+
+fn blank_snow() -> Vec<f32> { std.Vec.filled<f32>((CELLS * CELLS * 4).to_u64(), 0.0f32) }
+
+fn begin(mut m: Sim, mut data: Vec<f32>, riders: u64, seed: i64, speed: f64) { begin_on(mut m, mut data, riders, seed, speed, FRESH) }
+fn begin_on(mut m: Sim, mut data: Vec<f32>, riders: u64, seed: i64, speed: f64, slope: i32) {
+    m.start(mut data.view_of_mut(), Options { riders, seed, slope, board: board_new(12.0, 1.32, 1.0, true) }, 150.0, 1200.0, 0.0, speed)
+}
+
+// --- Stance height ---
+
+test "stance height leaves the edge force alone and widens the margin" {
+    let force: [f64; 2] = [0.0, 0.0]
+    let margin: [f64; 2] = [0.0, 0.0]
+    for i in 0u64..2 {
+        let data = blank_snow()
+        let m = sim_make(move hill(0.0, 0.0, FIRM))
+        begin(mut m, mut data, 0, 1, 9.0)
+        let knee: f64 = if i == 0 { 0.3 } else { 0.9 }
+        // Settle first, then hold the same speed and edge while both are measured.
+        for _t in 0u64..60 { m.step(mut data.view_of_mut(), Control { knee, edge: 43.0 }) }
+        m.now.rider.speed = 9.0
+        force[i] = supported_lateral(m.now.rider.edge.abs(), m.now.rider.normal_load)
+        margin[i] = m.now.rider.stability
+    }
+    assert near(force[0], force[1], 0.000001)
+    assert margin[1] > margin[0] + 2.0
+}
+
+// --- Rough snow ---
+
+@derive(Copy) struct Ride { airborne: f64 = 0.0, swing: f64 = 0.0, grip: f64 = 0.0, chatter: f64 = 0.0 }
+
+/// Hold one stance over the same stretch of rough snow again and again, and average what the snow gives back.
+fn over_rough(slope: i32, knee: f64) -> Ride {
+    let data = blank_snow()
+    let m = sim_make(move hill(18.0, 0.0, FIRM))
+    let r = Ride {}
+    let n: f64 = 0.0
+    let sum: f64 = 0.0
+    let squares: f64 = 0.0
+    for lane in 0u64..12 {
+        begin_on(mut m, mut data, 0, 1, 9.0, slope)
+        m.now.rider.place(m.world, 135.0 + lane.to_f64() * 2.5, 1000.0 - lane.to_f64() * 31.0, 0.0, 9.0, STRAPPED)
+        for t in 0u64..240 {
+            m.step(mut data.view_of_mut(), Control { knee, edge: if t < 120 { 44.0 } else { -44.0 }, fore_aft: 0.15 })
+            let s = m.now.rider
+            if t < 40 || s.fall.kind >= 0 { continue }
+            n += 1.0
+            if s.hop > 0.0 { r.airborne += 1.0 }
+            sum += s.g_eff
+            squares += s.g_eff * s.g_eff
+            r.grip += s.available
+        }
+    }
+    r.airborne = r.airborne / n
+    r.grip = r.grip / n
+    r.swing = (squares / n - (sum / n) * (sum / n)).sqrt() / G
+    r
+}
+
+test "over chop and moguls stiff legs lose the snow and bent knees keep it" {
+    for slope in 1i32..3 {
+        let stiff = over_rough(slope, 0.0)
+        let bent = over_rough(slope, 0.55)
+        assert stiff.airborne > 0.1
+        assert bent.airborne < stiff.airborne * 0.4
+        assert bent.swing < stiff.swing * 0.6
+        assert bent.grip > stiff.grip * 1.15
+    }
+    let smooth_snow = over_rough(FRESH, 0.0)
+    assert smooth_snow.airborne == 0.0
+}
+
+test "ice makes the edge chatter and holds less than packed snow" {
+    let grip: [f64; 2] = [0.0, 0.0]
+    let chatter: [f64; 2] = [0.0, 0.0]
+    for i in 0u64..2 {
+        let data = blank_snow()
+        let m = sim_make(move hill(18.0, 0.0, FIRM))
+        begin(mut m, mut data, 0, 1, 10.0)
+        m.snow.paint(mut data.view_of_mut(), 150.0, 1185.0, 24.0, 0.0, 0.0, 0.0, if i == 0 { 0.0 } else { 1.0 })
+        for t in 0u64..60 {
+            m.step(mut data.view_of_mut(), Control { edge: 40.0, knee: 0.2, fore_aft: 0.0 })
+            if t >= 30 {
+                grip[i] += m.now.rider.available / 30.0
+                chatter[i] += m.now.rider.rattle / 30.0
+            }
+        }
+    }
+    assert grip[1] < grip[0] * 0.75
+    assert chatter[1] > chatter[0] + 0.1
+}
+
+test "an old rut turns a flat board but not a committed edge" {
+    let turned: [f64; 2] = [0.0, 0.0]
+    for i in 0u64..2 {
+        let data = blank_snow()
+        let m = sim_make(move hill(14.0, 0.0, FIRM))
+        begin(mut m, mut data, 0, 1, 8.0)
+        let phi: f64 = if i == 0 { 2.0 } else { 45.0 }
+        m.now.rider.edge = phi
+        // A deep hard track just right of the nose.
+        m.snow.paint(mut data.view_of_mut(), 150.2, 1199.14, 0.12, 0.0, 1.0, 0.08, 0.0)
+        turned[i] = m.now.rider.deflect(m.snow, data.view_of(), Control { knee: 0.2 }, phi, 1.0).abs()
+    }
+    assert turned[0] > 0.2
+    assert turned[1] < turned[0] * 0.4
+}
+
+// --- Violent riding ---
+
+@overflow(wrap)
+fn roll_dice(mut s: u64) -> f64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    (s >> 33).to_f64() / 2147483648.0
+}
+
+fn wild(mut dice: u64) -> Control {
+    Control {
+        edge: roll_dice(mut dice) * 160.0 - 80.0, lean: if roll_dice(mut dice) < 0.2 { roll_dice(mut dice) * 90.0 } else { NAN },
+        fore_aft: roll_dice(mut dice) * 2.4 - 1.2, hip: roll_dice(mut dice), twist: roll_dice(mut dice) * 120.0 - 60.0,
+        knee: roll_dice(mut dice), vertical: roll_dice(mut dice) * 8.0 - 4.0, lead: roll_dice(mut dice),
+        balance: roll_dice(mut dice) * 3.0 - 1.5, bank: roll_dice(mut dice) * 80.0 - 30.0, arms: roll_dice(mut dice),
+        look: roll_dice(mut dice) * 180.0 - 90.0, lost: roll_dice(mut dice) < 0.05,
+    }
+}
+
+fn sound(m: Sim) -> bool {
+    let s = m.now.rider
+    let sum = s.x + s.y + s.z + s.vx + s.vy + s.vz + s.yaw + s.yaw_rate + s.edge + s.inclination + s.angulation + s.speed + s.slip + s.g_force + s.camber + s.balance + s.stability + s.unweight
+    if sum != sum || sum.abs() > 1000000.0 { return false }
+    // Never through the snow or off it: the board is on the surface under it to within one tick's travel.
+    if (s.y - m.world.heights.sample(s.x, s.z).h).abs() > 0.4 || s.hop > 3.0 { return false }
+    if s.edge.abs() > MAX_EDGE + 0.001 || s.speed > 45.0 { return false }
+    for i in 0..m.now.crowd.agents.len() {
+        let a = m.now.crowd.agents[i]
+        let t = a.s + a.d + a.speed + a.rel + a.x + a.z + a.lean
+        if t != t || a.d.abs() > 25.0 || a.speed > 25.0 { return false }
+    }
+    true
+}
+
+test "random extreme input: no NaN, no tunnelling, and the rider always gets up again" (seed: u64) {
+    let dice = seed * 7919 + 1
+    let data = blank_snow()
+    let m = sim_make(move hill(12.0 + seed.to_f64() * 2.5, 0.8, (seed % 4).to_i32()))
+    begin_on(mut m, mut data, 0, 1, 4.0 + seed.to_f64() * 2.0, (seed % 4).to_i32())
+    for _burst in 0u64..12 {
+        for _change in 0u64..12 {
+            let c = wild(mut dice)
+            for _t in 0u64..10 {
+                m.step(mut data.view_of_mut(), c)
+                assert sound(m)
+            }
+        }
+        // Hands off: within twelve seconds whatever happened is over and the board glides.
+        let t: u64 = 0
+        while t < 1440 && (t < 120 || m.now.rider.fall.kind >= 0) {
+            m.step(mut data.view_of_mut(), Control {})
+            t += 1
+        }
+        assert m.now.rider.fall.kind < 0
+        assert sound(m)
+        if m.now.along.s > 1000.0 { break }
+    }
+}
+
+test "fast crashes in a dense crowd stay bounded and everyone rides on" (seed: u64) {
+    let dice = seed * 104729 + 3
+    let data = blank_snow()
+    let m = sim_make(move hill(20.0, 0.3, FIRM))
+    begin_on(mut m, mut data, 300, seed.to_i64() + 1, 14.0, ((seed + 1) % 4).to_i32())
+    let crashes: u64 = 0
+    for t in 0u64..2400 {
+        // Aim straight at whoever is closest ahead.
+        if t % 240 == 0 && m.now.rider.fall.kind < 0 {
+            let who = (roll_dice(mut dice) * 299.0).to_u64()
+            let a = m.now.crowd.agents[who]
+            m.now.rider.place(m.world, a.x, a.z + 6.0, 0.0, 12.0 + 8.0 * roll_dice(mut dice), STRAPPED)
+        }
+        m.step(mut data.view_of_mut(), Control {})
+        for i in 0..m.now.meetings.len() { if m.now.meetings[i].type == CRASH { crashes += 1 } }
+        assert sound(m)
+    }
+    assert crashes > 0
+    // Knocked-down riders work through their fall instead of lying there for good.
+    let down: u64 = 0
+    for i in 0..m.now.crowd.agents.len() { if m.now.crowd.agents[i].act == TUMBLE && m.now.crowd.agents[i].t > 15.0 { down += 1 } }
+    assert down == 0
+}
+
+/// Draws from a tape, so a failure is shrunk to its simplest form. That needs the interpreter.
+@tag("vm")
+test "any input keeps the carve model finite and in range" (seed: u64, mut t: std.Tape) {
+    let phi = t.pick(9000).to_f64() / 100.0
+    let speed = t.pick(4000).to_f64() / 100.0
+    let c = 6.0 + t.pick(1200).to_f64() / 100.0
+    let side = t.pick(1400).to_f64() / 100.0 - 7.0
+    let g = 4.0 + t.pick(1200).to_f64() / 100.0
+    let e = equilibrium(phi, speed, c, g, side)
+    assert e.radius >= 2.2 && e.radius <= c + 0.000001
+    assert e.theta >= -90.0 && e.theta <= 90.0
+    assert near(e.theta + e.delta, phi, 0.000001)
+    let n = natural_edge(speed, c, g, side)
+    // Where a natural lean exists it is one the model itself calls balanced, up to the radius limits.
+    if n == n && n > 0.0 && n < MAX_EDGE && c * cos(n * RAD) > 2.2 {
+        assert near(equilibrium(n, speed, c, g, side).theta, n, 0.0001)
+    }
+    let p = Posture { hip: t.pick(101).to_f64() / 100.0, knee: t.pick(101).to_f64() / 100.0, bank: t.pick(80).to_f64() - 30.0 }
+    assert stability_margin(p, 0.5, 0.5, 25.0, 0.0) >= 1.5
+}
+
+// --- Repetition ---
+
+fn same(a: Sim, b: Sim) -> bool {
+    let p = a.now.rider
+    let q = b.now.rider
+    if p.x.to_bits() != q.x.to_bits() || p.y.to_bits() != q.y.to_bits() || p.z.to_bits() != q.z.to_bits() { return false }
+    if p.vx.to_bits() != q.vx.to_bits() || p.yaw.to_bits() != q.yaw.to_bits() || p.edge.to_bits() != q.edge.to_bits() { return false }
+    if p.camber.to_bits() != q.camber.to_bits() || p.tipping.to_bits() != q.tipping.to_bits() { return false }
+    for i in 0..a.now.crowd.agents.len() {
+        let c = a.now.crowd.agents[i]
+        let d = b.now.crowd.agents[i]
+        if c.x.to_bits() != d.x.to_bits() || c.z.to_bits() != d.z.to_bits() || c.act != d.act { return false }
+    }
+    true
+}
+
+test "the same inputs, and the tape, give the same run to the last bit" (seed: u64) {
+    let one = blank_snow()
+    let two = blank_snow()
+    let a = sim_make(move hill(18.0, 0.6, FIRM))
+    let b = sim_make(move hill(18.0, 0.6, FIRM))
+    begin_on(mut a, mut one, 80, 5, 6.0, (seed % 4).to_i32())
+    begin_on(mut b, mut two, 80, 5, 6.0, (seed % 4).to_i32())
+    let dice = seed + 11
+    let c = Control {}
+    for t in 0u64..1500 {
+        if t % 45 == 0 { c = wild(mut dice); c.lost = false; c.balance = 0.0 }
+        a.step(mut one.view_of_mut(), c)
+        b.step(mut two.view_of_mut(), c)
+    }
+    assert same(a, b)
+    // Scrub back over a key, ride the tape to the end again, and compare with the run that never stopped.
+    assert a.jump(mut one.view_of_mut(), 700, false) == 0
+    while a.tick < 1500 { assert a.replay(mut one.view_of_mut()) }
+    assert !a.replay(mut one.view_of_mut())
+    assert same(a, b)
+    assert a.jump(mut one.view_of_mut(), 1400, false) == 1200
+    while a.tick < 1500 { assert a.replay(mut one.view_of_mut()) }
+    assert same(a, b)
+    for i in 0..one.len() { if one[i].to_bits() != two[i].to_bits() { assert false } }
+}
+
+test "the tape forgets what it is told to and keeps the rest" {
+    let data = blank_snow()
+    let m = sim_make(move hill(15.0, 0.0, FIRM))
+    begin(mut m, mut data, 0, 1, 5.0)
+    for _t in 0u64..3000 { m.step(mut data.view_of_mut(), Control { edge: 20.0 }) }
+    m.keep(data.view_of())
+    let x = m.now.rider.x
+    m.trim(1200)
+    assert m.tape.keys.len() == 3
+    assert m.jump(mut data.view_of_mut(), 1300, false) == 1200
+    while m.tick < 3000 { let _ = m.replay(mut data.view_of_mut()) }
+    assert m.now.rider.x.to_bits() == x.to_bits()
+}
+
+// --- Neighbour lists ---
+
+test "the neighbour lists always hold everyone exactly once" (seed: u64) {
+    let data = blank_snow()
+    let m = sim_make(move hill(18.0, 0.0, FIRM))
+    begin(mut m, mut data, 300, seed.to_i64(), 8.0)
+    for _t in 0u64..900 { m.step(mut data.view_of_mut(), Control {}) }
+    let f = m.now.crowd.clone()
+    let seen = std.Vec.filled<u64>(300, 0)
+    for b in 0..f.first.len() {
+        let k = f.first[b]
+        while k >= 0 {
+            seen[k.to_u64()] += 1
+            assert f.bin_at(f.agents[k.to_u64()].s) == b
+            k = f.next[k.to_u64()]
+        }
+    }
+    for i in 0u64..300 { assert seen[i] == 1 }
+}

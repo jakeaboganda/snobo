@@ -4,7 +4,11 @@ import { CarvingPhysics, PHYSICS_DT, type PhysicsEvent, type RiderState } from '
 import { CollisionResolver, type Meeting } from '../physics/CollisionResolver.ts';
 import type { SnowField } from '../snow/SnowField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
+import type { SimEngine } from '../engine/SimEngine.ts';
+import type { ReplayLog } from '../physics/ReplayLog.ts';
+import { ReplayPlayer } from '../physics/ReplayPlayer.ts';
 import type { PisteQuery } from '../terrain/PisteSpline.ts';
+import type { SlopeCondition } from '../terrain/micro.ts';
 import { Traffic, type Subject } from '../traffic/Traffic.ts';
 import { ResortLoop, type LoopEvent } from './ResortLoopState.ts';
 
@@ -15,6 +19,10 @@ export interface SimOptions {
   seed: number;
   /** Where a full lift loop begins. */
   begin?: 'corral' | 'top';
+  /** Size of the crowd; left out, it follows the width of the run. */
+  riders?: number;
+  /** What the day has done to the snow; left out, it is freshly groomed. */
+  slope?: SlopeCondition;
 }
 
 /**
@@ -22,7 +30,8 @@ export interface SimOptions {
  * together at 120 Hz. Nothing in here reads a clock or an unseeded random number, so a recorded input
  * plays back to the same turns, the same traffic and the same collisions.
  */
-export class ResortSim {
+export class ResortSim implements SimEngine {
+  readonly kind = 'ts';
   readonly physics: CarvingPhysics;
   readonly loop: ResortLoop | null;
   readonly traffic: Traffic | null;
@@ -37,9 +46,9 @@ export class ResortSim {
     this.loop = options.flow === 'loop' && mountain.route.length
       ? new ResortLoop(mountain.route, spline, (x, z) => mountain.field.getHeightAt(x, z), options.seed) : null;
     this.traffic = options.traffic ? new Traffic({
-      spline, sample: (x, z, out) => mountain.sample(x, z, out),
+      spline, sample: (x, z, out) => mountain.sample(x, z, out), relief: (x, z, s, d, out) => mountain.reliefOn(x, z, s, d, out),
       from: mountain.route.length ? 75 : 4, to: spline.length - (mountain.route.length ? 24 : 4),
-    }) : null;
+    }, options.riders) : null;
   }
 
   get state(): RiderState { return this.physics.state; }
@@ -50,6 +59,7 @@ export class ResortSim {
   set board(b: BoardParams) { this.physics.board = b; }
 
   reset(x: number, z: number, yaw: number, speed: number): void {
+    this.mountain.condition = this.options.slope ?? 'fresh';
     this.physics.reset(x, z, yaw, speed);
     this.loop?.reset(this.physics, this.options.begin === 'top' ? 'RIDING' : 'BASE_CORRAL_SKATE');
     this.collisions.meetings.length = 0;
@@ -91,6 +101,11 @@ export class ResortSim {
     this.collisions.meetings.length = 0;
     this.track();
   }
+  /** A fresh run needs no saved start: it is set up again from its place and seed. */
+  mark(): unknown { return null; }
+  forgetBefore(): void {}
+  open(log: ReplayLog): ReplayPlayer { return new ReplayPlayer(log, this); }
+  sync(): void { this.traffic?.strike(); }
   /** Drop events that nobody will read, after jumping through a replay. */
   clear(): void {
     this.physics.events.length = 0;

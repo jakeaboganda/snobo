@@ -1,7 +1,7 @@
 import type { RiderControlFrame } from '../input/types.ts';
 import { neutralFrame } from '../input/types.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
-import type { Agent } from '../traffic/riders.ts';
+import type { AgentView } from '../traffic/riders.ts';
 import type { PisteSpline } from '../terrain/PisteSpline.ts';
 
 /** Scripted rider linking C-turns down the piste. Runs behind the menu and in the headless ride tests. */
@@ -14,7 +14,7 @@ export class DemoRider {
   private gather = false;
   private kick = 0;
 
-  constructor(private readonly spline: PisteSpline, private readonly maxEdge = 58, private readonly toeSide = 1, /** People to steer around. */ private readonly others: readonly Agent[] = []) {}
+  constructor(private readonly spline: PisteSpline, private readonly maxEdge = 58, private readonly toeSide = 1, /** People to steer around. */ private readonly others: readonly AgentView[] = []) {}
 
   update(s: RiderState, dt: number): RiderControlFrame {
     const f = this.frame;
@@ -58,7 +58,7 @@ export class DemoRider {
       // On a level platform the fall line means nothing, so follow the run instead.
       const down = Math.atan2(q.tx * s.nz - q.tz * s.nx, q.tx * s.nx + q.tz * s.nz) * Math.min(1, Math.max(0, (s.pitch - 3) / 5));
       const back = Math.max(-1, Math.min(1, q.d / width));
-      const heading = Math.max(-1.1, Math.min(1.1, (out ? 0.15 : 0.6) * down - back * (out ? 1.2 : 0.5)));
+      const heading = Math.max(-1.1, Math.min(1.1, (out ? 0.15 : 0.6) * down - back * (out ? 1.2 : 0.5 + 0.7 * Math.max(0, Math.abs(back) - 0.55) / 0.45)));
       const turn = heading - rel;
       // Small corrections ride a flat base; only a real heading error earns an edge.
       let tilt = Math.abs(turn) < 0.15 ? 0 : Math.max(-40, Math.min(40, turn * 60));
@@ -81,7 +81,8 @@ export class DemoRider {
     f.edgeInitiationLead = this.hold < 0.5 ? 0.6 : 0;
     const deep = s.surface === 'deep_powder' || s.surface === 'off_piste_trees';
     f.foreAftWeight += ((deep ? -0.2 : this.hold < 0.5 ? 0.3 : 0.05) - f.foreAftWeight) * Math.min(1, dt * 6);
-    const target = this.flex > 0 ? 0.85 : 0.4;
+    // Sink into the legs where the snow is rough, so there is give in them for the next bump.
+    const target = this.flex > 0 ? 0.85 : 0.4 + 0.15 * Math.min(1, s.crud * 2);
     f.kneeFlex += (target - f.kneeFlex) * Math.min(1, dt * 9);
     f.verticalVelocity = this.flex > 0 ? -1.2 : 0;
     return f;

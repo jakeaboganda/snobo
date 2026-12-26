@@ -1,7 +1,10 @@
 import * as THREE from 'three';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
+import { shared } from './atmosphere.ts';
 
-const MAX = 2200;
+const MAX = 2600;
+/** Particles wider than this are mist, narrower ones clods. */
+const MIST = 0.16;
 
 /** Snow thrown off the edge: a whisper when carving, a directional plume when skidding. */
 export class Spray {
@@ -19,17 +22,39 @@ export class Spray {
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
     g.setAttribute('aLife', new THREE.BufferAttribute(this.life, 2).setUsage(THREE.DynamicDrawUsage));
     this.material = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, uniforms: { uScale: { value: 800 } },
-      vertexShader: `attribute vec2 aLife; varying float vLife, vMist; uniform float uScale;
-        void main(){ vLife = aLife.x; vMist = smoothstep(0.10, 0.26, aLife.y); vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = aLife.x > 0.0 ? min(220.0, aLife.y * (1.0 + vMist * 1.6 * (1.0 - aLife.x) + 0.5 * (1.0 - aLife.x)) * uScale / max(0.3, -mv.z)) : 0.0;
+      transparent: true, depthWrite: false,
+      uniforms: { uScale: { value: 800 }, uSunDir: shared.uSunDir, uClear: shared.uClear },
+      vertexShader: `attribute vec2 aLife; varying float vLife, vMist, vSeed; varying vec3 vSun, vWay; uniform float uScale; uniform vec3 uSunDir;
+        void main(){ vLife = aLife.x; vMist = step(${MIST}, aLife.y); vSeed = fract(float(gl_VertexID) * 0.618034);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vSun = (viewMatrix * vec4(uSunDir, 0.0)).xyz; vWay = normalize(mv.xyz);
+          // Mist spreads as it hangs in the air; clods keep their size.
+          float size = aLife.y * mix(1.0, 1.0 + 2.6 * (1.0 - aLife.x), vMist);
+          gl_PointSize = aLife.x > 0.0 ? min(300.0, size * uScale / max(0.3, -mv.z)) : 0.0;
           gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `varying float vLife, vMist;
-        void main(){ float r = length(gl_PointCoord - 0.5) * 2.0; float a = (1.0 - smoothstep(0.1, 1.0, r)) * min(1.0, vLife * 1.6) * 0.62;
-          if (a < 0.01) discard;
-          // Big puffs are thin mist, small ones solid clods; both brighten where the sun shines through.
-          a *= mix(1.0, 0.36, vMist);
-          gl_FragColor = vec4(mix(vec3(0.60, 0.73, 0.92), vec3(1.0, 0.99, 0.97), 1.0 - gl_PointCoord.y * 0.8), a);
+      fragmentShader: `varying float vLife, vMist, vSeed; varying vec3 vSun, vWay; uniform float uClear;
+        float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)) + vSeed * 43.0) * 43758.5453); }
+        float n(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f); return mix(mix(h(i), h(i+vec2(1,0)), f.x), mix(h(i+vec2(0,1)), h(i+vec2(1,1)), f.x), f.y); }
+        void main(){
+          vec2 q = (gl_PointCoord - 0.5) * vec2(2.0, -2.0);
+          float r = length(q);
+          vec3 sun = vec3(1.55, 1.44, 1.26) * uClear; vec3 sky = mix(vec3(0.62), vec3(0.36, 0.45, 0.60), uClear);
+          float a; vec3 c;
+          if (vMist > 0.5) {
+            // Ice dust: ragged, thin, and brightest when the sun stands behind it.
+            float t = 6.2832 * vSeed; vec2 w = mat2(cos(t), sin(t), -sin(t), cos(t)) * q;
+            a = (1.0 - smoothstep(0.05, 1.0, r)) * (0.25 + 1.1 * n(w * 2.4) * n(w * 5.1 + 7.0)) * smoothstep(0.0, 0.55, vLife) * 0.34;
+            float ahead = max(0.0, dot(vWay, vSun));
+            c = sky + sun * (0.34 + 0.9 * pow(ahead, 5.0) + 2.2 * pow(ahead, 40.0));
+          } else {
+            // Clods: lumps with a lit and a shaded side.
+            float edge = 0.62 + 0.38 * n(vec2(atan(q.y, q.x) * 1.6 + 9.0, vSeed * 9.0));
+            a = (1.0 - smoothstep(edge - 0.22, edge, r)) * min(1.0, vLife * 4.0);
+            vec3 nrm = vec3(q, sqrt(max(0.05, 1.0 - r * r)));
+            c = sky * (0.75 + 0.25 * q.y) + sun * max(0.0, dot(normalize(nrm), vSun)) * 0.62 + sun * 0.08;
+          }
+          if (a < 0.008) discard;
+          gl_FragColor = vec4(c, a);
           #include <colorspace_fragment>
         }`,
     });
@@ -63,7 +88,11 @@ export class Spray {
       this.vel[i * 3 + 2] = s.vz * carry + s.rz * out * push + r() * 0.9;
       this.ttl[i] = 0.35 + Math.random() * 0.35 + skid * 0.35;
       this.life[i * 2] = 1;
-      this.life[i * 2 + 1] = 0.03 + Math.random() * 0.05 + (skid + depth) * 0.12 * Math.random() + (Math.random() < (skid + depth) * 0.22 ? 0.2 + 0.25 * Math.random() : 0);
+      // Two kinds of snow leave the edge: dust that hangs, and lumps that fly.
+      if (Math.random() < 0.34 + 0.12 * skid) {
+        this.life[i * 2 + 1] = MIST + 0.06 + (0.12 + 0.34 * (skid + depth)) * Math.random();
+        this.ttl[i] *= 1.9;
+      } else this.life[i * 2 + 1] = 0.012 + 0.03 * Math.random() ** 2 + (skid + depth) * 0.045 * Math.random() ** 3;
     }
     this.advance(dt);
   }
@@ -83,7 +112,10 @@ export class Spray {
       this.vel.set([vx * 0.5 - vz * k * push + r(), 0.6 + 1.9 * strength * Math.random(), vz * 0.5 + vx * k * push + r()], i * 3);
       this.ttl[i] = 0.35 + Math.random() * 0.5;
       this.life[i * 2] = 1;
-      this.life[i * 2 + 1] = 0.04 + Math.random() * 0.06 + (Math.random() < strength * 0.3 ? 0.2 * Math.random() : 0);
+      if (Math.random() < 0.4) {
+        this.life[i * 2 + 1] = MIST + 0.05 + (0.1 + 0.4 * strength) * Math.random();
+        this.ttl[i] *= 1.6;
+      } else this.life[i * 2 + 1] = 0.015 + (0.03 + 0.05 * strength) * Math.random() ** 2;
     }
   }
 
@@ -92,9 +124,10 @@ export class Spray {
     for (let i = 0; i < MAX; i++) {
       if (this.life[i * 2] <= 0) continue;
       this.life[i * 2] = Math.max(0, this.life[i * 2] - dt / this.ttl[i]);
-      const drag = Math.exp(-dt * 2.2);
+      const mist = this.life[i * 2 + 1] > MIST;
+      const drag = Math.exp(-dt * (mist ? 3.4 : 0.7));
       this.vel[i * 3] *= drag;
-      this.vel[i * 3 + 1] = this.vel[i * 3 + 1] * drag - 6 * dt;
+      this.vel[i * 3 + 1] = this.vel[i * 3 + 1] * drag - (mist ? 1.1 : 9.8) * dt;
       this.vel[i * 3 + 2] *= drag;
       for (let k = 0; k < 3; k++) this.pos[i * 3 + k] += this.vel[i * 3 + k] * dt;
     }

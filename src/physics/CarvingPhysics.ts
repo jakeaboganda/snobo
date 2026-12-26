@@ -1,6 +1,8 @@
+import { atan, atan2, cos, exp, hyp, hyp3, pow, sin, tan } from '../math/exact.ts';
 import type { RiderControlFrame } from '../input/types.ts';
 import type { SnowField } from '../snow/SnowField.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
+import { noRelief, type Relief } from '../terrain/micro.ts';
 import { SURFACES, type SurfaceType } from '../terrain/surface.ts';
 import { DEFAULT_BOARD, type BoardParams } from './boards.ts';
 import {
@@ -25,6 +27,8 @@ const RAD = Math.PI / 180;
 export interface TerrainSampler {
   sample(x: number, z: number, out: SurfaceSample): SurfaceSample;
   getSurfaceAt(x: number, z: number): SurfaceType;
+  /** Bumps on top of `sample`. Left out, the surface is perfectly smooth. */
+  relief?(x: number, z: number, out: Relief): Relief;
 }
 
 export type PhysicsEvent = 'transition' | 'unweight' | 'edge-catch' | 'washout' | 'nose-dive' | 'fall' | 'recover';
@@ -50,7 +54,7 @@ export const OVER_EDGE = { heel: 68, toe: 70 };
 
 /** Fraction of normal load an edge can turn into lateral hold. Slightly above sin(edge), the balanced-carve demand. */
 export function edgeGripCurve(edgeDeg: number): number {
-  return Math.min(1.08, 1.18 * Math.sin(Math.abs(edgeDeg) * RAD) + 0.06);
+  return Math.min(1.08, 1.18 * sin(Math.abs(edgeDeg) * RAD) + 0.06);
 }
 
 /** How deep the nose is driven under, 0..1. */
@@ -121,6 +125,12 @@ export interface RiderState {
   binding: Binding;
   /** Progress of the current push, strap or safety bar, 0..1. */
   act: number;
+  /** Gap between the base and a bump it has flown off, metres. */
+  hop: number;
+  /** How far the snow is pushing the feet up toward the hips, metres; negative while the legs reach down. */
+  compression: number;
+  /** Pushed-up loose snow under the board, 0..1. */
+  crud: number;
 }
 
 /**
@@ -162,6 +172,16 @@ export class CarvingPhysics {
   private knocked = 0;
   /** Just put down somewhere new. */
   private fresh = true;
+  /** Hips over the smooth slope, metres, and how fast they rise. The legs are the spring between them and the board. */
+  private body = 0;
+  private bodyVel = 0;
+  /** Bumps under the board this tick: height, and slope along and across it. */
+  private under = { h: 0, along: 0, across: 0, crud: 0, ice: 0 };
+  /** Edge chatter: strength 0..1 and position in its cycle, 0..1. */
+  private rattle = 0;
+  private rattlePhase = 0;
+  private readonly r0 = noRelief();
+  private readonly r1 = noRelief();
   private readonly nose: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   private readonly tail: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   /** Snow under the edge: the surface's own properties changed by whatever has been ridden there. */
@@ -174,7 +194,7 @@ export class CarvingPhysics {
       speed: 0, edgeAngle: 0, inclination: 0, angulation: 0, naturalEdge: 0, balancedLean: 0, stability: 6, comHeight: 1, gEff: G, failure: null, ice: 0, turnSide: 0, slipSigned: 0, slip: 0, carveRadius: Infinity,
       requiredG: 0, availableG: 0, lateralAccel: 0, gForce: 1, normalLoad: G, unweight: 0, camberEnergy: 0, edgeLock: 0,
       washing: false, pureCarve: false, chatter: 0, balance: 0, fall: null, surface: 'firm_corduroy', pitch: 0,
-      kneeFlex: 0.35, foreAft: 0, distance: 0, time: 0, air: 0, binding: 'strapped', act: 0,
+      kneeFlex: 0.35, foreAft: 0, distance: 0, time: 0, air: 0, binding: 'strapped', act: 0, hop: 0, compression: 0, crud: 0,
     };
   }
 
@@ -193,12 +213,13 @@ export class CarvingPhysics {
       camberEnergy: 0, edgeLock: 0, washing: false, pureCarve: false, chatter: 0, balance: 0, fall: null, air: 0, binding, act: 0,
       gForce: 1, normalLoad: G, requiredG: 0, availableG: 0, carveRadius: Infinity,
       inclination: 0, angulation: 0, naturalEdge: 0, balancedLean: 0, stability: 6, comHeight: comHeight(0.35), gEff: G, failure: null, ice: 0,
-      kneeFlex: 0.35, foreAft: 0,
+      kneeFlex: 0.35, foreAft: 0, hop: 0, compression: 0, crud: 0,
     });
     // Everything the next step reads must be reset, or a replay would not repeat the run.
     this.parked = this.noseDiveCooldown = this.settled = this.pump = this.outsideTime = this.supported = 0;
     this.hadOutside = false;
     this.over = this.loose = this.knocked = 0;
+    this.body = this.bodyVel = this.rattle = this.rattlePhase = 0;
     this.fresh = true;
     this.side = 0;
     this.sideTime = 0;
@@ -225,11 +246,11 @@ export class CarvingPhysics {
     s.surface = this.terrain.getSurfaceAt(x, z);
     this.updateFrame();
     s.vx = vx; s.vz = vz; s.vy = 0;
-    s.speed = Math.hypot(vx, vz);
+    s.speed = hyp(vx, vz);
     if (air === 0) s.distance += s.speed * dt;
     s.air = air;
     s.act = act;
-    s.edgeAngle *= Math.exp(-dt / 0.1);
+    s.edgeAngle *= exp(-dt / 0.1);
   }
 
   /**
@@ -241,9 +262,9 @@ export class CarvingPhysics {
     const s = this.state;
     if (s.fall) return 'fall';
     const across = dvx * s.rx + dvz * s.rz;
-    const shove = Math.hypot(dvx, dvz);
+    const shove = hyp(dvx, dvz);
     s.vx += dvx; s.vz += dvz;
-    s.speed = Math.hypot(s.vx, s.vy, s.vz);
+    s.speed = hyp3(s.vx, s.vy, s.vz);
     s.yawRate += clamp(across * 0.9, -2.5, 2.5);
     const upset = (0.24 * shove) / Math.sqrt(G * Math.max(0.5, s.comHeight)) / RAD;
     const inHand = Math.max(0.5, s.stability - Math.max(0, Math.abs(s.inclination) - this.supported));
@@ -268,7 +289,7 @@ export class CarvingPhysics {
     if (s.fall) return;
     s.vx = vx; s.vz = vz;
     s.vy = this.s.hx * vx + this.s.hz * vz;
-    s.speed = Math.hypot(s.vx, s.vy, s.vz);
+    s.speed = hyp3(s.vx, s.vy, s.vz);
     const side = vx * s.rx + vz * s.rz;
     this.startFall('crash', Math.sign(side) || 1, cause);
   }
@@ -302,21 +323,21 @@ export class CarvingPhysics {
     s.y = t.h;
     // The board bridges its own length, so it takes its tilt from nose, centre and tail together.
     const reach = this.board.effectiveEdgeLength * 0.45;
-    const ax = Math.sin(s.yaw) * reach;
-    const az = -Math.cos(s.yaw) * reach;
+    const ax = sin(s.yaw) * reach;
+    const az = -cos(s.yaw) * reach;
     const a = this.terrain.sample(s.x + ax, s.z + az, this.nose);
     const b = this.terrain.sample(s.x - ax, s.z - az, this.tail);
     t.hx = (a.hx + b.hx + 2 * t.hx) / 4;
     t.hz = (a.hz + b.hz + 2 * t.hz) / 4;
-    const inv = 1 / Math.hypot(t.hx, 1, t.hz);
+    const inv = 1 / hyp3(t.hx, 1, t.hz);
     s.nx = -t.hx * inv;
     s.ny = inv;
     s.nz = -t.hz * inv;
-    s.pitch = Math.atan(Math.hypot(t.hx, t.hz)) / RAD;
-    const hx = Math.sin(s.yaw);
-    const hz = -Math.cos(s.yaw);
+    s.pitch = atan(hyp(t.hx, t.hz)) / RAD;
+    const hx = sin(s.yaw);
+    const hz = -cos(s.yaw);
     const hy = t.hx * hx + t.hz * hz;
-    const l = 1 / Math.hypot(hx, hy, hz);
+    const l = 1 / hyp3(hx, hy, hz);
     s.fx = hx * l;
     s.fy = hy * l;
     s.fz = hz * l;
@@ -331,6 +352,7 @@ export class CarvingPhysics {
     const toeSide = board.stance === 'regular' ? 1 : -1;
     s.time += dt;
     s.surface = this.terrain.getSurfaceAt(s.x, s.z);
+    this.feelBumps();
     const snow = this.readSnow(dt);
 
     // --- Normal load, including compression in dips and lightness over rollers ---
@@ -339,14 +361,14 @@ export class CarvingPhysics {
     // Terrain-following: keep speed while turning the velocity into the new tangent plane.
     const vn = s.vx * s.nx + s.vy * s.ny + s.vz * s.nz;
     s.vx -= vn * s.nx; s.vy -= vn * s.ny; s.vz -= vn * s.nz;
-    const planar = Math.hypot(s.vx, s.vy, s.vz);
+    const planar = hyp3(s.vx, s.vy, s.vz);
     if (planar > 1e-4) { const k = s.speed / planar; s.vx *= k; s.vy *= k; s.vz *= k; }
     const gn = G * s.ny;
     const curvature = s.time > dt * 1.5 ? -(s.vx * (s.nx - pnx) + s.vy * (s.ny - pny) + s.vz * (s.nz - pnz)) / dt : 0;
     // Bent legs soak up terrain; stiff legs pass it to the edge.
     const absorb = lerp(0.95, 0.45, clamp(c.kneeFlex, 0, 1));
     const wantLoad = clamp(gn + curvature * absorb, 0.3 * G, 1.7 * G);
-    s.normalLoad += (wantLoad - s.normalLoad) * (1 - Math.exp(-dt / 0.05));
+    s.normalLoad += (wantLoad - s.normalLoad) * (1 - exp(-dt / 0.05));
 
     if (s.fall) {
       this.stepFall(s.fall, c, dt);
@@ -355,19 +377,19 @@ export class CarvingPhysics {
     }
     this.updateUnweight(c, dt);
     // Pumping: the body's own vertical acceleration adds to gravity along the slope normal.
-    const N = s.normalLoad * (1 - s.unweight);
+    const N = this.suspend(s.normalLoad * (1 - s.unweight), c, dt);
     s.gEff = N;
 
     // --- Edge angle follows the body, faster when the snow is not loading the board ---
-    s.kneeFlex += (clamp(c.kneeFlex, 0, 1) - s.kneeFlex) * (1 - Math.exp(-dt / 0.04));
-    s.foreAft += (clamp(c.foreAftWeight, -1, 1) - s.foreAft) * (1 - Math.exp(-dt / 0.05));
+    s.kneeFlex += (clamp(c.kneeFlex, 0, 1) - s.kneeFlex) * (1 - exp(-dt / 0.04));
+    s.foreAft += (clamp(c.foreAftWeight, -1, 1) - s.foreAft) * (1 - exp(-dt / 0.05));
     const oneFoot = s.binding === 'one-foot';
     // With the back foot only resting on the pad, the same effort tips the board far less.
     const target = clamp(c.edgeAngleTarget * (oneFoot ? 0.32 : 1), -MAX_EDGE_DEG, MAX_EDGE_DEG);
     // A longer board takes more to roll from edge to edge.
     const size = board.effectiveEdgeLength / DEFAULT_BOARD.effectiveEdgeLength;
-    const maxRate = (340 + 260 * Math.max(0, s.unweight)) / size ** 1.6;
-    s.edgeAngle += clamp((target - s.edgeAngle) * (1 - Math.exp(-dt / (0.035 * size ** 2))), -maxRate * dt, maxRate * dt);
+    const maxRate = (340 + 260 * Math.max(0, s.unweight)) / pow(size, 1.6);
+    s.edgeAngle += clamp((target - s.edgeAngle) * (1 - exp(-dt / (0.035 * (size * size)))), -maxRate * dt, maxRate * dt);
 
     const phiDeg = Math.abs(s.edgeAngle);
     const engaged = phiDeg >= ENGAGE_DEG;
@@ -376,7 +398,7 @@ export class CarvingPhysics {
 
     const vf = s.vx * s.fx + s.vy * s.fy + s.vz * s.fz;
     const vl = s.vx * s.rx + s.vy * s.ry + s.vz * s.rz;
-    const beta = s.speed > 0.4 ? Math.atan2(vl, Math.abs(vf)) : 0;
+    const beta = s.speed > 0.4 ? atan2(vl, Math.abs(vf)) : 0;
     const betaDeg = Math.abs(beta) / RAD;
 
     let caught = false;
@@ -397,7 +419,7 @@ export class CarvingPhysics {
     } else {
       this.flatTime += dt;
       if (this.flatTime > 0.12) this.releaseCamber();
-      s.edgeLock *= Math.exp(-dt / 0.15);
+      s.edgeLock *= exp(-dt / 0.15);
       s.washing = false;
     }
     if (caught) {
@@ -409,13 +431,13 @@ export class CarvingPhysics {
 
     // --- Edge lock and grip modifiers ---
     const fa = s.foreAft;
-    const initiation = Math.exp(-this.sideTime / 0.45);
+    const initiation = exp(-this.sideTime / 0.45);
     const nosePressure = smooth(0.08, 0.22, fa) * (1 - smooth(0.55, 0.8, fa));
     if (engaged) {
       // Looking, then turning the shoulders, into the new turn also helps the edge take.
       const looking = 0.5 * smooth(8, 35, c.look * side) + 0.3 * smooth(4, 16, c.shoulderTwist * side);
       const tau = lerp(0.34, 0.11, Math.min(1, Math.max(nosePressure, 0.6 * clamp(c.edgeInitiationLead, 0, 1), looking)));
-      s.edgeLock += (1 - s.edgeLock) * (1 - Math.exp(-dt / tau));
+      s.edgeLock += (1 - s.edgeLock) * (1 - exp(-dt / tau));
     }
     let mods = lerp(0.88, 1.03, s.edgeLock) * lerp(0.62, 1.02, clamp(c.hipAngulation, 0, 1));
     // Off-centre pressure through the apex unloads one end of the edge.
@@ -431,7 +453,10 @@ export class CarvingPhysics {
     mods *= 1 - 0.28 * smooth(8, 30, c.bank) + 0.04 * smooth(4, 14, -c.bank);
     // Locked legs cannot keep the edge pressed over rough snow or roller faces.
     const stiff = 1 - smooth(0.02, 0.28, s.kneeFlex);
-    mods *= size ** 0.45;
+    mods *= pow(size, 0.45);
+    mods *= this.shake(snow.ice, engaged, betaDeg, dt);
+    // A board in the air carves nothing, and has to bite again when it lands.
+    if (s.hop > 0) s.edgeLock *= exp(-dt / 0.08);
     mods *= 1 - stiff * (0.3 * snow.roughness + 0.1 * clamp(Math.abs(s.normalLoad - gn) / G, 0, 1));
 
     // --- Lateral dynamics ---
@@ -452,14 +477,14 @@ export class CarvingPhysics {
     s.comHeight = comHeight(s.kneeFlex);
     s.stability = stabilityMargin(posture, { roughness: snow.roughness, ice: snow.ice, pitch: s.pitch, pump: smooth(0.95, 2, this.pump) });
     s.naturalEdge = naturalEdge(Math.abs(vf), board.sidecutRadius, Math.max(N, 0.5 * G), engaged ? gSide : 0);
-    s.balancedLean = Math.max(0, Math.atan2(ideal, Math.max(N, 0.3 * G)) / RAD);
+    s.balancedLean = Math.max(0, atan2(ideal, Math.max(N, 0.3 * G)) / RAD);
     // Leaning as far as the edge angle itself is the most a rider can do without commanding it directly.
     const commanded = c.inclination === null ? phiDeg : clamp(Math.abs(c.inclination), 0, MAX_EDGE_DEG);
     const balanced = Math.min(MAX_LATERAL, supportedLateral(commanded + 0.25 * s.stability, N));
     const demand = Math.min(ideal, balanced);
     const required = Math.max(0, demand);
     const excess = Math.max(0, ideal - Math.max(0, balanced) * 1.12);
-    const available = Math.min(MAX_LATERAL * 1.1, snow.firmness * mods * Math.hypot(N, required) * edgeGripCurve(phiDeg));
+    const available = Math.min(MAX_LATERAL * 1.1, snow.firmness * mods * hyp(N, required) * edgeGripCurve(phiDeg));
     s.requiredG = engaged ? required / G : 0;
     s.availableG = available / G;
 
@@ -488,7 +513,7 @@ export class CarvingPhysics {
     let yaw = (engage * signSide * turning * lerp(1, 0.35, twistOver)) / Math.max(1.8, Math.abs(vf));
     const vane = lerp(2.4 * clamp(s.speed / 3, 0.25, 1), s.washing ? 1.5 : 3.2, engage);
     // Never quite zero when fully sideways, so a flat board always swings back to where it is going.
-    yaw += vane * Math.sin(beta) * lerp(0.35, 1, Math.cos(beta));
+    yaw += vane * sin(beta) * lerp(0.35, 1, cos(beta));
     // Shoulders wound one way kick the board the other way.
     yaw -= Math.sign(c.shoulderTwist) * twistOver * 1.4;
     // A modest lead from the shoulders steers with the edge; trailing them holds the turn back.
@@ -498,7 +523,7 @@ export class CarvingPhysics {
     // does not, and the tail drifts out until slip has bled off enough speed.
     const drifting = smooth(16, 42, phiDeg) * engage;
     yaw += (side * drifting * excess * 1.0) / Math.max(4, Math.abs(vf));
-    const gradient = Math.hypot(this.s.hx, this.s.hz);
+    const gradient = hyp(this.s.hx, this.s.hz);
     if (s.speed < 2.2 && gradient > 0.02 && !oneFoot) {
       // Nearly stopped: gravity pulls the nose back toward the fall line.
       const cross = (this.s.hx * s.fz - this.s.hz * s.fx) / gradient;
@@ -506,16 +531,20 @@ export class CarvingPhysics {
       const pull = ahead < 0 ? Math.sign(cross || 1) : cross;
       yaw += pull * (2.2 - s.speed) * lerp(1, 0.35, engage);
     }
+    yaw += this.deflect(c, phiDeg, toeSide, dt);
     // One-footed, the front foot points the board far more than its edge does.
     if (oneFoot) yaw += (s.edgeAngle / ONE_FOOT_EDGE) * toeSide * 0.55;
-    s.yawRate += (clamp(yaw, -5, 5) - s.yawRate) * (1 - Math.exp(-dt / 0.045));
+    s.yawRate += (clamp(yaw, -5, 5) - s.yawRate) * (1 - exp(-dt / 0.045));
 
     // --- Resistance ---
-    const load = Math.hypot(N, lateral);
-    const skid = Math.sin(Math.min(Math.PI / 2, Math.abs(beta)));
+    const load = hyp(N, lateral);
+    const skid = sin(Math.min(Math.PI / 2, Math.abs(beta)));
     let drag = snow.glide * load + 0.0046 * (1.12 - 0.3 * s.kneeFlex) * s.speed * s.speed;
     drag += engage * 0.014 * Math.abs(lateral);
     drag += engage * 0.34 * load * skid * smooth(3, 14, betaDeg);
+    // Ploughing through piles; a committed edge slices them, and weight back lets the nose ride up over them.
+    const slice = Math.max(smooth(20, 50, phiDeg), 0.7 * smooth(0.1, 0.35, -fa));
+    if (s.hop === 0) drag += s.crud * (0.2 + 0.1 * s.speed) * (1 - 0.75 * slice);
     // Dragging the free heel is the only brake a one-footed rider has.
     if (oneFoot) drag += 2.2 * smooth(0.2, 0.7, -fa);
     this.noseDiveCooldown = Math.max(0, this.noseDiveCooldown - dt);
@@ -541,6 +570,12 @@ export class CarvingPhysics {
     s.vx += (gx + s.rx * lateral) * dt;
     s.vy += (gy + s.ry * lateral) * dt;
     s.vz += (gz + s.rz * lateral) * dt;
+    // The faces of the bumps push back: up one, down the next, and sideways into the troughs.
+    if (s.hop === 0) {
+      const up = -G * 0.5 * clamp(this.under.along, -0.6, 0.6) * dt;
+      const off = -G * 0.35 * clamp(this.under.across, -0.6, 0.6) * dt;
+      s.vx += s.fx * up + s.rx * off; s.vy += s.fy * up + s.ry * off; s.vz += s.fz * up + s.rz * off;
+    }
     if (this.rebound > 0) {
       const kick = this.rebound * 4 * dt;
       s.vx += s.fx * kick; s.vy += s.fy * kick; s.vz += s.fz * kick;
@@ -549,7 +584,7 @@ export class CarvingPhysics {
     this.updateLean(c, N, posture, heel, dt);
     this.updateBalance(c, toeSide, heel, snow.roughness, dt);
     if (bury(snow.depth, fa) > 0.75 && s.speed > 9) this.startFall('nose', side || 1, 'nose');
-    const sp = Math.hypot(s.vx, s.vy, s.vz);
+    const sp = hyp3(s.vx, s.vy, s.vz);
     const after = Math.max(0, sp - drag * dt);
     const k = sp > 1e-6 ? after / sp : 0;
     s.vx *= k; s.vy *= k; s.vz *= k;
@@ -564,12 +599,12 @@ export class CarvingPhysics {
     s.slip = betaDeg;
     s.gForce = load / G;
     s.pureCarve = engaged && !s.washing && betaDeg < PURE_SLIP_DEG && s.speed > 1.5;
-    const chatter = engaged ? smooth(PURE_SLIP_DEG, 24, betaDeg) * clamp(s.speed / 6, 0, 1) : 0;
-    s.chatter += (chatter - s.chatter) * (1 - Math.exp(-dt / 0.03));
+    const chatter = Math.max(this.rattle, engaged ? smooth(PURE_SLIP_DEG, 24, betaDeg) * clamp(s.speed / 6, 0, 1) : 0);
+    s.chatter += (chatter - s.chatter) * (1 - exp(-dt / 0.03));
     const store = s.pureCarve ? clamp(decamber(load / G, board.camberStiffness) / 0.075, 0, 1) : 0;
     this.diagnose(c, engaged && excess * drifting > 1.5, betaDeg, twistOver, tail, dt);
     this.field?.ride(s, board, toeSide, snow.depth);
-    s.camberEnergy += (store - s.camberEnergy) * (1 - Math.exp(-dt / (store > s.camberEnergy ? 0.25 : s.pureCarve ? 0.6 : 0.2)));
+    s.camberEnergy += (store - s.camberEnergy) * (1 - exp(-dt / (store > s.camberEnergy ? 0.25 : s.pureCarve ? 0.6 : 0.2)));
   }
 
   /** Riding off the lift. Returns true when it ends in a fall. */
@@ -585,26 +620,112 @@ export class CarvingPhysics {
     return s.fall !== null;
   }
 
+  /** Read the bumps under nose, feet and tail, and to either side. */
+  private feelBumps(): void {
+    const s = this.state;
+    const b = this.under;
+    if (!this.terrain.relief) return;
+    const at = (x: number, z: number, out: Relief) => this.terrain.relief!(x, z, out);
+    const reach = this.board.effectiveEdgeLength * 0.42;
+    const { h, crud, ice } = at(s.x, s.z, this.r0);
+    const nose = at(s.x + s.fx * reach, s.z + s.fz * reach, this.r1);
+    const front = nose.h;
+    b.crud = 0.5 * (crud + nose.crud);
+    b.ice = 0.5 * (ice + nose.ice);
+    const back = at(s.x - s.fx * reach, s.z - s.fz * reach, this.r1).h;
+    const right = at(s.x + s.rx * 0.28, s.z + s.rz * 0.28, this.r1).h;
+    const left = at(s.x - s.rx * 0.28, s.z - s.rz * 0.28, this.r1).h;
+    // The board bridges small dips, and loose piles give way under it.
+    const was = b.h;
+    b.h = (0.25 * front + 0.5 * h + 0.25 * back) * (1 - 0.35 * b.crud);
+    b.along = (front - back) / (2 * reach);
+    b.across = (right - left) / 0.56;
+    s.crud = b.crud;
+    if (this.fresh) this.body = b.h;
+    this.climb = this.fresh ? 0 : (b.h - was) / PHYSICS_DT;
+  }
+  /** Speed at which the snow under the board rises, m/s. */
+  private climb = 0;
+
+  /**
+   * The legs as a spring and damper between board and hips. Bent knees are soft and have room to move, so
+   * the board stays on the snow while the hips travel level. Locked knees are stiff with nowhere to go:
+   * they throw the rider off the top of a bump and hammer them into the next one.
+   */
+  private suspend(base: number, c: RiderControlFrame, dt: number): number {
+    const s = this.state;
+    const b = this.under;
+    if (b.h === 0 && this.climb === 0 && this.body === 0 && this.bodyVel === 0) { s.hop = s.compression = 0; return base; }
+    const soft = smooth(0.05, 0.5, s.kneeFlex);
+    // Pulling the knees up as the bump arrives takes most of the push out of it.
+    const k = lerp(420, 75, soft) * (1 - 0.45 * clamp(-c.verticalVelocity / 1.5, 0, 1));
+    const squeeze = b.h - this.body;
+    const rate = this.climb - this.bodyVel;
+    const travel = 0.42 * (1 - s.kneeFlex) + 0.03;
+    const damp = 2 * lerp(0.28, 0.75, soft) * Math.sqrt(k) * (rate / (1 + Math.abs(rate) / lerp(1.5, 0.5, soft)));
+    const N = clamp(base + k * squeeze + damp + 900 * Math.max(0, squeeze - travel), 0, 3.2 * G);
+    this.bodyVel += (N - base) * dt;
+    this.body += this.bodyVel * dt;
+    // The feet can only follow the snow down as far as the unloaded spring reaches.
+    const reach = base / k;
+    s.hop = Math.max(0, -squeeze - reach);
+    s.compression = Math.max(squeeze, -reach);
+    if (s.hop > 0) return 0;
+    // A hard landing on stiff legs jars the rider out of balance.
+    if (N > 2.2 * G) {
+      this.tipping += (N / G - 2.2) * (1 - 0.8 * soft) * 1.6 * dt;
+      s.chatter = Math.max(s.chatter, 0.5);
+    }
+    return N;
+  }
+
+  /** Edge chatter: the shovel skipping over hard, rough snow. Returns how much of the edge's grip is left. */
+  private shake(ice: number, engaged: boolean, slip: number, dt: number): number {
+    const s = this.state;
+    const hard = 0.25 + 0.75 * ice;
+    const rough = clamp(0.35 * s.crud + 0.9 * ice + 0.5 * Math.abs(this.under.along), 0, 1);
+    const drive = (s.speed / 9) * rough * hard * (1 + 1.5 * ice * smooth(3, 10, slip));
+    const calm = 0.2 + 0.35 * smooth(0.1, 0.3, s.foreAft) + 0.35 * smooth(0.05, 0.5, s.kneeFlex);
+    const want = engaged ? clamp(drive - calm, 0, 1) : 0;
+    this.rattle += (want - this.rattle) * (1 - exp(-dt / (want > this.rattle ? 0.08 : 0.2)));
+    if (this.rattle < 1e-4) { this.rattle = 0; return 1; }
+    this.rattlePhase += (12 + 16 * hard) * dt;
+    this.rattlePhase -= Math.floor(this.rattlePhase);
+    return 1 - 0.45 * this.rattle * (0.5 + 0.5 * sin(this.rattlePhase * 2 * Math.PI));
+  }
+
+  /** Old hard tracks and lopsided piles grab the nose of a board that is not firmly on its edge. */
+  private deflect(c: RiderControlFrame, phi: number, toeSide: number, dt: number): number {
+    const s = this.state;
+    if (s.hop > 0 || s.speed < 2) return 0;
+    const loose = 1 - 0.85 * smooth(10, 35, phi);
+    const ahead = this.board.effectiveEdgeLength / 2 + 0.2;
+    const rut = this.field ? clamp(this.field.rut(s.x + s.fx * ahead, s.z + s.fz * ahead, s.rx, s.rz) / 0.02, -1, 1) : 0;
+    const grab = rut * Math.min(1, s.speed / 8) * loose * (1 - 0.4 * clamp(c.kneeFlex, 0, 1));
+    s.edgeAngle += grab * toeSide * 55 * dt;
+    return grab * 1.1 + clamp(this.under.across, -0.6, 0.6) * s.crud * Math.min(1.2, s.speed * 0.12) * loose;
+  }
+
   /** Surface properties under the edge after everything that has already been ridden there. */
   private readSnow(dt: number) {
     const s = this.state;
     const base = SURFACES[s.surface];
     const cell = this.field?.sample(s.x, s.z, s.speed > 0.3 ? s.vx / s.speed : s.fx, s.speed > 0.3 ? s.vz / s.speed : s.fz, s.surface);
     const packed = cell?.compaction ?? 0;
-    const ice = cell?.ice ?? 0;
+    const ice = Math.max(cell?.ice ?? 0, this.under.ice * (1 - base.depth));
     const loose = cell?.loose ?? 0;
     const rut = cell?.trench ?? 0;
-    const depth = clamp(base.depth * (1 - 0.75 * packed) + loose * 2.5, 0, 1);
+    const depth = clamp(base.depth * (1 - 0.75 * packed) + loose * 2.5 + 0.25 * s.crud, 0, 1);
     const firmness = (base.firmness + 0.1 * packed * smooth(0.05, 0.4, base.depth)) * (1 - 0.36 * ice);
     const glide = lerp(base.glide * (1 - 0.45 * packed * smooth(0.05, 0.4, base.depth)), 0.02, 0.6 * ice);
-    const roughness = clamp(base.roughness + 0.3 * ice + 0.35 * smooth(0.012, 0.08, rut), 0, 1);
+    const roughness = clamp(base.roughness + 0.3 * ice + 0.35 * smooth(0.012, 0.08, rut) + 0.45 * s.crud, 0, 1);
     const t = this.snow;
     // Assigned outright on the first step in a new place: blending with k = 1 still leaves a rounding trace of the last run.
     if (this.fresh) {
       this.fresh = false;
       Object.assign(t, { depth, firmness, glide, roughness, ice });
     } else {
-      const k = 1 - Math.exp(-dt / 0.035);
+      const k = 1 - exp(-dt / 0.035);
       t.depth += (depth - t.depth) * k;
       t.firmness += (firmness - t.firmness) * k;
       t.glide += (glide - t.glide) * k;
@@ -619,12 +740,12 @@ export class CarvingPhysics {
   private updateLean(c: RiderControlFrame, N: number, posture: Parameters<typeof angulationLimit>[0], heel: boolean, dt: number): void {
     const s = this.state;
     const phi = Math.abs(s.edgeAngle);
-    this.lateralSmooth += (Math.abs(s.lateralAccel) - this.lateralSmooth) * (1 - Math.exp(-dt / 0.12));
-    this.supported = Math.atan2(this.lateralSmooth, Math.max(N, 0.6 * G)) / RAD;
+    this.lateralSmooth += (Math.abs(s.lateralAccel) - this.lateralSmooth) * (1 - exp(-dt / 0.12));
+    this.supported = atan2(this.lateralSmooth, Math.max(N, 0.6 * G)) / RAD;
     const want = c.inclination === null ? clamp(phi - this.supported, 0, angulationLimit(posture, heel)) : clamp(phi - Math.abs(c.inclination), -20, 40);
     const sign = heel ? -1 : 1;
-    s.angulation += (want * sign - s.angulation) * (1 - Math.exp(-dt / 0.06));
-    if (phi < 1) s.angulation *= Math.exp(-dt / 0.05);
+    s.angulation += (want * sign - s.angulation) * (1 - exp(-dt / 0.06));
+    if (phi < 1) s.angulation *= exp(-dt / 0.05);
     s.inclination = s.edgeAngle - s.angulation;
   }
 
@@ -700,14 +821,14 @@ export class CarvingPhysics {
     s.washing = s.pureCarve = false;
     s.requiredG = s.lateralAccel = s.unweight = s.camberEnergy = s.edgeLock = 0;
     s.carveRadius = Infinity;
-    s.edgeAngle *= Math.exp(-dt / 0.25);
+    s.edgeAngle *= exp(-dt / 0.25);
     s.inclination = s.edgeAngle;
     s.angulation = s.balancedLean = 0;
     s.naturalEdge = 0;
     s.gEff = s.normalLoad;
     s.balance = 0;
     s.slip = s.slipSigned = 0;
-    s.gForce += (1 - s.gForce) * (1 - Math.exp(-dt / 0.1));
+    s.gForce += (1 - s.gForce) * (1 - exp(-dt / 0.1));
     s.chatter = f.phase === 'down' ? clamp(s.speed / 14, 0, 0.7) : 0;
     this.side = 0;
     this.rebound = 0;
@@ -718,9 +839,9 @@ export class CarvingPhysics {
     }
     const gx = G * s.ny * s.nx; const gy = G * s.ny * s.ny - G; const gz = G * s.ny * s.nz;
     s.vx += gx * dt; s.vy += gy * dt; s.vz += gz * dt;
-    const sp = Math.hypot(s.vx, s.vy, s.vz);
+    const sp = hyp3(s.vx, s.vy, s.vz);
     // Always a little more friction than the slope, so a slide on steep snow still ends.
-    const mu = Math.max(0.46, Math.tan(s.pitch * RAD) + 0.2) + SURFACES[s.surface].depth * 0.3;
+    const mu = Math.max(0.46, tan(s.pitch * RAD) + 0.2) + SURFACES[s.surface].depth * 0.3;
     const after = Math.max(0, sp - mu * G * s.ny * dt);
     const k = sp > 1e-6 ? after / sp : 0;
     s.vx *= k; s.vy *= k; s.vz *= k;
@@ -728,15 +849,15 @@ export class CarvingPhysics {
     s.x += s.vx * dt;
     s.z += s.vz * dt;
     s.distance += after * dt;
-    s.yawRate *= Math.exp(-dt / 0.4);
+    s.yawRate *= exp(-dt / 0.4);
     s.yaw += s.yawRate * dt;
     this.settled = after < 0.3 && c.ready ? this.settled + dt : 0;
     if (f.t > 1.5 && this.settled > 0.4) {
       f.phase = 'rising';
       f.t = 0;
       // Point the board diagonally down the hill, keeping to the side it already faces.
-      const down = Math.atan2(-this.s.hx, this.s.hz);
-      const off = Math.atan2(Math.sin(s.yaw - down), Math.cos(s.yaw - down));
+      const down = atan2(-this.s.hx, this.s.hz);
+      const off = atan2(sin(s.yaw - down), cos(s.yaw - down));
       s.yaw = down + (off < 0 ? -0.7 : 0.7);
       s.yawRate = 0;
       s.edgeAngle = 0;
@@ -791,7 +912,7 @@ export class CarvingPhysics {
     } else if (speed < 0.3) {
       this.armed = true;
     }
-    this.pump *= Math.exp(-dt / 1.6);
+    this.pump *= exp(-dt / 1.6);
     const { impulse } = this;
     impulse.t += dt;
     const t = impulse.t - impulse.delay;
@@ -799,8 +920,8 @@ export class CarvingPhysics {
     const LAND = 0.16;
     // Push off, float, then catch the body again: mean load over the whole pump stays near one g.
     const u = t < 0 ? -0.5 * impulse.peak
-      : t < DURATION ? impulse.peak * Math.sin((Math.PI * t) / DURATION) ** 0.7
-      : t < DURATION + LAND ? -0.4 * impulse.peak * Math.sin((Math.PI * (t - DURATION)) / LAND) : 0;
+      : t < DURATION ? impulse.peak * pow(sin((Math.PI * t) / DURATION), 0.7)
+      : t < DURATION + LAND ? -0.4 * impulse.peak * sin((Math.PI * (t - DURATION)) / LAND) : 0;
     s.unweight = impulse.peak > 0 ? u : 0;
   }
 }

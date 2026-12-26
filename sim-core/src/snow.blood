@@ -1,0 +1,399 @@
+//! The shared snow grid. A port of SnowField.ts and noise.ts.
+//! The cells themselves live in a buffer that TypeScript allocates once in this module's memory and
+//! shows to the GPU directly; only the bookkeeping is kept here.
+namespace carve
+
+pub const CELLS: i64 = 1024
+const CELLS_U: u64 = 1024
+const MASK: i64 = 1023
+pub const CELL: f64 = 0.05
+const AHEAD: f64 = 0.8
+const SCROLL: f64 = 16.0
+
+@overflow(wrap)
+fn cell_hash(ix: i32, iz: i32) -> f64 {
+    let n: u32 = ((ix.to_u32() * 1597334673u32) ^ (iz.to_u32() * 3812015801u32)) * 1597334673u32
+    n = n ^ (n >> 15)
+    ((n * 2246822519u32) >> 8).to_f64() / 16777216.0
+}
+
+pub fn value_noise(x: f64, z: f64) -> f64 {
+    let fx = x.floor()
+    let fz = z.floor()
+    let ix = fx.to_i32()
+    let iz = fz.to_i32()
+    let u = x - fx
+    let v = z - fz
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    let p = cell_hash(ix, iz)
+    let a = p + (cell_hash(ix + 1, iz) - p) * u
+    let q = cell_hash(ix, iz + 1)
+    let b = q + (cell_hash(ix + 1, iz + 1) - q) * u
+    a + (b - a) * v
+}
+
+/// Wind-scoured hard patches, 0..1. The snow shader draws the same ones.
+pub fn ice_patch(x: f64, z: f64) -> f64 {
+    let n = value_noise(x * 0.07, z * 0.07) * 0.65 + value_noise(x * 0.23 + 40.0, z * 0.23) * 0.35
+    let t = fmin(1.0, fmax(0.0, (n - 0.62) / 0.14))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@derive(Copy) pub struct Rect { x0: i64 = 0, z0: i64 = 0, x1: i64 = 0, z1: i64 = 0 }
+/// An edge on the snow: its centre, and half its length as a vector.
+@derive(Copy) pub struct Stroke { x: f64 = 0.0, z: f64 = 0.0, ax: f64 = 0.0, az: f64 = 0.0, set: bool = false }
+@derive(Copy) pub struct Underfoot { loose: f64 = 0.0, compaction: f64 = 0.0, trench: f64 = 0.0, ice: f64 = 0.0 }
+
+/// Writers 1.. are the traffic; 0 is the player.
+pub struct Snow {
+    ox: i64 = 0, oz: i64 = 0, placed: bool = false,
+    writer: u64 = 0,
+    touched: Vec<Rect>,
+    pending: Vec<Rect>,
+    last: Stroke = Stroke {},
+}
+
+pub fn snow_new(writers: u64) -> Snow { Snow { touched: std.Vec.filled<Rect>(writers + 1, Rect {}), pending: [] } }
+
+@inline fn cell_of(v: f64) -> i64 { (v / CELL).floor().to_i64() }
+@inline fn index(ix: i64, iz: i64) -> u64 { (((iz & MASK) * CELLS + (ix & MASK)) * 4).to_u64() }
+
+@inline fn Snow.holds(f: Snow, ix: i64, iz: i64) -> bool { ix >= f.ox && iz >= f.oz && ix < f.ox + CELLS && iz < f.oz + CELLS }
+
+fn Snow.untouch(mut f: Snow) { for i in 0..f.touched.len() { f.touched[i] = Rect {} } }
+
+pub fn Snow.reset(mut f: Snow, mut data: [f32]) {
+    std.slice.fill<f32>(mut data, 0.0f32)
+    f.placed = false
+    f.last = Stroke {}
+    f.untouch()
+    f.pending.clear()
+    f.pending.push(Rect { x0: 0, z0: 0, x1: CELLS, z1: CELLS })
+}
+
+pub fn Snow.sample(f: Snow, data: [f32], x: f64, z: f64, dx: f64, dz: f64, kind: i32) -> Underfoot {
+    let out = Underfoot {}
+    let scrape: f64 = 0.0
+    if f.placed {
+        for i in 0u64..5 {
+            let along = AHEAD + i.to_f64() * 0.09
+            let ix = cell_of(x + dx * along)
+            let iz = cell_of(z + dz * along)
+            if !f.holds(ix, iz) { continue }
+            let k = index(ix, iz)
+            out.loose += data[k].to_f64() / 5.0
+            out.compaction += data[k + 1].to_f64() / 5.0
+            out.trench += data[k + 2].to_f64() / 5.0
+            scrape += data[k + 3].to_f64() / 5.0
+        }
+    }
+    let s = surface(kind)
+    let natural: f64 = if s.ice > 0.0 { s.ice * ice_patch(x, z) } else { 0.0 }
+    out.ice = clamp(natural + scrape * (1.0 - s.depth), 0.0, 1.0)
+    out
+}
+
+/// How much deeper the packed tracks are on the right of a point than on the left. (rx, rz) points right.
+pub fn Snow.rut(f: Snow, data: [f32], x: f64, z: f64, rx: f64, rz: f64) -> f64 {
+    if !f.placed { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0u64..2 {
+        let side: f64 = if i == 0 { -0.16 } else { 0.16 }
+        let ix = cell_of(x + rx * side)
+        let iz = cell_of(z + rz * side)
+        if !f.holds(ix, iz) { continue }
+        let k = index(ix, iz)
+        let deep = data[k + 2].to_f64() * data[k + 1].to_f64()
+        if i == 1 { sum += deep } else { sum -= deep }
+    }
+    sum
+}
+
+pub fn Snow.near(f: Snow, x: f64, z: f64) -> bool {
+    f.placed && f.holds(cell_of(x - 1.2), cell_of(z - 1.2)) && f.holds(cell_of(x + 1.2), cell_of(z + 1.2))
+}
+
+/// Set a disc of snow directly, for tests and scripted conditions. Negative values leave that layer alone.
+pub fn Snow.paint(mut f: Snow, mut data: [f32], x: f64, z: f64, radius: f64, loose: f64, pack: f64, trench: f64, ice: f64) {
+    if !f.placed { f.scroll(mut data, x, z) }
+    let n = std.f64.ceil(radius / CELL).to_i64()
+    let cx = cell_of(x)
+    let cz = cell_of(z)
+    let values: [f64; 4] = [loose, pack, trench, ice]
+    f.writer = 0
+    for j in -n..n + 1 {
+        for i in -n..n + 1 {
+            if i * i + j * j > n * n || !f.holds(cx + i, cz + j) { continue }
+            let k = index(cx + i, cz + j)
+            for v in 0u64..4 { if values[v] >= 0.0 { data[k + v] = values[v].to_f32() } }
+            f.touch(cx + i, cz + j)
+        }
+    }
+}
+
+/// Move the window without marking the snow, for a rider passing overhead.
+pub fn Snow.follow(mut f: Snow, mut data: [f32], x: f64, z: f64) {
+    f.scroll(mut data, x, z)
+    f.last = Stroke {}
+}
+
+fn Snow.scroll(mut f: Snow, mut data: [f32], x: f64, z: f64) {
+    let tx = ((x / CELL / SCROLL).floor() * SCROLL).to_i64() - CELLS / 2
+    let tz = ((z / CELL / SCROLL).floor() * SCROLL).to_i64() - CELLS / 2
+    if !f.placed {
+        f.ox = tx
+        f.oz = tz
+        f.placed = true
+        return
+    }
+    if tx != f.ox {
+        if (tx - f.ox).abs() >= CELLS { f.clear(mut data, 0, CELLS, 0, CELLS) }
+        else if tx > f.ox { f.clear(mut data, f.ox, tx, 0, CELLS) }
+        else { f.clear(mut data, tx, f.ox, 0, CELLS) }
+        f.ox = tx
+    }
+    if tz != f.oz {
+        if (tz - f.oz).abs() >= CELLS { f.clear(mut data, 0, CELLS, 0, CELLS) }
+        else if tz > f.oz { f.clear(mut data, 0, CELLS, f.oz, tz) }
+        else { f.clear(mut data, 0, CELLS, tz, f.oz) }
+        f.oz = tz
+    }
+}
+
+fn Snow.clear(mut f: Snow, mut data: [f32], x0: i64, x1: i64, z0: i64, z1: i64) {
+    if x1 - x0 >= CELLS && z1 - z0 >= CELLS { std.slice.fill<f32>(mut data, 0.0f32) }
+    else {
+        for iz in z0..z1 {
+            for ix in x0..x1 {
+                let k = index(ix, iz)
+                data[k] = 0.0f32
+                data[k + 1] = 0.0f32
+                data[k + 2] = 0.0f32
+                data[k + 3] = 0.0f32
+            }
+        }
+    }
+    f.queue(Rect { x0, z0, x1, z1 })
+}
+
+/// Split a world-cell rectangle where it wraps around the grid.
+fn Snow.queue(mut f: Snow, r: Rect) {
+    let xs: [i64; 4] = cut(r.x0, r.x1)
+    let zs: [i64; 4] = cut(r.z0, r.z1)
+    for i in 0u64..2 {
+        for j in 0u64..2 {
+            let q = Rect { x0: xs[i * 2], x1: xs[i * 2 + 1], z0: zs[j * 2], z1: zs[j * 2 + 1] }
+            if q.x1 > q.x0 && q.z1 > q.z0 { f.pending.push(q) }
+        }
+    }
+}
+
+fn cut(a: i64, b: i64) -> [i64; 4] {
+    if b - a >= CELLS { return [0, CELLS, 0, 0] }
+    let s = a & MASK
+    let e = s + b - a
+    if e <= CELLS { return [s, e, 0, 0] }
+    [s, CELLS, 0, e - CELLS]
+}
+
+@inline fn Snow.touch(mut f: Snow, ix: i64, iz: i64) {
+    let t = f.touched[f.writer]
+    if t.x1 == t.x0 { t = Rect { x0: ix, z0: iz, x1: ix + 1, z1: iz + 1 } }
+    else {
+        if ix < t.x0 { t.x0 = ix }
+        if iz < t.z0 { t.z0 = iz }
+        if ix >= t.x1 { t.x1 = ix + 1 }
+        if iz >= t.z1 { t.z1 = iz + 1 }
+    }
+    f.touched[f.writer] = t
+}
+
+fn area(r: Rect) -> i64 { (r.x1 - r.x0) * (r.z1 - r.z0) }
+
+/// Write the rectangles changed since the last call, four numbers each, and forget them. Neighbouring
+/// ones are joined where that costs few extra cells, so a crowd does not mean a crowd of uploads.
+pub fn Snow.take_dirty(mut f: Snow, mut out: [f64]) -> u64 {
+    for i in 0..f.touched.len() {
+        let t = f.touched[i]
+        if t.x1 > t.x0 { f.queue(t) }
+        f.touched[i] = Rect {}
+    }
+    let i: u64 = 0
+    while i < f.pending.len() {
+        let j = i + 1
+        while j < f.pending.len() {
+            let a = f.pending[i]
+            let b = f.pending[j]
+            let u = Rect {
+                x0: if a.x0 < b.x0 { a.x0 } else { b.x0 }, z0: if a.z0 < b.z0 { a.z0 } else { b.z0 },
+                x1: if a.x1 > b.x1 { a.x1 } else { b.x1 }, z1: if a.z1 > b.z1 { a.z1 } else { b.z1 },
+            }
+            if area(u) <= area(a) + area(b) + 512 {
+                f.pending[i] = u
+                f.pending[j] = f.pending[f.pending.len() - 1]
+                f.pending.truncate(f.pending.len() - 1)
+                j = i + 1
+            } else { j += 1 }
+        }
+        i += 1
+    }
+    let room = out.len / 4
+    if f.pending.len() > room {
+        f.pending.clear()
+        f.pending.push(Rect { x0: 0, z0: 0, x1: CELLS, z1: CELLS })
+    }
+    let n = f.pending.len()
+    for k in 0..n {
+        let r = f.pending[k]
+        out[k * 4] = r.x0.to_f64()
+        out[k * 4 + 1] = r.z0.to_f64()
+        out[k * 4 + 2] = r.x1.to_f64()
+        out[k * 4 + 3] = r.z1.to_f64()
+    }
+    f.pending.clear()
+    n
+}
+
+/// Mark one spot, spread over the four nearest cells so diagonal lines stay smooth.
+fn Snow.press(mut f: Snow, mut data: [f32], x: f64, z: f64, trench: f64, pack: f64, scrape: f64, loose: f64) {
+    let gx = x / CELL - 0.5
+    let gz = z / CELL - 0.5
+    let fx = gx.floor()
+    let fz = gz.floor()
+    let ix = fx.to_i64()
+    let iz = fz.to_i64()
+    for j in 0i64..2 {
+        for i in 0i64..2 {
+            if !f.holds(ix + i, iz + j) { continue }
+            let wx: f64 = if i == 1 { gx - fx } else { 1.0 - gx + fx }
+            let wz: f64 = if j == 1 { gz - fz } else { 1.0 - gz + fz }
+            let w = wx * wz
+            if w < 0.06 { continue }
+            let o = index(ix + i, iz + j)
+            let l = data[o].to_f64()
+            data[o] = (if loose > 0.0 { fmin(0.12, l + loose * w) } else { l * (1.0 - 0.4 * w) }).to_f32()
+            let p = data[o + 1].to_f64()
+            data[o + 1] = (p + (1.0 - p) * pack * w).to_f32()
+            let c = trench * fmin(1.0, w * 1.25)
+            if c > data[o + 2].to_f64() { data[o + 2] = c.to_f32() }
+            let s = data[o + 3].to_f64()
+            data[o + 3] = (s + (1.0 - s) * scrape * w).to_f32()
+            f.touch(ix + i, iz + j)
+        }
+    }
+}
+
+/// Cut the track of somebody else's board or skis from where they last were. `berm` is how far to the right
+/// of the edge the ridge it pushes up lies, or 0.
+pub fn Snow.trace(mut f: Snow, mut data: [f32], writer: u64, last: Stroke, to: Stroke, skid: f64, pair: f64, bite: f64, berm: f64) {
+    if !last.set || hyp(to.x - last.x, to.z - last.z) > 1.5 { return }
+    f.writer = writer
+    let sweep = hyp(to.x - last.x, to.z - last.z) + hyp(to.ax - last.ax, to.az - last.az)
+    let across = fmax(1.0, std.f64.ceil((sweep * (0.15 + 0.85 * skid)) / (CELL * 1.1)))
+    let l = hyp(to.ax, to.az)
+    if l == 0.0 { l = 1.0 }
+    // Skis are exactly 32 cells long: a hair less, so that rounding in `l` never adds a stamp.
+    let along = std.f64.ceil((l * 2.0) / CELL - 0.000001)
+    let trench = 0.028 * bite * (1.0 - 0.75 * skid) + 0.003
+    let n = across.to_u64()
+    let m = along.to_u64()
+    for i in 1..n + 1 {
+        let t = i.to_f64() / across
+        let x = last.x + (to.x - last.x) * t
+        let z = last.z + (to.z - last.z) * t
+        for j in 0..m + 1 {
+            let u = (j.to_f64() / along) * 2.0 - 1.0
+            let loose: f64 = if i == n && skid > 0.4 && j % 3 == 0 { 0.002 * skid } else { 0.0 }
+            if pair > 0.0 {
+                f.press(mut data, x + to.ax * u + (to.az / l) * pair, z + to.az * u - (to.ax / l) * pair, trench, 0.1, skid * 0.07, loose)
+                f.press(mut data, x + to.ax * u - (to.az / l) * pair, z + to.az * u + (to.ax / l) * pair, trench, 0.1, skid * 0.07, loose)
+            } else { f.press(mut data, x + to.ax * u, z + to.az * u, trench, 0.1, skid * 0.07, loose) }
+            // A carved edge leaves a low ridge on the outside of the turn.
+            if berm != 0.0 && i == n && skid < 0.4 && j % 2 == 0 { f.press(mut data, x + to.ax * u - (to.az / l) * berm, z + to.az * u + (to.ax / l) * berm, 0.0, 0.0, 0.0, 0.0012) }
+        }
+    }
+    f.writer = 0
+}
+
+/// Cut whatever the board or the fallen rider did this tick.
+pub fn Snow.ride(mut f: Snow, mut data: [f32], s: Rider, half: f64, toe_side: f64, depth: f64) {
+    f.scroll(mut data, s.x, s.z)
+    let down = s.fall.kind >= 0
+    let flat = s.turn_side == 0.0 && !down
+    let roll = clamp(s.edge / 14.0, -1.0, 1.0)
+    let x = s.x + s.rx * toe_side * roll * 0.12
+    let z = s.z + s.rz * toe_side * roll * 0.12
+    let v = hyp(s.vx, s.vz)
+    if v == 0.0 { v = 1.0 }
+    let ax: f64 = if down { (-s.vz / v) * 0.5 } else { s.fx * half }
+    let az: f64 = if down { (s.vx / v) * 0.5 } else { s.fz * half }
+    let last = f.last
+    f.last = Stroke { x, z, ax, az, set: true }
+    if !last.set || s.speed < 0.15 || hyp(x - last.x, z - last.z) > 1.5 { return }
+
+    f.writer = 0
+    let skid: f64 = if down { 1.0 } else if flat { 0.0 } else { clamp((s.slip - 5.0) / 8.0, 0.0, 1.0) }
+    let hard = 1.0 - 0.65 * s.ice
+    let sink = (0.026 + 0.15 * depth) * hard
+    let load = fmin(1.8, fmax(0.2, s.g_force))
+    let trench: f64 = if flat { 0.0035 + 0.05 * depth } else { sink * (1.0 - 0.7 * skid) * (0.7 + 0.3 * load) }
+    let scrape = skid * 0.1 * (1.0 - depth)
+    let pack: f64 = if flat { 0.03 } else { 0.12 + 0.1 * skid }
+    let sweep = hyp(x - last.x, z - last.z) + hyp(ax - last.ax, az - last.az)
+    let across = fmax(1.0, std.f64.ceil((sweep * (0.15 + 0.85 * skid)) / (CELL * 0.8)))
+    let along = std.f64.ceil((half * 2.0) / (CELL * 0.9))
+    let n = across.to_u64()
+    let m = along.to_u64()
+    for i in 1..n + 1 {
+        let t = i.to_f64() / across
+        let cx = last.x + (x - last.x) * t
+        let cz = last.z + (z - last.z) * t
+        let bx = last.ax + (ax - last.ax) * t
+        let bz = last.az + (az - last.az) * t
+        for j in 0..m + 1 {
+            let u = (j.to_f64() / along) * 2.0 - 1.0
+            if flat {
+                f.press(mut data, cx + bx * u + s.rx * -0.09, cz + bz * u + s.rz * -0.09, trench, pack, 0.0, 0.0)
+                f.press(mut data, cx + bx * u, cz + bz * u, trench, pack, 0.0, 0.0)
+                f.press(mut data, cx + bx * u + s.rx * 0.09, cz + bz * u + s.rz * 0.09, trench, pack, 0.0, 0.0)
+            } else { f.press(mut data, cx + bx * u, cz + bz * u, trench, pack, scrape, 0.0) }
+            // Skidding ploughs loose snow to the outside of the slide.
+            if skid > 0.25 && i == n && j % 2 == 0 {
+                f.press(mut data, cx + bx * u + (s.vx / v) * 0.11, cz + bz * u + (s.vz / v) * 0.11, 0.0, 0.0, 0.0, 0.004 * skid * fmin(1.0, s.speed / 6.0))
+            } else if !flat && !down && i == n && j % 2 == 0 {
+                // A clean edge squeezes a low ridge out of the trench, on the outside of the turn.
+                f.press(mut data, cx + bx * u - s.rx * s.turn_side * 0.1, cz + bz * u - s.rz * s.turn_side * 0.1, 0.0, 0.0, 0.0, 0.0012 * (1.0 - s.ice))
+            }
+        }
+    }
+}
+
+/// The ridden cells only, which are a few percent of the grid.
+pub struct SnowCopy { cells: Vec<u32>, values: Vec<f32>, ox: i64, oz: i64, placed: bool, last: Stroke }
+
+pub fn Snow.save(f: Snow, data: [f32]) -> SnowCopy {
+    let cells: Vec<u32> = []
+    let values: Vec<f32> = []
+    let k: u64 = 0
+    while k + 3 < data.len {
+        if data[k] != 0.0f32 || data[k + 1] != 0.0f32 || data[k + 2] != 0.0f32 || data[k + 3] != 0.0f32 {
+            cells.push(k.to_u32())
+            for i in 0u64..4 { values.push(data[k + i]) }
+        }
+        k += 4
+    }
+    SnowCopy { cells, values, ox: f.ox, oz: f.oz, placed: f.placed, last: f.last }
+}
+
+pub fn Snow.restore(mut f: Snow, mut data: [f32], c: SnowCopy) {
+    f.reset(mut data)
+    for i in 0..c.cells.len() {
+        let k = c.cells[i].to_u64()
+        for j in 0u64..4 { data[k + j] = c.values[i * 4 + j] }
+    }
+    f.ox = c.ox
+    f.oz = c.oz
+    f.placed = c.placed
+    f.last = c.last
+}

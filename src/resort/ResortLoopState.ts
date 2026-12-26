@@ -1,3 +1,4 @@
+import { atan2, cos, hyp, sin } from '../math/exact.ts';
 import type { RiderControlFrame } from '../input/types.ts';
 import { ONE_FOOT_EDGE, PHYSICS_DT, type Binding, type CarvingPhysics } from '../physics/CarvingPhysics.ts';
 import { LANE_LENGTH, LANE_START, laneR, laneTurn, leaving } from './LiftCrowd.ts';
@@ -49,6 +50,11 @@ export interface LoopData {
 
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 const ease = (t: number) => { const k = clamp(t, 0, 1); return k * k * (3 - 2 * k); };
+
+export function mayLoad(line: LiftLine, time: number): boolean {
+  const next = line.untilNext(time);
+  return next > 2.8 && line.interval - next > 0.4;
+}
 
 /**
  * The full resort day: push through the corral, ride up, get off on one foot, strap in, ride down, repeat.
@@ -126,12 +132,12 @@ export class ResortLoop {
   /** Coast smoothly from here to somewhere, arriving with a heading and a speed. */
   private glideTo(physics: CarvingPhysics, p: { x: number; z: number }, yaw: number, speed: number, binding: Binding, then: Glide['then']): void {
     const s = physics.state;
-    const dist = Math.hypot(p.x - s.x, p.z - s.z);
+    const dist = hyp(p.x - s.x, p.z - s.z);
     const time = clamp((2 * dist) / (s.speed + speed + 1.2), 1.2, 5);
     const k = Math.min(1, (1.3 * dist) / Math.max(0.1, s.speed * time));
-    const turn = Math.atan2(Math.sin(yaw - s.yaw), Math.cos(yaw - s.yaw));
+    const turn = atan2(sin(yaw - s.yaw), cos(yaw - s.yaw));
     this.data.glide = {
-      x0: s.x, z0: s.z, x1: p.x, z1: p.z, mx0: s.vx * time * k, mz0: s.vz * time * k, mx1: Math.sin(yaw) * speed * time, mz1: -Math.cos(yaw) * speed * time,
+      x0: s.x, z0: s.z, x1: p.x, z1: p.z, mx0: s.vx * time * k, mz0: s.vz * time * k, mx1: sin(yaw) * speed * time, mz1: -cos(yaw) * speed * time,
       yaw0: s.yaw, yaw1: s.yaw + turn, t: 0, time, binding, then,
     };
   }
@@ -157,10 +163,7 @@ export class ResortLoop {
   }
 
   /** Whether the way to the red line is clear: the last chair has gone and the next is not too close. */
-  mayLoad(): boolean {
-    const next = this.line.untilNext(this.data.time);
-    return next > 2.8 && this.line.interval - next > 0.4;
-  }
+  mayLoad(): boolean { return mayLoad(this.line, this.data.time); }
 
   private skate(c: RiderControlFrame, physics: CarvingPhysics, dt: number): void {
     const d = this.data;
@@ -186,7 +189,7 @@ export class ResortLoop {
     const a = LANE_START + d.along;
     const p = line.base.at(a, laneR(a));
     const yaw = line.base.yaw + laneTurn(a);
-    physics.carry(p.x, p.z, yaw, Math.sin(yaw) * d.v, -Math.cos(yaw) * d.v, 0, 'skate', Math.min(1, d.sinceKick / 0.8), dt);
+    physics.carry(p.x, p.z, yaw, sin(yaw) * d.v, -cos(yaw) * d.v, 0, 'skate', Math.min(1, d.sinceKick / 0.8), dt);
     const k = line.lastChair(d.time);
     if (line.lastChair(d.time - dt) !== k && d.along > WAIT_AT + 0.3) {
       d.chair = k;
@@ -221,7 +224,7 @@ export class ResortLoop {
     if (crossed) { swing.va += 0.13; swing.vb += 0.03; this.events.push('sheave'); }
     const up = ease((s - 20) / 60) * ease((line.length - s - 20) / 60);
     const w = d.time;
-    const wind = up * (0.6 + 0.6 * this.climbed) * 0.05 * (Math.sin(w * 0.37 + 1) + Math.sin(w * 0.83) + 0.6 * Math.sin(w * 2.1));
+    const wind = up * (0.6 + 0.6 * this.climbed) * 0.05 * (sin(w * 0.37 + 1) + sin(w * 0.83) + 0.6 * sin(w * 2.1));
     const k = 9.81 / HANGER;
     const held = 1 - up;
     swing.va += (-k * swing.a - (0.55 + 3 * held) * swing.va - (v - d.lastV) / dt / HANGER + wind) * dt;
@@ -238,12 +241,12 @@ export class ResortLoop {
     if (age >= line.rideTime) { this.release(physics); return; }
     const g = line.gripAt(s, this.grip);
     const { ux, uz } = line.base;
-    const along = Math.sin(swing.a) * HANGER;
-    const across = Math.sin(swing.b) * HANGER + SEATS[PLAYER_SEAT];
+    const along = sin(swing.a) * HANGER;
+    const across = sin(swing.b) * HANGER + SEATS[PLAYER_SEAT];
     const sit = ease(d.phase === 'LIFT_LOAD' ? age / 0.7 : 1);
     const x = g.x + ux * along - uz * across;
     const z = g.z + uz * along + ux * across;
-    const seat = g.y - HANGER * Math.cos(swing.a) * Math.cos(swing.b);
+    const seat = g.y - HANGER * cos(swing.a) * cos(swing.b);
     physics.carry(x, z, line.base.yaw, g.tx * v, g.tz * v, Math.max(0, seat - this.height(x, z)) * sit, 'seated', d.bar, dt);
     physics.state.vy = g.ty * v;
     if (d.phase === 'LIFT_LOAD' && age > 5) this.go('LIFT_RIDE');
@@ -279,7 +282,7 @@ export class ResortLoop {
         physics.topple('chair', 1);
       } else {
         for (const p of leaving(line, d.time, this.seed)) {
-          if (p.chair !== d.chair && Math.hypot(p.x - s.x, p.z - s.z) < 0.75 && s.speed > 0.8 && u.falls === 0) { physics.topple('bump', rightSide); break; }
+          if (p.chair !== d.chair && hyp(p.x - s.x, p.z - s.z) < 0.75 && s.speed > 0.8 && u.falls === 0) { physics.topple('bump', rightSide); break; }
         }
       }
     }
@@ -290,7 +293,7 @@ export class ResortLoop {
       if (d.leg < this.route.length - 1) this.glideTo(physics, top.at(19, 5), top.yaw, 1.5, 'one-foot', 'transfer');
       else {
         const p = this.spline.at(1);
-        this.glideTo(physics, p, Math.atan2(p.tx, -p.tz), 0, 'one-foot', 'strap');
+        this.glideTo(physics, p, atan2(p.tx, -p.tz), 0, 'one-foot', 'strap');
       }
     }
   }
@@ -307,7 +310,7 @@ export class ResortLoop {
     const p = this.spline.at(1);
     this.data.glide = null;
     this.go('RIDING');
-    physics.place(p.x, p.z, Math.atan2(p.tx, -p.tz), 2.4);
+    physics.place(p.x, p.z, atan2(p.tx, -p.tz), 2.4);
     this.events.push('drop-in');
   }
 
@@ -315,8 +318,18 @@ export class ResortLoop {
   restore(d: LoopData): void { this.data = structuredClone(d); this.events.length = 0; }
 }
 
+/** What the app reads of the loop, whichever engine runs it. */
+export interface LoopView {
+  readonly data: Readonly<Pick<LoopData, 'phase' | 't' | 'leg' | 'time' | 'along' | 'v' | 'gate' | 'chair' | 'bar' | 'lastS' | 'grades' | 'runs' | 'unload'>> & { readonly swing: { readonly a: number; readonly b: number }; readonly glide: { readonly then: Glide['then'] } | null };
+  readonly line: LiftLine;
+  readonly riding: boolean;
+  readonly onChair: boolean;
+  readonly climbed: number;
+  mayLoad(): boolean;
+}
+
 /** What the rider should do next, for the HUD. */
-export function loopPrompt(loop: ResortLoop): { title: string; hint: string } {
+export function loopPrompt(loop: LoopView): { title: string; hint: string } {
   const d = loop.data;
   if (d.glide) return d.glide.then === 'strap' ? { title: 'Clear of the ramp', hint: 'Heading for the bench' } : d.glide.then === 'transfer' ? { title: 'Clear of the ramp', hint: 'Next lift ahead' } : { title: 'Back at the lift', hint: 'Back foot out' };
   switch (d.phase) {

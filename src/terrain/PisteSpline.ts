@@ -1,3 +1,4 @@
+import { hyp } from '../math/exact.ts';
 export interface PisteQuery {
   /** Distance along the run from the top, metres. */
   s: number;
@@ -8,6 +9,7 @@ export interface PisteQuery {
   tz: number;
 }
 
+const sq = (v: number) => v * v;
 const LINK_WIDTH = 7;
 
 /** Catmull-Rom centreline resampled to an even arc-length polyline for fast projection queries. */
@@ -33,7 +35,7 @@ export class PisteSpline {
     let acc = 0;
     for (let i = 1; i < p.length - 2; i++) {
       const [a, b, c, d] = [p[i - 1], p[i], p[i + 1], p[i + 2]];
-      const n = Math.max(2, Math.ceil(Math.hypot(c.x - b.x, c.z - b.z)));
+      const n = Math.max(2, Math.ceil(hyp(c.x - b.x, c.z - b.z)));
       for (let k = dense.length ? 1 : 0; k <= n; k++) {
         const t = k / n;
         const f = (q0: number, q1: number, q2: number, q3: number) =>
@@ -41,7 +43,7 @@ export class PisteSpline {
         const x = f(a.x, b.x, c.x, d.x);
         const z = f(a.z, b.z, c.z, d.z);
         const prev = dense[dense.length - 1];
-        if (prev) acc += Math.hypot(x - prev.x, z - prev.z);
+        if (prev) acc += hyp(x - prev.x, z - prev.z);
         dense.push({ x, z, s: acc });
       }
     }
@@ -66,7 +68,7 @@ export class PisteSpline {
       const b = Math.min(this.count - 1, i + 2);
       const dx = this.xs[b] - this.xs[a];
       const dz = this.zs[b] - this.zs[a];
-      const l = Math.hypot(dx, dz) || 1;
+      const l = hyp(dx, dz) || 1;
       this.tx[i] = dx / l;
       this.tz[i] = dz / l;
     }
@@ -88,7 +90,7 @@ export class PisteSpline {
     const t = f - i;
     let tx = this.tx[i] + (this.tx[i + 1] - this.tx[i]) * t;
     let tz = this.tz[i] + (this.tz[i + 1] - this.tz[i]) * t;
-    const l = Math.hypot(tx, tz) || 1;
+    const l = hyp(tx, tz) || 1;
     tx /= l;
     tz /= l;
     return {
@@ -104,13 +106,13 @@ export class PisteSpline {
     let best = 0;
     let bd = Infinity;
     for (let i = 0; i < this.count; i += COARSE) {
-      const q = (this.xs[i] - x) ** 2 + (this.zs[i] - z) ** 2;
+      const q = sq(this.xs[i] - x) + sq(this.zs[i] - z);
       if (q < bd) { bd = q; best = i; }
     }
     const lo = Math.max(0, best - COARSE);
     const hi = Math.min(this.count - 1, best + COARSE);
     for (let i = lo; i <= hi; i++) {
-      const q = (this.xs[i] - x) ** 2 + (this.zs[i] - z) ** 2;
+      const q = sq(this.xs[i] - x) + sq(this.zs[i] - z);
       if (q < bd) { bd = q; best = i; }
     }
     const ax = x - this.xs[best];
@@ -122,7 +124,7 @@ export class PisteSpline {
     const t = Math.min(1, Math.abs(along) / PisteSpline.STEP);
     let tx = this.tx[best] + (this.tx[nb] - this.tx[best]) * t;
     let tz = this.tz[best] + (this.tz[nb] - this.tz[best]) * t;
-    const l = Math.hypot(tx, tz) || 1;
+    const l = hyp(tx, tz) || 1;
     tx /= l;
     tz /= l;
     out.s = best * PisteSpline.STEP + along;

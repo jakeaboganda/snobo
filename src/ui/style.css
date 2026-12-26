@@ -220,3 +220,4 @@ dialog input { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--li
 }
 @media (max-height: 640px) { .bottom { width: 240px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.engine { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }

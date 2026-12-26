@@ -17,15 +17,18 @@ export class ContactShade extends Pass {
     vertexShader,
     fragmentShader: `varying vec2 vUv; uniform float uScale, uAspect; uniform vec2 uTexel; ${VIEW}
       void main(){
-        float d = texture2D(tDepth, vUv).r;
+        // A half-size pixel is centred on the border between depth texels. Snap to one of them, or rounding
+        // makes a neighbour the same texel on some rows and draws dark bands across the snow.
+        vec2 at = (floor(vUv / uTexel) + 0.5) * uTexel;
+        float d = texture2D(tDepth, at).r;
         gl_FragColor = vec4(1.0);
         if (d >= 1.0) return;
-        vec3 p = viewAt(vUv, d);
+        vec3 p = viewAt(at, d);
         float dist = -p.z;
         if (dist > ${REACH.toFixed(1)}) return;
         // Take the nearer neighbour on each side, so outlines do not smear the surface direction.
-        vec3 l = p - viewAt(vUv - vec2(uTexel.x, 0.0)), r = viewAt(vUv + vec2(uTexel.x, 0.0)) - p;
-        vec3 b = p - viewAt(vUv - vec2(0.0, uTexel.y)), t = viewAt(vUv + vec2(0.0, uTexel.y)) - p;
+        vec3 l = p - viewAt(at - vec2(uTexel.x, 0.0)), r = viewAt(at + vec2(uTexel.x, 0.0)) - p;
+        vec3 b = p - viewAt(at - vec2(0.0, uTexel.y)), t = viewAt(at + vec2(0.0, uTexel.y)) - p;
         vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(b.z) < abs(t.z) ? b : t));
         float radius = min(0.42 + 0.02 * dist, 0.13 * dist); // tighter right at the camera
         float span = min(0.16, radius * uScale / dist);
@@ -34,7 +37,7 @@ export class ContactShade extends Pass {
         for (int i = 0; i < 12; i++) {
           float k = (float(i) + 0.5) / 12.0;
           float a = turn + float(i) * 2.39996;
-          vec2 q = vUv + vec2(cos(a) / uAspect, sin(a)) * span * k;
+          vec2 q = at + vec2(cos(a) / uAspect, sin(a)) * span * k;
           vec3 v = viewAt(q) - p;
           float vv = dot(v, v);
           sum += max(0.0, dot(v, n) - 0.012 - 0.0012 * dist) / (vv + 0.01) * max(0.0, 1.0 - vv / (radius * radius));

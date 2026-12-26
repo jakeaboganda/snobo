@@ -1,0 +1,9 @@
+/// The 120 Hz simulation core, built to WebAssembly for the browser.
+Package {
+    name: "carve_sim"
+    src: "."
+    entry: "carve.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["sim_*"] }
+}

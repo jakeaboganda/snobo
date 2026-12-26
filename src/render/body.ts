@@ -3,21 +3,21 @@ import * as THREE from 'three';
 const V = THREE.Vector3;
 type V3 = THREE.Vector3;
 /** Signed distance to a shape, metres: negative inside. */
-type Shape = (x: number, y: number, z: number) => number;
+export type Shape = (x: number, y: number, z: number) => number;
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
-const step01 = (a: number, b: number, v: number) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+export const step01 = (a: number, b: number, v: number) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
 /** Union with a rounded join `k` metres wide. */
-const join = (a: number, b: number, k: number) => { const h = clamp01(0.5 + (0.5 * (b - a)) / k); return b + (a - b) * h - k * h * (1 - h); };
-const cut = (a: number, b: number, k: number) => -join(-a, -b, k);
-const blob = (x: number, y: number, z: number, rx: number, ry: number, rz: number) => {
+export const join = (a: number, b: number, k: number) => { const h = clamp01(0.5 + (0.5 * (b - a)) / k); return b + (a - b) * h - k * h * (1 - h); };
+export const cut = (a: number, b: number, k: number) => -join(-a, -b, k);
+export const blob = (x: number, y: number, z: number, rx: number, ry: number, rz: number) => {
   const k = Math.hypot(x / rx, y / ry, z / rz);
   const g = Math.hypot(x / (rx * rx), y / (ry * ry), z / (rz * rz));
   return g > 1e-6 ? (k * (k - 1)) / g : -Math.min(rx, ry, rz);
 };
-type P3 = readonly [number, number, number];
+export type P3 = readonly [number, number, number];
 /** Tapered limb from `a` to `b`; `fold` adds creases from the position along and around it. */
-const limb = (a: P3, b: P3, r0: number, r1: number, fold?: (t: number, turn: number) => number): Shape => {
+export const limb = (a: P3, b: P3, r0: number, r1: number, fold?: (t: number, turn: number) => number): Shape => {
   const [dx, dy, dz] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const l2 = dx * dx + dy * dy + dz * dz;
   return (x, y, z) => {
@@ -31,7 +31,7 @@ const limb = (a: P3, b: P3, r0: number, r1: number, fold?: (t: number, turn: num
 };
 
 /** Mesh a shape: one vertex per crossed cell, pulled onto the surface. */
-function surface(f: Shape, lo: P3, hi: P3, cell: number): THREE.BufferGeometry {
+export function surface(f: Shape, lo: P3, hi: P3, cell: number): THREE.BufferGeometry {
   const n = [0, 1, 2].map((k) => Math.ceil((hi[k] - lo[k]) / cell) + 1);
   const [nx, ny, nz] = n;
   const v = new Float32Array(nx * ny * nz);
@@ -96,7 +96,7 @@ export const BONES = 11;
 export const enum B { pelvis, belly, chest, thigh, shin = 5, upper = 7, fore = 9 }
 /** Where the joints are while the clothes are cut: facing +x, arms held out and down. */
 const side = (z: number) => ({ ankle: [0, -0.88, z * 0.15], knee: [0.02, -0.44, z * 0.12], hip: [0, 0, z * 0.09], shoulder: [0, 0.47, z * 0.18], elbow: [0, 0.27, z * 0.39], hand: [0.02, 0.08, z * 0.58] } as Record<'ankle' | 'knee' | 'hip' | 'shoulder' | 'elbow' | 'hand', P3>);
-const REST = [side(-1), side(1)];
+export const REST = [side(-1), side(1)];
 const REST_SPINE = 0.5;
 
 /** Rotation with local y along `up` and local x as near `front` as it can be. */
@@ -125,7 +125,7 @@ const restBones: THREE.Matrix4[] = [0, 0.18, 0.38].map((y) => new THREE.Matrix4(
 }
 export const REST_INVERSE = restBones.map((m) => m.clone().invert());
 
-const mix3 = (a: P3, b: P3, t: number): P3 => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+export const mix3 = (a: P3, b: P3, t: number): P3 => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 /** Segment each bone influences, for skin weights. */
 const REACH: [P3, P3, number][] = [
   [[0, -0.03, 0], [0, 0.06, 0], 0.1], [[0, 0.12, 0], [0, 0.24, 0], 0.12], [[0, 0.32, 0], [0, 0.6, 0], 0.13],
@@ -134,7 +134,7 @@ const REACH: [P3, P3, number][] = [
 ];
 
 /** Tie each vertex to its nearest bones. */
-function skin(g: THREE.BufferGeometry): THREE.BufferGeometry {
+export function skin(g: THREE.BufferGeometry): THREE.BufferGeometry {
   const p = g.getAttribute('position');
   const ids = new Uint8Array(p.count * 4);
   const weights = new Float32Array(p.count * 4);
@@ -159,7 +159,7 @@ const creases = (size: number, phase: number, from: number, to: number) => (t: n
   return size * bunch * wave;
 };
 
-function jacketShape(fine: boolean): Shape {
+export function jacketShape(fine: boolean, hood = true): Shape {
   const k = fine ? 1 : 0;
   const arms = REST.flatMap((r, i) => [
     limb(mix3(r.shoulder, r.elbow, -0.05), r.elbow, 0.081, 0.069, creases(0.0034 * k, i * 2 + 1, 0, 0.5)),
@@ -174,14 +174,14 @@ function jacketShape(fine: boolean): Shape {
     for (const a of arms) d = join(d, a(x, y, z), 0.035);
     // Stand-up collar and the hood lying behind it.
     d = join(d, limb([-0.012, 0.52, 0], [0, 0.6, 0], 0.082, 0.078)(x, y, z), 0.03);
-    d = join(d, blob(x + 0.105, y - 0.52, z, 0.062, 0.07, 0.115), 0.025);
+    if (hood) d = join(d, blob(x + 0.105, y - 0.52, z, 0.062, 0.07, 0.115), 0.025);
     // Open bottom edge and neck.
     d = cut(d, -(y + 0.085 + 0.008 * Math.sin(z * 16)), 0.02);
     return cut(d, y - 0.6, 0.012);
   };
 }
 
-function pantsShape(fine: boolean): Shape {
+export function pantsShape(fine: boolean): Shape {
   const k = fine ? 1 : 0;
   const legs = REST.map((r, i) => {
     const thigh = limb(mix3(r.knee, r.hip, 1.02), r.knee, 0.1, 0.087, creases(0.004 * k, i * 2 + 2, 0, 0.5));
@@ -216,47 +216,6 @@ export function outfit(): { jacket: THREE.BufferGeometry; sleeves: THREE.BufferG
     c.lerp(patch, 0.7 * step01(0.008, 0.003, Math.abs(x - 0.01)) * step01(0.14, 0.16, Math.abs(z)));
   });
   return { jacket, sleeves, pants };
-}
-
-/** Which instance colour a vertex takes: `aPart.x` the first, `aPart.y` the second, otherwise its own. */
-function parts(g: THREE.BufferGeometry, pick: (x: number, y: number, z: number, own: THREE.Color) => 0 | 1 | 2): THREE.BufferGeometry {
-  const p = g.getAttribute('position');
-  const part = new Float32Array(p.count * 2);
-  let i = 0;
-  dye(g, (x, y, z, c) => { const k = pick(x, y, z, c.setRGB(0, 0, 0)); if (k) part[i * 2 + k - 1] = 1; i++; });
-  g.setAttribute('aPart', new THREE.BufferAttribute(part, 2));
-  g.deleteAttribute('uv');
-  return g;
-}
-
-/** Whole clothed figure for everybody else, in one light mesh with the same bones. */
-export function bystander(): THREE.BufferGeometry {
-  const j = jacketShape(false);
-  const p = pantsShape(false);
-  const feet = REST.map((r) => limb([r.ankle[0] - 0.03, r.ankle[1] - 0.0, r.ankle[2]], [r.ankle[0] + 0.12, r.ankle[1] - 0.02, r.ankle[2]], 0.07, 0.062));
-  const mitts = REST.map((r) => limb(mix3(r.elbow, r.hand, 0.95), mix3(r.elbow, r.hand, 1.25), 0.052, 0.046));
-  const extra: Shape = (x, y, z) => Math.min(feet[0](x, y, z), feet[1](x, y, z), mitts[0](x, y, z), mitts[1](x, y, z));
-  const g = skin(surface((x, y, z) => Math.min(j(x, y, z), p(x, y, z), extra(x, y, z)), [-0.24, -1.02, -0.76], [0.26, 0.68, 0.76], 0.04));
-  return parts(g, (x, y, z, own) => {
-    const jd = j(x, y, z); const pd = p(x, y, z); const ed = extra(x, y, z);
-    if (ed <= jd && ed <= pd) { own.set('#1c1f24'); return 0; }
-    return jd <= pd ? 1 : 2;
-  });
-}
-
-/** Their helmet, goggles and lower face, looking toward +x. */
-export function bystanderHead(): THREE.BufferGeometry {
-  const shell: Shape = (x, y, z) => cut(blob(x + 0.006, y - 0.015, z, 0.142, 0.136, 0.122), -Math.max(-(x - 0.03), y - 0.05), 0.012);
-  const goggles: Shape = (x, y, z) => cut(blob(x + 0.01, y - 0.004, z, 0.142, 0.2, 0.108), Math.max(Math.abs(y - 0.004) - 0.042, 0.02 - x), 0.012);
-  const face: Shape = (x, y, z) => join(blob(x - 0.012, y + 0.035, z, 0.1, 0.125, 0.082), limb([-0.03, -0.22, 0], [-0.005, -0.08, 0], 0.068, 0.07)(x, y, z), 0.03);
-  const g = surface((x, y, z) => Math.min(shell(x, y, z), goggles(x, y, z), face(x, y, z)), [-0.18, -0.3, -0.16], [0.18, 0.18, 0.16], 0.02);
-  return parts(g, (x, y, z, own) => {
-    const s = shell(x, y, z); const o = goggles(x, y, z); const f = face(x, y, z);
-    if (o <= s && o <= f) { own.set('#14100d'); return 0; }
-    if (s <= f) return 1;
-    own.set(y > -0.065 && x > 0 ? '#c08a6a' : '#2b3138');
-    return 0;
-  });
 }
 
 export interface Joints { ankle: [V3, V3]; knee: [V3, V3]; hip: [V3, V3]; shoulder: [V3, V3]; elbow: [V3, V3]; hand: [V3, V3] }

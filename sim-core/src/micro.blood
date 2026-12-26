@@ -1,0 +1,93 @@
+//! The bumps the elevation model is too coarse to hold: piles, ice, ruts and moguls. A port of
+//! src/terrain/micro.ts and a pure function of place, so what is drawn is what is ridden.
+namespace carve
+
+/// What the day has done to the slope.
+pub const FRESH: i32 = 0
+pub const CHOP: i32 = 1
+pub const MOGUL: i32 = 2
+pub const STORM: i32 = 3
+
+/// Height over the smooth mountain (metres), loose piles and bare ice (0..1).
+@derive(Copy) pub struct Relief { h: f64 = 0.0, crud: f64 = 0.0, ice: f64 = 0.0 }
+
+const TAU: f64 = 6.283185307179586
+
+/// `s` and `d` are the place along and across the run, `width` its half width there, `pitch` its slope in
+/// degrees, `keep` 0..1 fades it out.
+pub fn relief(kind: i32, x: f64, z: f64, s: f64, d: f64, width: f64, pitch: f64, keep: f64) -> Relief {
+    if kind == FRESH { return Relief {} }
+    let on = keep * (1.0 - smooth(width + 2.0, width + 9.0, d.abs()))
+    if on <= 0.0 { return Relief {} }
+    let chop: f64 = if kind == CHOP { 1.0 } else if kind == MOGUL { 0.35 } else { 0.5 }
+    let mogul: f64 = if kind == MOGUL { 1.0 } else { 0.0 }
+    let storm: f64 = if kind == STORM { 1.0 } else { 0.0 }
+    let iced: f64 = if kind == CHOP { 1.0 } else if kind == MOGUL { 0.8 } else { 0.35 }
+    // Nobody skids or bumps up a slope they are gliding along: flat stretches stay close to groomed.
+    let steep = smooth(5.0, 13.0, pitch)
+    let broad = value_noise(x * 0.37 + 17.0, z * 0.37 + 5.0)
+    // Everyone turns in the same places: a band that swings from side to side down the run.
+    let band = 1.0 - smooth(0.15 * width, 0.7 * width, (d - 0.5 * width * sin((s * TAU) / 46.0)).abs())
+    // Steep pitches and the ends of turns are scraped down to the base.
+    let bare = value_noise(x * 0.07, z * 0.07) * 0.65 + value_noise(x * 0.23 + 40.0, z * 0.23) * 0.35
+    let ice = iced * smooth(0.6, 0.72, bare + 0.12 * smooth(15.0, 24.0, pitch) + 0.05 * band)
+    let pile = smooth(0.42, 0.8, value_noise(x * 0.85, z * 0.85) * 0.6 + broad * 0.4)
+    let busy = (0.4 + 0.6 * band) * (0.3 + 0.7 * steep)
+    let h = chop * (busy * (0.12 + 0.23 * broad) * pile + 0.02 * value_noise(x * 2.1 + 9.0, z * 2.1))
+    let crud = chop * busy * pile
+    if storm > 0.0 {
+        let deep = storm * (0.35 + 0.65 * steep)
+        let crest = value_noise(x * 0.5 + 3.0, z * 0.5 + 60.0)
+        let pocket = value_noise(x * 0.3, z * 0.3 + 90.0)
+        h += deep * 0.3 * smooth(0.3, 0.8, crest)
+        crud = fmax(crud, deep * (0.3 + 0.6 * pocket))
+        ice = fmax(ice, storm * 0.6 * smooth(0.72, 0.88, crest) * (1.0 - pocket))
+    }
+    h *= 1.0 - 0.85 * ice
+    crud *= 1.0 - ice
+    if mogul > 0.0 {
+        let there = mogul * steep * fmax(smooth(0.45, 0.75, d.abs() / width), smooth(20.0, 26.0, pitch))
+        if there > 0.0 {
+            // Rows of bumps about 2.7 m apart, pushed out of line so no two are alike.
+            let u = x + 2.2 * (value_noise(x * 0.17, z * 0.17 + 11.0) - 0.5)
+            let v = z + 2.2 * (value_noise(x * 0.17 + 23.0, z * 0.17) - 0.5)
+            let bump = 0.5 + 0.5 * cos((u * TAU) / 3.8) * cos((v * TAU) / 3.8)
+            h += there * (0.35 + 0.35 * value_noise(x * 0.11, z * 0.11 + 31.0)) * bump * bump
+            ice = fmax(ice, 0.75 * there * (1.0 - smooth(0.1, 0.4, bump)))
+            crud = fmax(crud * (1.0 - there), 0.5 * there * smooth(0.5, 0.9, bump))
+        }
+    }
+    Relief { h: h * on, crud: crud * on, ice: ice * on }
+}
+
+/// Slope of the run itself every two metres, degrees.
+pub fn pitches(heights: Heights, p: Piste) -> Vec<f64> {
+    let out: Vec<f64> = []
+    out.reserve(p.count)
+    for i in 0..p.count {
+        let a = p.at(i.to_f64() * 2.0 - 8.0, 0.0)
+        let b = p.at(i.to_f64() * 2.0 + 8.0, 0.0)
+        out.push(atan((heights.sample(a.x, a.z).h - heights.sample(b.x, b.z).h) / 16.0) * 57.29577951308232)
+    }
+    out
+}
+
+/// The bumps at a point whose place on the run is known.
+pub fn World.relief_on(w: World, kind: i32, x: f64, z: f64, s: f64, d: f64) -> Relief {
+    if kind == FRESH { return Relief {} }
+    let width = w.piste.width_at(s)
+    // Past either end of the run, and on the narrow paths to the lifts, the snow is left smooth.
+    let ends = fmin(1.0, fmax(0.0, fmin(s, w.piste.length - s) / 12.0)) * fmin(1.0, fmax(0.0, (width - 8.0) / 6.0))
+    if ends <= 0.0 { return Relief {} }
+    let keep: f64 = 1.0
+    for i in 0..w.stations.len() { keep = fmin(keep, smooth(26.0, 44.0, hyp(x - w.stations[i].x, z - w.stations[i].z))) }
+    let i = fmin(w.pitches.len().to_f64() - 1.0, fmax(0.0, (s / 2.0).floor())).to_u64()
+    relief(kind, x, z, s, d, width, w.pitches[i], ends * keep)
+}
+
+/// The bumps at any point.
+pub fn World.relief(w: World, kind: i32, x: f64, z: f64) -> Relief {
+    if kind == FRESH { return Relief {} }
+    let q = w.piste.nearest(x, z)
+    w.relief_on(kind, x, z, q.s, q.d)
+}

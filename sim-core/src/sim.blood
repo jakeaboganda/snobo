@@ -1,0 +1,175 @@
+//! The whole resort, stepped together at 120 Hz, with a tape of every input so any moment can be ridden
+//! again. A port of ResortSim.ts plus the replay store. Nothing in here reads a clock or an unseeded
+//! random number.
+namespace carve
+
+@derive(Copy) pub struct Options { loops: bool = false, top: bool = false, riders: u64 = 0, seed: i64 = 1, slope: i32 = 0, board: Board = Board {} }
+
+/// Everything that changes from tick to tick, except the snow.
+pub struct Moving { rider: Rider, trip: Loop, crowd: Traffic, player: Subject, along: Along, meetings: Vec<Meeting> }
+
+/// A moment the tape can jump back to.
+struct Key { tick: u64, state: Moving, snow: SnowCopy }
+
+/// Ticks between automatic keys: jumping anywhere re-rides at most this much.
+pub const KEY_EVERY: u64 = 1200
+/// Half an hour of input; beyond it the oldest frames are overwritten.
+pub const TAPE_FRAMES: u64 = 216000
+const FRAME: u64 = 13
+
+/// Fixed-size input frames in a ring, and the keys to start from.
+pub struct Tape { frames: Vec<f64>, start: u64 = 0, end: u64 = 0, keys: Vec<Key> }
+
+pub struct Sim { world: World, opt: Options, now: Moving, snow: Snow, tape: Tape, tick: u64 = 0 }
+
+pub const LARGEST_CROWD: u64 = 512
+
+fn moving_new(w: World, opt: Options) -> Moving {
+    let lifts = w.route.len() > 0
+    let from: f64 = if lifts { 75.0 } else { 4.0 }
+    let to = w.piste.length - (if lifts { 24.0 } else { 4.0 })
+    Moving { rider: rider_new(opt.board), trip: loop_new(opt.seed), crowd: traffic_new(w, from, to), player: Subject {}, along: Along {}, meetings: [] }
+}
+
+pub fn sim_make(move world: World) -> Sim {
+    let opt = Options {}
+    let now = moving_new(world, opt)
+    Sim { world, opt, now, snow: snow_new(LARGEST_CROWD), tape: Tape { frames: [], keys: [] } }
+}
+
+/// Begin a run with these options.
+pub fn Sim.start(mut m: Sim, mut data: [f32], opt: Options, x: f64, z: f64, yaw: f64, speed: f64) {
+    m.opt = opt
+    m.opt.loops = opt.loops && m.world.route.len() > 0
+    if m.opt.riders > LARGEST_CROWD { m.opt.riders = LARGEST_CROWD }
+    m.now = moving_new(m.world, m.opt)
+    m.now.rider.slope = opt.slope
+    m.now.crowd.slope = opt.slope
+    m.snow.reset(mut data)
+    m.now.rider.place(m.world, x, z, yaw, speed, STRAPPED)
+    if m.opt.loops {
+        if m.opt.top { m.now.trip.drop_in(m.world, mut m.now.rider) }
+        else { m.now.trip.enter_corral(m.world, mut m.now.rider) }
+    }
+    m.now.track(m.world, m.opt.loops)
+    if m.opt.riders > 0 { m.now.crowd.reset(m.world, m.opt.seed.to_i32(), m.opt.riders, m.now.player) }
+    m.tape.frames.clear()
+    m.tape.keys.clear()
+    m.tape.start = 0
+    m.tape.end = 0
+    m.tick = 0
+}
+
+fn Moving.track(mut n: Moving, w: World, loops: bool) {
+    let q = w.piste.nearest(n.rider.x, n.rider.z)
+    n.along = q
+    n.player = Subject {
+        s: q.s, d: q.d, x: n.rider.x, z: n.rider.z,
+        vs: n.rider.vx * q.tx + n.rider.vz * q.tz, vd: -n.rider.vx * q.tz + n.rider.vz * q.tx,
+        on_snow: !loops || n.trip.phase == RIDING,
+    }
+}
+
+pub fn Moving.step(mut n: Moving, w: World, opt: Options, mut field: Snow, mut data: [f32], c: Control) {
+    if opt.loops { n.trip.step(w, mut n.rider, mut field, mut data, c) }
+    else { n.rider.step(w, mut field, mut data, c) }
+    // Only the solver writes the player's own track; otherwise the snow window just keeps up.
+    if opt.loops && n.trip.phase != RIDING && n.trip.phase != UNLOADING { field.follow(mut data, n.rider.x, n.rider.z) }
+    n.track(w, opt.loops)
+    n.meetings.clear()
+    if opt.riders > 0 {
+        n.crowd.step(w, n.player)
+        n.crowd.meet(w, mut n.rider, n.player, mut n.meetings)
+        n.crowd.mark(mut field, mut data)
+    }
+    if opt.loops && n.trip.phase == RIDING && n.rider.fall.kind < 0 && n.along.s > w.piste.length - 38.0 && (n.along.d.abs() < 16.0 || n.rider.speed < 1.0) {
+        n.trip.arrive(w, mut n.rider)
+    }
+}
+
+/// Drop events that nobody will read.
+pub fn Moving.hush(mut n: Moving) {
+    n.rider.events.clear()
+    n.trip.events.clear()
+}
+
+// --- Tape ---
+
+/// Ride one tick with fresh input, and remember it.
+pub fn Sim.step(mut m: Sim, mut data: [f32], c: Control) {
+    if m.tick % KEY_EVERY == 0 { m.keep(data) }
+    m.tape.write(m.tick, c)
+    m.now.step(m.world, m.opt, mut m.snow, mut data, c)
+    m.tick += 1
+}
+
+/// Ride one tick again from the tape. False at its end.
+pub fn Sim.replay(mut m: Sim, mut data: [f32]) -> bool {
+    if m.tick >= m.tape.end || m.tick < m.tape.start { return false }
+    let c = m.tape.read(m.tick)
+    m.now.step(m.world, m.opt, mut m.snow, mut data, c)
+    m.tick += 1
+    true
+}
+
+/// Remember this very moment, so that it can be returned to exactly.
+pub fn Sim.keep(mut m: Sim, data: [f32]) {
+    for i in 0..m.tape.keys.len() { if m.tape.keys[i].tick == m.tick { return } }
+    let state = m.now.clone()
+    state.hush()
+    m.tape.keys.push(Key { tick: m.tick, state, snow: m.snow.save(data) })
+}
+
+/// Go to the newest key at or before `tick`, unless riding on from here is shorter. Returns where that is.
+pub fn Sim.jump(mut m: Sim, mut data: [f32], tick: u64, exact: bool) -> u64 {
+    let best: i64 = -1
+    let at: u64 = 0
+    for i in 0..m.tape.keys.len() {
+        let t = m.tape.keys[i].tick
+        if t <= tick && (best < 0 || t > at) { best = i.to_i64(); at = t }
+    }
+    if best < 0 { return m.tick }
+    if !exact && m.tick <= tick && m.tick >= at { return m.tick }
+    let k = best.to_u64()
+    m.now = m.tape.keys[k].state.clone()
+    m.snow.restore(mut data, m.tape.keys[k].snow)
+    m.tick = at
+    at
+}
+
+/// Forget everything before `tick`.
+pub fn Sim.trim(mut m: Sim, tick: u64) {
+    if tick > m.tape.start { m.tape.start = tick }
+    let i: u64 = 0
+    while i < m.tape.keys.len() {
+        if m.tape.keys[i].tick < m.tape.start {
+            let last = m.tape.keys.len() - 1
+            m.tape.keys.swap(i, last)
+            m.tape.keys.truncate(last)
+        } else { i += 1 }
+    }
+}
+
+fn Tape.write(mut t: Tape, tick: u64, c: Control) {
+    // Riding on after a look back replaces whatever was recorded past this point.
+    let at = (tick % TAPE_FRAMES) * FRAME
+    while t.frames.len() < at + FRAME { t.frames.push(0.0) }
+    let v: [f64; 13] = [
+        c.edge, c.lean, c.fore_aft, c.hip, c.twist, c.knee, c.vertical, c.lead, c.balance, c.bank, c.arms, c.look,
+        (if c.lost { 1.0 } else { 0.0 }) + (if c.ready { 2.0 } else { 0.0 }) + (if c.skip { 4.0 } else { 0.0 }),
+    ]
+    for i in 0u64..FRAME { t.frames[at + i] = v[i] }
+    t.end = tick + 1
+    if t.end > TAPE_FRAMES && t.end - TAPE_FRAMES > t.start { t.start = t.end - TAPE_FRAMES }
+}
+
+fn Tape.read(t: Tape, tick: u64) -> Control { read_control(t.frames.view_of(), (tick % TAPE_FRAMES) * FRAME) }
+
+pub fn read_control(v: [f64], at: u64) -> Control {
+    let flags = v[at + 12].to_u32()
+    Control {
+        edge: v[at], lean: v[at + 1], fore_aft: v[at + 2], hip: v[at + 3], twist: v[at + 4], knee: v[at + 5], vertical: v[at + 6],
+        lead: v[at + 7], balance: v[at + 8], bank: v[at + 9], arms: v[at + 10], look: v[at + 11],
+        lost: flags & 1 != 0, ready: flags & 2 != 0, skip: flags & 4 != 0,
+    }
+}

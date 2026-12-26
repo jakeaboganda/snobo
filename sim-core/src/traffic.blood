@@ -1,0 +1,686 @@
+//! Everyone else on the run, and what happens when they meet the player. Ports of Traffic.ts and
+//! CollisionResolver.ts. Riders live in run coordinates; a list per stretch of the run finds neighbours.
+namespace carve
+
+/// Names for the stretches of the skill scale, and for people who have stopped at the side.
+pub const NOVICE: i32 = 0
+pub const DEVELOPING: i32 = 1
+pub const INTERMEDIATE: i32 = 2
+pub const ADVANCED: i32 = 3
+pub const EXPERT: i32 = 4
+pub const SITTER: i32 = 5
+
+pub const RIDE: i32 = 0
+pub const REST: i32 = 1
+pub const PARKED: i32 = 2
+pub const TUMBLE: i32 = 3
+pub const SIT: i32 = 4
+pub const DUST: i32 = 5
+pub const RISE: i32 = 6
+
+const STREAM_UP: f64 = 150.0
+const STREAM_DOWN: f64 = 260.0
+const LOOK: u64 = 6
+/// Ticks between touches of the snow.
+const FEEL: u64 = 4
+const NOWHERE: f64 = 1000000000.0
+/// Length of one stretch of the neighbour lists, metres.
+const BIN: f64 = 8.0
+
+/// Skill at which each number below applies; in between they are blended.
+const KNOTS: [f64; 6] = [0.0, 0.22, 0.45, 0.7, 0.88, 1.0]
+const SPEEDS: [f64; 6] = [1.9, 3.3, 5.5, 8.5, 11.5, 14.5]
+const BOARD_SWING: [f64; 6] = [1.25, 1.12, 1.05, 1.05, 1.15, 1.25]
+const SKI_SWING: [f64; 6] = [0.6, 0.95, 0.95, 0.88, 0.85, 1.0]
+const RADII: [f64; 6] = [6.0, 6.5, 8.5, 11.0, 12.5, 13.0]
+/// Degrees the tails slide all the time, and more for every m/s^2 being scrubbed off.
+const SLIDES: [f64; 6] = [12.0, 16.0, 5.0, 1.5, 0.0, 0.0]
+const TAILS: [f64; 6] = [9.0, 9.0, 7.0, 4.5, 3.0, 2.0]
+fn by_skill(row: [f64; 6], skill: f64) -> f64 {
+    let k: u64 = 1
+    while k < 5 && KNOTS[k] < skill { k += 1 }
+    row[k - 1] + (row[k] - row[k - 1]) * ((skill - KNOTS[k - 1]) / (KNOTS[k] - KNOTS[k - 1]))
+}
+fn kind_of(skill: f64) -> i32 { if skill < 0.22 { NOVICE } else if skill < 0.45 { DEVELOPING } else if skill < 0.7 { INTERMEDIATE } else if skill < 0.88 { ADVANCED } else { EXPERT } }
+/// Skill of the rider at place `u` (0..1) in the crowd, on a run of this average pitch: steep runs draw better riders.
+fn skill_at(u: f64, pitch: f64) -> f64 {
+    let t = fmin(1.0, fmax(0.0, (pitch - 13.0) / 11.0))
+    pow(u, 1.35 - 0.6 * t * t * (3.0 - 2.0 * t))
+}
+/// Shares of the crowd that sit at the side, and that ski.
+const SITTING: f64 = 0.08
+const SKIERS: f64 = 0.55
+
+@derive(Copy) struct Avoid { on: bool = false, side: f64 = 1.0, t: f64 = 0.0, brake: bool = false }
+@derive(Copy) struct Pass { side: f64 = 0.0, near: f64 = 99.0, close: bool = false, hit: bool = false }
+
+@derive(Copy) pub struct Agent {
+    id: u64, kind: i32, skill: f64 = 0.5, ski: bool, stance: f64 = 1.0, caution: f64 = 0.5, stamina: f64 = 1.0, act: i32 = 0, t: f64 = 0.0, until: f64 = 0.0,
+    s: f64 = 0.0, d: f64 = 0.0, rel: f64 = 0.0, board: f64 = 0.0, speed: f64 = 0.0, lean: f64 = 0.0, side: f64 = 1.0,
+    hold: f64 = 0.0, slip: f64 = 0.0, scrub: f64 = 0.0,
+    target: f64 = 0.0, swing: f64 = 0.0, radius: f64 = 1.0, mass: f64 = 70.0, line: f64 = 0.0, react: f64 = 0.2, seen: f64 = 0.0,
+    avoid: Avoid = Avoid {}, startle: f64 = 0.0, pole: f64 = 0.0, grade: f64 = 0.25,
+    /// Snow under them, the hips over it, the give in the legs, and height off the snow.
+    bump: f64 = 0.0, crud: f64 = 0.0, ice: f64 = 0.0, body: f64 = 0.0, body_vel: f64 = 0.0, dip: f64 = 0.0, lift: f64 = 0.0, lift_vel: f64 = 0.0,
+    x: f64 = 0.0, z: f64 = 0.0, vx: f64 = 0.0, vz: f64 = 0.0, tx: f64 = 0.0, tz: f64 = 1.0, hue: f64 = 0.0,
+    pass: Pass = Pass {}, last: Stroke = Stroke {},
+}
+
+/// What the traffic needs to know about the player.
+@derive(Copy) pub struct Subject { s: f64 = 0.0, d: f64 = 0.0, x: f64 = 0.0, z: f64 = 0.0, vs: f64 = 0.0, vd: f64 = 0.0, on_snow: bool = true }
+
+pub struct Traffic {
+    agents: Vec<Agent>, rng: u32 = 1, tick: u64 = 0, crests: Vec<f64>, from: f64, to: f64,
+    /// Average pitch of the run, degrees, and the condition of the snow today.
+    pitch: f64 = 0.0, slope: i32 = 0,
+    /// Neighbour lists: first rider of each stretch, the next one after each rider, and where each is filed.
+    first: Vec<i32>, next: Vec<i32>, prev: Vec<i32>, bin: Vec<u64>,
+}
+
+pub fn traffic_new(w: World, from: f64, to: f64) -> Traffic {
+    let crests: Vec<f64> = []
+    let last = -NOWHERE
+    let s = from + 60.0
+    while s < to - 60.0 {
+        let mid = height_on(w, s)
+        let above = (height_on(w, s - 30.0) - mid) / 30.0
+        let below = (mid - height_on(w, s + 30.0)) / 30.0
+        if below - above > 0.07 && s - last > 90.0 { crests.push(s); last = s }
+        s += 5.0
+    }
+    let bins = (w.piste.length / BIN).to_u64() + 2
+    let pitch = atan((height_on(w, from) - height_on(w, to)) / hyp(0.000001, to - from)) * 57.29577951308232
+    Traffic { agents: [], crests, from, to, pitch, first: std.Vec.filled<i32>(bins, -1), next: [], prev: [], bin: [] }
+}
+
+fn height_on(w: World, s: f64) -> f64 {
+    let p = w.piste.at(s, 0.0)
+    w.heights.sample(p.x, p.z).h
+}
+
+@overflow(wrap)
+fn Traffic.random(mut f: Traffic) -> f64 {
+    f.rng = f.rng + 0x6d2b79f5u32
+    let r = f.rng
+    let t = (r ^ (r >> 15)) * (1u32 | r)
+    t = (t + (t ^ (t >> 7)) * (61u32 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+fn Traffic.between(mut f: Traffic, a: f64, b: f64) -> f64 { a + (b - a) * f.random() }
+
+// --- Neighbour lists ---
+
+fn Traffic.bin_at(f: Traffic, s: f64) -> u64 {
+    let b = fmax(0.0, s / BIN).to_u64()
+    if b < f.first.len() { b } else { f.first.len() - 1 }
+}
+fn Traffic.link(mut f: Traffic, i: u64) {
+    let b = f.bin_at(f.agents[i].s)
+    let head = f.first[b]
+    f.bin[i] = b
+    f.prev[i] = -1
+    f.next[i] = head
+    if head >= 0 { f.prev[head.to_u64()] = i.to_i32() }
+    f.first[b] = i.to_i32()
+}
+fn Traffic.unlink(mut f: Traffic, i: u64) {
+    let p = f.prev[i]
+    let n = f.next[i]
+    if p >= 0 { f.next[p.to_u64()] = n } else { f.first[f.bin[i]] = n }
+    if n >= 0 { f.prev[n.to_u64()] = p }
+}
+fn Traffic.refile(mut f: Traffic, i: u64) {
+    if f.bin_at(f.agents[i].s) != f.bin[i] { f.unlink(i); f.link(i) }
+}
+/// File everyone again from scratch, after the riders were replaced.
+pub fn Traffic.refile_all(mut f: Traffic) {
+    let n = f.agents.len()
+    for b in 0..f.first.len() { f.first[b] = -1 }
+    f.next = std.Vec.filled<i32>(n, -1)
+    f.prev = std.Vec.filled<i32>(n, -1)
+    f.bin = std.Vec.filled<u64>(n, 0)
+    for i in 0..n { f.link(i) }
+}
+
+// --- Arrivals ---
+
+pub fn Traffic.reset(mut f: Traffic, w: World, seed: i32, count: u64, player: Subject) {
+    f.rng = seed.to_u32()
+    f.tick = 0
+    f.agents.clear()
+    // Pairs at the side of the run first, then everyone else spread evenly over the skill scale.
+    let sitting = 2 * (((SITTING * count.to_f64()) / 2.0 + 0.5).floor()).to_u64()
+    let riding = count - sitting
+    for id in 0..count {
+        let u: f64 = if id < sitting { 0.1 + 0.5 * f.random() } else { ((id - sitting).to_f64() + f.random()) / riding.to_f64() }
+        let skill = skill_at(u, f.pitch)
+        let a = Agent { id, kind: if id < sitting { SITTER } else { kind_of(skill) }, skill, ski: f.random() < SKIERS }
+        a.stance = if f.random() < 0.3 { -1.0 } else { 1.0 }
+        a.caution = f.random()
+        a.stamina = f.between(0.3, 1.0)
+        a.mass = f.between(52.0, 88.0)
+        a.react = 0.2 + 0.15 * f.random()
+        f.agents.push(a)
+        f.spawn(w, id, player, true)
+    }
+    f.refile_all()
+}
+
+/// Bring a rider into the streaming window, out of the player's way.
+fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, initial: bool) {
+    let a = f.agents[i]
+    a.target = by_skill(SPEEDS, a.skill) * f.between(0.92, 1.08)
+    a.swing = by_skill(if a.ski { SKI_SWING } else { BOARD_SWING }, a.skill) * f.between(0.92, 1.05)
+    a.radius = by_skill(RADII, a.skill) * f.between(0.88, 1.12)
+    a.line = f.between(-1.0, 1.0)
+    a.hue = f.random()
+    a.act = RIDE
+    a.t = 0.0
+    a.until = 0.0
+    a.hold = 0.0
+    a.seen = 0.0
+    a.lean = 0.0
+    a.scrub = 0.0
+    a.slip = 0.0
+    a.startle = 0.0
+    a.pole = 0.0
+    a.bump = 0.0
+    a.crud = 0.0
+    a.ice = 0.0
+    a.body = 0.0
+    a.body_vel = 0.0
+    a.dip = 0.0
+    a.lift = 0.0
+    a.lift_vel = 0.0
+    a.avoid = Avoid {}
+    a.last = Stroke {}
+    a.pass = Pass {}
+    a.side = if f.random() < 0.5 { -1.0 } else { 1.0 }
+    let lo = fmax(f.from, player.s - STREAM_UP)
+    let hi = fmin(f.to - 25.0, player.s + STREAM_DOWN)
+    // Fast riders mostly come from behind; everyone slower waits further down.
+    let behind: f64 = if a.skill > 0.8 { 0.6 } else { 0.12 }
+    let odd = a.id % 2 == 1
+    for tries in 0u64..12 {
+        let s: f64 = 0.0
+        if initial { s = lo + f.random() * (hi - lo) }
+        else if f.random() < behind { s = player.s - 85.0 - f.random() * 60.0 }
+        else { s = player.s + 130.0 + f.random() * 125.0 }
+        if s < f.from || s > hi { s = if s < f.from { player.s + 130.0 + f.random() * 125.0 } else { player.s - 85.0 - f.random() * 60.0 } }
+        s = clamp(s, fmax(f.from, lo), fmax(f.from + 1.0, hi))
+        let d = (f.random() * 2.0 - 1.0) * (w.piste.width_at(s) - 4.0)
+        if a.kind == SITTER {
+            let paired = odd && a.id > 0 && f.agents[a.id - 1].kind == SITTER && (f.agents[a.id - 1].s - player.s).abs() > 20.0
+            let hidden: u64 = 0
+            for k in 0..f.crests.len() { if f.crests[k] + 10.0 > lo && f.crests[k] + 10.0 < hi { hidden += 1 } }
+            if paired {
+                let mate = f.agents[a.id - 1]
+                s = mate.s + 0.7 * f.random()
+                d = mate.d + (if mate.d > 0.0 { -1.5 } else { 1.5 })
+            } else {
+                // A third of the groups stop where they cannot be seen from above.
+                let blind = false
+                if hidden > 0 { blind = f.random() < 0.34 }
+                if blind {
+                    let pick = (f.random() * hidden.to_f64()).to_u64()
+                    let seen: u64 = 0
+                    for k in 0..f.crests.len() {
+                        if f.crests[k] + 10.0 > lo && f.crests[k] + 10.0 < hi {
+                            if seen == pick { s = f.crests[k] + 7.0 }
+                            seen += 1
+                        }
+                    }
+                    s += 5.0 * f.random()
+                    d *= 0.7
+                } else { d = (if d < 0.0 { -1.0 } else { 1.0 }) * (w.piste.width_at(s) - 1.8 - f.random()) }
+            }
+        }
+        let berth: f64 = if a.kind == SITTER { 1.0 } else { 4.0 }
+        let crowded = false
+        for k in 0..f.agents.len() {
+            if k != i && (f.agents[k].s - s).abs() < 5.0 && (f.agents[k].d - d).abs() < berth { crowded = true; break }
+        }
+        if tries < 11 && (crowded || (s - player.s).abs() < (if initial { 28.0 } else { 70.0 })) { continue }
+        a.s = s
+        a.d = d
+        break
+    }
+    a.speed = a.target
+    a.rel = 0.0
+    if a.kind == SITTER {
+        a.act = PARKED
+        a.speed = 0.0
+        a.board = (a.side * PI) / 2.0
+        a.until = NOWHERE
+    }
+    if leafing(a) {
+        a.rel = a.side * a.swing
+        a.board = PI / 2.0
+        a.until = 3.0 + 4.0 * f.random()
+        a.t = f.random() * 2.0
+    }
+    locate(w, mut a)
+    f.agents[i] = a
+}
+
+/// First days on a snowboard are spent on the heel edge.
+fn leafing(a: Agent) -> bool { a.kind == NOVICE && !a.ski }
+
+fn locate(w: World, mut a: Agent) {
+    let p = w.piste.at(a.s, a.d)
+    a.x = p.x
+    a.z = p.z
+    a.tx = p.tx
+    a.tz = p.tz
+    let c = cos(a.rel) * a.speed
+    let n = sin(a.rel) * a.speed
+    a.vx = p.tx * c - p.tz * n
+    a.vz = p.tz * c + p.tx * n
+}
+
+// --- Riding ---
+
+pub fn Traffic.step(mut f: Traffic, w: World, player: Subject) {
+    f.tick += 1
+    let ease_lean = follow(0.22)
+    let fade_lean = exp(-DT / 0.3)
+    let fade_idle = exp(-DT / 0.25)
+    for i in 0..f.agents.len() {
+        let ds = f.agents[i].s - player.s
+        // Riders waiting at the bottom stay until the player has gone back up.
+        if ds > STREAM_DOWN + 15.0 || ds < -STREAM_UP - 15.0 || (f.agents[i].s > f.to - 1.0 && f.agents[i].act != REST) {
+            f.spawn(w, i, player, false)
+            f.refile(i)
+        }
+        let a = f.agents[i]
+        if (f.tick + a.id) % LOOK == 0 { f.glance(w, mut a, player) }
+        if (f.tick + a.id) % 8 == 0 {
+            let m = w.heights.sample(a.x, a.z)
+            let slope = -(m.hx * a.tx + m.hz * a.tz)
+            a.grade = slope / hyp(1.0, slope)
+        }
+        if (f.tick + a.id) % FEEL == 0 { f.feel(w, mut a) }
+        spring(mut a)
+        a.t += DT
+        a.startle = fmax(0.0, a.startle - DT)
+        a.pole = fmax(0.0, a.pole - DT * 3.2)
+        if a.act == RIDE {
+            if leafing(a) { f.leaf(w, mut a) } else { f.turns(w, mut a, ease_lean, fade_lean) }
+        } else { f.idle(mut a, fade_idle) }
+        let k = curvature(w.piste, a.s)
+        a.s = clamp(a.s + (cos(a.rel) * a.speed * DT) / fmax(0.4, 1.0 - k * a.d), f.from, f.to)
+        let edge = w.piste.width_at(a.s) - 0.8
+        a.d = clamp(a.d + sin(a.rel) * a.speed * DT, -edge, edge)
+        locate(w, mut a)
+        f.agents[i] = a
+        f.refile(i)
+    }
+}
+
+/// What the snow does to a rider: piles and ice, bumps under the legs, jumps, and now and then a fall.
+fn Traffic.feel(mut f: Traffic, w: World, mut a: Agent) {
+    if a.act == PARKED { return }
+    let dt = DT * FEEL.to_f64()
+    let m = w.relief_on(f.slope, a.x, a.z, a.s, a.d)
+    let drop = a.bump - m.h
+    a.bump = m.h
+    a.crud = m.crud
+    a.ice = m.ice
+    if a.act != RIDE { return }
+    let green = 1.0 - a.skill
+    a.stamina = fmax(0.0, a.stamina - dt * (0.004 + 0.008 * green))
+    if a.lift == 0.0 {
+        // Good riders pop off the backs of bumps; stiff legs are simply thrown.
+        let crest = a.skill > 0.7 && drop > 0.04 && a.speed > 6.0
+        let pop = false
+        if crest { pop = f.random() < 0.3 }
+        if pop { a.lift_vel = 1.0 + 1.4 * f.random() }
+        else if a.skill < 0.45 && drop > 0.07 && a.speed > 3.5 { a.lift_vel = 0.5 + 2.0 * drop }
+    }
+    // About one fall in a minute or two of rough snow for a beginner, hardly ever for an expert.
+    let risk = dt * green * green * (0.004 + 0.08 * (a.crud * 0.5 + a.ice * 0.9) * fmin(2.0, a.speed / 5.0))
+    if f.random() < risk { tip(mut a) }
+}
+
+/// The legs: a spring between the hips and the snow, soft for good riders.
+fn spring(mut a: Agent) {
+    let k = 190.0 - 150.0 * a.skill
+    a.body_vel += (k * (a.bump - a.body) - 1.5 * k.sqrt() * a.body_vel) * DT
+    a.body += a.body_vel * DT
+    a.dip += (clamp(a.bump - a.body, -0.3, 0.3) - a.dip) * fmin(1.0, DT / 0.05)
+    if a.lift > 0.0 || a.lift_vel > 0.0 {
+        a.lift_vel -= 9.81 * DT
+        a.lift = fmax(0.0, a.lift + a.lift_vel * DT)
+        if a.lift == 0.0 { a.lift_vel = 0.0 }
+    }
+}
+
+/// Go down.
+fn tip(mut a: Agent) {
+    become(mut a, TUMBLE, 0.0)
+    a.last = Stroke {}
+    a.avoid = Avoid {}
+    a.stamina = fmax(0.0, a.stamina - 0.15)
+}
+
+/// Positive when the run bends right.
+fn curvature(p: Piste, s: f64) -> f64 {
+    let i = clamp((s / 2.0).floor(), 1.0, p.count.to_f64() - 2.0).to_u64()
+    (p.tx[i - 1] * p.tz[i + 1] - p.tz[i - 1] * p.tx[i + 1]) / 4.0
+}
+
+/// Gravity down the line of travel, less snow and air drag.
+fn accelerate(mut a: Agent, brake: f64) {
+    let pull = G * a.grade * cos(a.rel) - 0.35 - 0.0048 * a.speed * a.speed - 0.5 * a.crud
+    // Rough snow slows the careful and the unsure.
+    let goal = a.target * (1.0 - (0.35 * a.crud + 0.4 * a.ice) * (0.3 + 0.7 * a.caution) * (1.0 - 0.6 * a.skill))
+    let over = fmax(0.0, a.speed - goal)
+    let scrub = fmin(7.5, over * (1.4 + 1.5 * (1.0 - a.skill) * (1.0 - a.skill)) + brake)
+    a.scrub += (scrub - a.scrub) * fmin(1.0, DT / 0.15)
+    a.speed = fmax(0.0, a.speed + (pull - a.scrub) * DT)
+    // Nobody stands still on the flat by accident: they push along.
+    if a.speed < 2.0 && a.act == RIDE && brake == 0.0 { a.speed = fmin(2.0, a.speed + 1.4 * DT) }
+}
+
+/// Linked turns: skill sets the speed, the radius, how far they come across and how much the tails slide.
+fn Traffic.turns(mut f: Traffic, w: World, mut a: Agent, ease_lean: f64, fade_lean: f64) {
+    let width = w.piste.width_at(a.s) - 2.2
+    a.hold += DT
+    // Leaving through the bottom: straighten out and stop at the side.
+    let last = f.to - a.s
+    if last < 28.0 {
+        let which: f64 = if a.id % 2 == 1 { 1.0 } else { -1.0 }
+        let berth = which * fmin(width, 4.0 + (a.id % 5).to_f64() * 0.8)
+        a.rel += (clamp((berth - a.d) * 0.12, -0.7, 0.7) - a.rel) * fmin(1.0, DT * 2.0)
+        a.target = fmax(0.0, last - 3.0 - (a.id % 7).to_f64() * 2.0) * 0.35
+        accelerate(mut a, 0.0)
+        a.board = a.rel
+        a.lean *= fade_lean
+        if a.target < 0.4 {
+            a.act = REST
+            a.t = 0.0
+            a.until = NOWHERE
+            a.speed = 0.0
+        }
+        return
+    }
+    let swing = a.swing
+    let hurry: f64 = 1.0
+    if a.avoid.on {
+        a.avoid.t -= DT
+        a.side = a.avoid.side
+        hurry = if a.avoid.brake { 2.1 } else { 1.5 }
+        swing = fmin(swing, 0.95)
+        if a.avoid.t <= 0.0 { a.avoid = Avoid {} }
+    }
+    // Out of breath: stop on the feet for a moment, between turns.
+    if a.stamina < 0.15 && !a.avoid.on && a.hold > 0.6 { become(mut a, REST, 4.0 + 6.0 * f.random()); return }
+    // Come round further on the side of the run they like.
+    if !a.avoid.on { swing *= 1.0 + 0.2 * a.line * a.side }
+    // Never aim off the groomed snow.
+    let soon = a.d + sin(a.rel) * a.speed * 0.9
+    if soon.abs() > width && sgn(soon) == a.side && a.side * a.rel > -0.2 { f.change(mut a) }
+    if a.act != RIDE { return }
+    let rate = (fmax(2.5, a.speed) / a.radius) * hurry
+    if a.rel * a.side < swing { a.rel += a.side * fmin(2.4, rate) * DT }
+    else if a.hold > 0.6 && !a.avoid.on { f.change(mut a) }
+    if a.act != RIDE { return }
+    let want = a.side * fmin(1.05, atan((a.speed * a.speed) / (a.radius * 9.81))) * (if a.rel * a.side < swing { 1.0 } else { 0.4 })
+    a.lean += (want - a.lean) * ease_lean
+    accelerate(mut a, if a.avoid.on && a.avoid.brake { 6.5 } else { 0.0 })
+    // Scrubbing speed swings the tails out.
+    let skid = clamp(by_skill(SLIDES, a.skill) + a.scrub * by_skill(TAILS, a.skill), 0.0, 40.0)
+    a.slip += (skid - a.slip) * fmin(1.0, DT / 0.12)
+    a.board = a.rel + a.side * a.slip * 0.0175
+}
+
+fn Traffic.change(mut f: Traffic, mut a: Agent) {
+    a.side = -a.side
+    a.hold = 0.0
+    if a.ski && a.skill > 0.4 { a.pole = 1.0 }
+    // The moment between two edges is where the unsure catch one.
+    if !a.ski && a.skill < 0.5 { if f.random() < 0.03 * (1.0 - a.skill) * (0.3 + a.crud + a.ice) { tip(mut a) } }
+}
+
+/// Falling leaf: the board stays across the hill and slides one way, then the other, with stops between.
+fn Traffic.leaf(mut f: Traffic, w: World, mut a: Agent) {
+    let width = w.piste.width_at(a.s) - 2.5
+    let out = a.d.abs() > width && sgn(a.d) == a.side
+    let avoid = a.avoid
+    if avoid.on {
+        a.avoid.t -= DT
+        if a.avoid.t <= 0.0 { a.avoid = Avoid {} }
+    }
+    let turn = out || (avoid.on && avoid.side != a.side)
+    // Each change of direction starts by coming almost to a stop.
+    let slow: f64 = if a.t > a.until || turn { 0.25 } else { 1.0 }
+    let goal = a.side * a.swing
+    a.rel += (goal - a.rel) * fmin(1.0, DT / 0.5)
+    a.speed += clamp(a.target * slow - a.speed, -2.2 * DT, 1.1 * DT)
+    if f.to - a.s < 12.0 {
+        a.act = REST
+        a.t = 0.0
+        a.until = NOWHERE
+        return
+    }
+    if slow < 1.0 && a.speed < 0.9 {
+        a.side = if turn { -sgn(if a.d != 0.0 { a.d } else { a.side }) } else { -a.side }
+        a.t = 0.0
+        a.until = 3.0 + 4.0 * f.random()
+        if f.random() < 0.35 {
+            a.act = REST
+            a.until = 1.0 + 3.5 * f.random()
+        }
+    }
+    a.board += (PI / 2.0 - 0.28 * a.side - a.board) * fmin(1.0, DT / 0.4)
+    a.lean += (-0.2 * cos(a.board - PI / 2.0) - a.lean) * fmin(1.0, DT / 0.3)
+    a.slip = 38.0
+    a.scrub = 2.0 + a.speed * 0.6
+}
+
+/// Not riding: standing about, sitting at the edge, or working through a fall.
+fn Traffic.idle(mut f: Traffic, mut a: Agent, fade: f64) {
+    a.scrub = 0.0
+    a.lean *= fade
+    if a.act == TUMBLE {
+        // Sliding on clothes: friction always beats the slope in the end.
+        a.speed = fmax(0.0, a.speed - 9.81 * fmax(0.12, 0.5 - a.grade * cos(a.rel)) * DT)
+        if a.speed < 0.2 && a.t > 0.9 { become(mut a, SIT, 1.4 + (1.0 + 2.5 * (1.0 - a.skill)) * f.random()) }
+        return
+    }
+    a.speed = fmax(0.0, a.speed - 4.0 * DT)
+    if a.t < a.until { return }
+    if a.act == SIT { become(mut a, RISE, 1.1) }
+    else if a.act == RISE { become(mut a, DUST, 1.6) }
+    else if a.kind == SITTER { become(mut a, PARKED, NOWHERE) }
+    else {
+        become(mut a, RIDE, 3.0 + 4.0 * f.random())
+        a.hold = 0.0
+        if a.stamina < 0.3 { a.stamina = 0.6 + 0.4 * f.random() }
+        if !leafing(a) { a.rel = 0.0 }
+    }
+}
+
+fn become(mut a: Agent, act: i32, until: f64) {
+    a.act = act
+    a.t = 0.0
+    a.until = until
+}
+
+/// The most pressing person in view so far.
+@derive(Copy) struct Sight { worst: f64 = INF, away: f64 = 0.0, who: u64 = 0 }
+
+const CONE: f64 = 0.6156614753256583
+const NEAR_CONE: f64 = 0.17364817766693041
+
+@inline fn consider(mut v: Sight, a: Agent, vs: f64, vd: f64, reach: f64, s: f64, d: f64, os: f64, od: f64, berth: f64, who: u64) {
+    let ds = s - a.s
+    let dd = d - a.d
+    if ds < 0.4 { return }
+    let dist = hyp(ds, dd)
+    if dist > reach || ds / dist < (if dist < 11.0 { NEAR_CONE } else { CONE }) { return }
+    let closing = vs - os
+    let t: f64 = if closing > 0.3 { ds / closing } else { 9.0 }
+    // Where they will be beside each other: this turn will not last, so only trust it so far.
+    let gap = dd + (od - vd) * fmin(t, 1.1)
+    if t > berth || (gap.abs() > berth && dd.abs() > berth) { return }
+    // The lists are not in order of number, so a tie goes to the lowest, as it would counting through everyone.
+    if t < v.worst || (t == v.worst && who < v.who) { v = Sight { worst: t, away: if gap >= 0.0 { -1.0 } else { 1.0 }, who } }
+}
+
+/// Right of way: the rider above gives way. Each looks down the hill inside a cone, takes a moment to
+/// react, then turns away early or brakes. Nobody looks behind them.
+fn Traffic.glance(f: Traffic, w: World, mut a: Agent, player: Subject) {
+    if a.act != RIDE { a.seen = 0.0; return }
+    let vs = cos(a.rel) * a.speed
+    let vd = sin(a.rel) * a.speed
+    let reach = 7.0 + a.speed * 2.3
+    let v = Sight {}
+    let last = f.bin_at(a.s + reach)
+    for b in f.bin_at(a.s)..last + 1 {
+        let k = f.first[b]
+        while k >= 0 {
+            let i = k.to_u64()
+            if i != a.id {
+                let o = f.agents[i]
+                if o.s - a.s >= 0.4 && o.s - a.s <= reach { consider(mut v, a, vs, vd, reach, o.s, o.d, cos(o.rel) * o.speed, sin(o.rel) * o.speed, 2.8, i) }
+            }
+            k = f.next[i]
+        }
+    }
+    // The player turns harder and less predictably than the crowd, so they get more room.
+    if player.on_snow { consider(mut v, a, vs, vd, reach, player.s, player.d, player.vs, player.vd, 4.2, f.agents.len()) }
+    if v.worst == INF { a.seen = 0.0; return }
+    // The clock starts at first sight.
+    a.seen = if a.seen != 0.0 { a.seen + DT * LOOK.to_f64() } else { 0.000001 }
+    if a.seen < a.react { return }
+    let away = v.away
+    let room = w.piste.width_at(a.s) - 3.0
+    if a.d.abs() > room && sgn(a.d) == away { away = -away }
+    a.avoid = Avoid { on: true, side: away, t: 0.7, brake: v.worst < 1.9 }
+}
+
+/// Change a rider's velocity in world axes.
+fn Traffic.shove(mut f: Traffic, w: World, i: u64, dvx: f64, dvz: f64, down: bool) {
+    let a = f.agents[i]
+    let vx = a.vx + dvx
+    let vz = a.vz + dvz
+    a.speed = fmin(16.0, hyp(vx, vz))
+    if a.speed > 0.05 { a.rel = atan2(-vx * a.tz + vz * a.tx, vx * a.tx + vz * a.tz) }
+    if down && a.act != TUMBLE { tip(mut a) } else { a.startle = 1.1 }
+    locate(w, mut a)
+    f.agents[i] = a
+}
+
+/// Cut everyone's tracks into the snow around the player.
+pub fn Traffic.mark(mut f: Traffic, mut field: Snow, mut data: [f32]) {
+    for i in 0..f.agents.len() {
+        let a = f.agents[i]
+        if a.act == PARKED || a.act == REST || a.speed < 0.3 || a.lift > 0.03 || !field.near(a.x, a.z) {
+            f.agents[i].last = Stroke {}
+            continue
+        }
+        let falling = a.act == TUMBLE
+        let heading: f64 = if falling { a.rel + PI / 2.0 } else { a.board }
+        let c = cos(heading)
+        let n = sin(heading)
+        let half: f64 = if falling { 0.45 } else if a.ski { 0.8 } else { 0.58 }
+        let ax = (a.tx * c - a.tz * n) * half
+        let az = (a.tz * c + a.tx * n) * half
+        let skid: f64 = if falling { 1.0 } else { clamp((a.slip - 6.0) / 14.0, 0.0, 1.0) }
+        // Stand on the working edge, a little inside the body.
+        let off: f64 = if a.ski { 0.0 } else { clamp(a.lean * 2.0, -1.0, 1.0) * 0.12 }
+        let to = Stroke { x: a.x + (-az / half) * off, z: a.z + (ax / half) * off, ax, az, set: true }
+        field.trace(mut data, i + 1, a.last, to, skid, if a.ski { 0.17 } else { 0.0 }, if a.lean.abs() > 0.12 { 1.0 } else { 0.3 }, if a.lean.abs() > 0.2 { (if a.lean > 0.0 { -1.0 } else { 1.0 }) * (if a.ski { 0.27 } else { 0.1 }) } else { 0.0 })
+        f.agents[i].last = to
+    }
+}
+
+// --- Meetings with the player ---
+
+pub const CLOSE: i32 = 0
+pub const PASSED: i32 = 1
+pub const BUMP: i32 = 2
+pub const CRASH: i32 = 3
+
+@derive(Copy) pub struct Meeting { type: i32, agent: u64, x: f64, z: f64, speed: f64 = 0.0, cause: i32 = -1, outcome: i32 = 0 }
+
+const PLAYER_MASS: f64 = 75.0
+const HARD_IMPACT: f64 = 4.5
+const CONTACT: f64 = 0.8
+const CLOSE_CALL: f64 = 1.2
+const RESTITUTION: f64 = 0.2
+
+/// Find every meeting between the player and the traffic this tick and work out what it does to both.
+pub fn Traffic.meet(mut f: Traffic, w: World, mut p: Rider, player: Subject, mut out: Vec<Meeting>) {
+    if !player.on_snow { return }
+    for i in 0..f.agents.len() {
+        let a = f.agents[i]
+        let dist = hyp(a.x - p.x, a.z - p.z)
+        let ahead = sgn(a.s - player.s)
+        if dist > 14.0 {
+            f.agents[i].pass = Pass { side: ahead }
+            continue
+        }
+        let pass = a.pass
+        pass.near = fmin(pass.near, dist)
+        let rel = hyp(p.vx - a.vx, p.vz - a.vz)
+        if dist < CONTACT && !pass.hit {
+            pass.hit = true
+            f.agents[i].pass = pass
+            f.collide(w, mut p, i, player, ahead, mut out)
+            continue
+        }
+        let down = p.fall.kind >= 0
+        // Coming apart again after getting within arm's reach at speed.
+        if !pass.close && !pass.hit && !down && pass.near < CLOSE_CALL && dist > pass.near + 0.12 && rel > 2.5 && p.speed > 5.0 {
+            pass.close = true
+            f.agents[i].startle = 1.1
+            if a.act == RIDE { f.agents[i].avoid = Avoid { on: true, side: if a.d >= player.d { 1.0 } else { -1.0 }, t: 0.6, brake: false } }
+            out.push(Meeting { type: CLOSE, agent: a.id, x: a.x, z: a.z })
+        }
+        if pass.side == 1.0 && ahead < 0.0 && a.s < player.s - 1.5 {
+            pass.side = -1.0
+            if !pass.hit && !pass.close && !down && a.act != TUMBLE { out.push(Meeting { type: PASSED, agent: a.id, x: a.x, z: a.z }) }
+        } else if pass.side == 0.0 { pass.side = ahead }
+        f.agents[i].pass = pass
+    }
+}
+
+fn Traffic.collide(mut f: Traffic, w: World, mut p: Rider, i: u64, player: Subject, ahead: f64, mut out: Vec<Meeting>) {
+    let a = f.agents[i]
+    // Momentum exchange between two bodies in the horizontal plane.
+    let nx = a.x - p.x
+    let nz = a.z - p.z
+    let l = hyp(nx, nz)
+    let rx = p.vx - a.vx
+    let rz = p.vz - a.vz
+    let speed = hyp(rx, rz)
+    if l > 0.0001 { nx = nx / l; nz = nz / l }
+    else { nx = if speed > 0.0 { rx / speed } else { 1.0 }; nz = if speed > 0.0 { rz / speed } else { 0.0 } }
+    let closing = fmax(0.0, rx * nx + rz * nz)
+    let reduced = 1.0 / (1.0 / PLAYER_MASS + 1.0 / a.mass)
+    // Mostly along the line between them, with some drag as jackets and boards rub past.
+    let j = (1.0 + RESTITUTION) * closing * reduced
+    let rub = 0.18 * reduced
+    let px = j * nx + rub * (rx - closing * nx)
+    let pz = j * nz + rub * (rz - closing * nz)
+    let hard = speed >= HARD_IMPACT
+
+    // Whoever was uphill had the view, and the duty to use it.
+    let struck = ahead < 0.0 && cos(a.rel) * a.speed > player.vs
+    let fault = if a.act == PARKED { SITTER_HIT } else if struck { STRUCK } else { UPHILL }
+    let cause = if hard || fault == SITTER_HIT { fault } else { BUMPED }
+    let outcome = FELL
+    let mx = (p.x + a.x) / 2.0
+    let mz = (p.z + a.z) / 2.0
+    if p.fall.kind < 0 {
+        if hard { p.crash(p.vx - px / PLAYER_MASS, p.vz - pz / PLAYER_MASS, cause) }
+        else { outcome = p.bump(-px / PLAYER_MASS, -pz / PLAYER_MASS, cause) }
+    }
+    // Sitting riders are already down; the rest topple when hit hard, or when they were barely standing.
+    let down = a.act != PARKED && a.act != SIT && (hard || (a.skill < 0.35 && speed > 2.4))
+    if a.act == PARKED && !hard { f.agents[i].startle = 1.5 }
+    else { f.shove(w, i, px / a.mass, pz / a.mass, down || (hard && a.act == PARKED)) }
+    out.push(Meeting { type: if hard { CRASH } else { BUMP }, agent: a.id, x: mx, z: mz, speed, cause, outcome })
+}

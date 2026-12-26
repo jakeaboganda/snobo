@@ -1,14 +1,18 @@
+import { atan, atan2, cos, exp, hyp, sin } from '../math/exact.ts';
 import type { SnowField } from '../snow/SnowField.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
 import type { PisteQuery, PisteSpline } from '../terrain/PisteSpline.ts';
-import { ARCHETYPES, type Agent, type RiderKind } from './riders.ts';
+import { noRelief, type Relief } from '../terrain/micro.ts';
+import { meanPitch, strike } from './pose.ts';
+import { BY_SKILL, bySkill, kindOf, noPose, SITTING, skillAt, SKIERS, type Agent } from './riders.ts';
 
 /** Riders are kept within this stretch of the run around the player, metres up and down it. */
 export const STREAM = { up: 150, down: 260 };
 const LOOK = 6; // ticks between glances
-const CONE = Math.cos((52 * Math.PI) / 180);
+const FEEL = 4; // ticks between touches of the snow
+const CONE = cos((52 * Math.PI) / 180);
 /** Close by, the corner of the eye counts too. */
-const NEAR_CONE = Math.cos((80 * Math.PI) / 180);
+const NEAR_CONE = cos((80 * Math.PI) / 180);
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 
 /** What the traffic needs to know about the player. */
@@ -20,6 +24,8 @@ interface Hill {
   from: number;
   to: number;
   sample(x: number, z: number, out: SurfaceSample): SurfaceSample;
+  /** Bumps, piles and ice on top of it. */
+  relief(x: number, z: number, s: number, d: number, out: Relief): Relief;
 }
 
 /**
@@ -33,6 +39,9 @@ export class Traffic {
   private rng = 1;
   private tick = 0;
   private readonly tmp: SurfaceSample = { h: 0, hx: 0, hz: 0 };
+  private readonly under = noRelief();
+  /** Average pitch of the run, degrees. */
+  readonly pitch: number;
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
   /** Places where the hill drops away and hides what sits below. */
   readonly crests: number[] = [];
@@ -40,6 +49,7 @@ export class Traffic {
   constructor(private readonly hill: Hill, private readonly count = Traffic.sizeFor(hill.spline.halfWidth)) {
     const { spline, from, to } = hill;
     const h = (s: number) => { const p = spline.at(s); return hill.sample(p.x, p.z, this.tmp).h; };
+    this.pitch = meanPitch(h(from) - h(to), to - from);
     let last = -1e9;
     for (let s = from + 60; s < to - 60; s += 5) {
       const above = (h(s - 30) - h(s)) / 30;
@@ -57,44 +67,41 @@ export class Traffic {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
-  private between([a, b]: [number, number]): number { return a + (b - a) * this.random(); }
+  private between(a: number, b: number): number { return a + (b - a) * this.random(); }
 
   reset(seed: number, player: Subject): void {
     this.rng = seed | 0;
     this.tick = 0;
     this.agents.length = 0;
-    const kinds: RiderKind[] = [];
-    // Largest-remainder split, so the mix is the same for every crowd size.
-    const parts = (Object.keys(ARCHETYPES) as RiderKind[]).map((k) => ({ k, want: ARCHETYPES[k].share * this.count }));
-    for (const p of parts) for (let i = 0; i < Math.floor(p.want); i++) kinds.push(p.k);
-    for (const p of parts.sort((a, b) => (b.want % 1) - (a.want % 1))) if (kinds.length < this.count) kinds.push(p.k);
-    kinds.forEach((kind, id) => {
-      const a = this.make(id, kind);
+    // Pairs at the side of the run first, then everyone else spread evenly over the skill scale.
+    const sitting = 2 * Math.floor((SITTING * this.count) / 2 + 0.5);
+    const riding = this.count - sitting;
+    for (let id = 0; id < this.count; id++) {
+      const u = id < sitting ? 0.1 + 0.5 * this.random() : (id - sitting + this.random()) / riding;
+      const skill = skillAt(u, this.pitch);
+      const a: Agent = {
+        id, kind: id < sitting ? 'sitter' : kindOf(skill), skill, ski: this.random() < SKIERS, stance: this.random() < 0.3 ? -1 : 1, caution: this.random(), stamina: this.between(0.3, 1),
+        act: 'ride', t: 0, until: 0, s: 0, d: 0, rel: 0, board: 0, speed: 0, lean: 0, side: 1, hold: 0, slip: 0, scrub: 0,
+        target: 0, swing: 0, radius: 1, mass: this.between(52, 88), line: 0, react: 0.2 + 0.15 * this.random(), seen: 0, avoid: null, startle: 0, pole: 0, grade: 0.25,
+        bump: 0, crud: 0, ice: 0, body: 0, bodyVel: 0, dip: 0, lift: 0, liftVel: 0,
+        x: 0, z: 0, vx: 0, vz: 0, tx: 0, tz: 1, hue: 0, pose: noPose(), pass: { side: 0, near: 99, close: false, hit: false }, last: null,
+      };
       this.agents.push(a);
       this.spawn(a, player, true);
-    });
-  }
-
-  private make(id: number, kind: RiderKind): Agent {
-    const t = ARCHETYPES[kind];
-    return {
-      id, kind, ski: t.ski, act: 'ride', t: 0, until: 0, s: 0, d: 0, rel: 0, board: 0, speed: 0, lean: 0, side: 1, hold: 0, slip: 0, scrub: 0,
-      target: this.between(t.speed), swing: this.between(t.swing), radius: this.between(t.radius), mass: this.between(t.mass),
-      react: 0.2 + 0.15 * this.random(), seen: 0, avoid: null, startle: 0, pole: 0, grade: 0.25,
-      x: 0, z: 0, vx: 0, vz: 0, tx: 0, tz: 1, hue: this.random(), pass: { side: 0, near: 99, close: false, hit: false }, last: null,
-    };
+    }
   }
 
   /** Bring a rider into the streaming window, out of the player's way. */
   private spawn(a: Agent, player: Subject, initial = false): void {
     const { spline, from, to } = this.hill;
-    const type = ARCHETYPES[a.kind];
-    a.target = this.between(type.speed);
-    a.swing = this.between(type.swing);
-    a.radius = this.between(type.radius);
+    a.target = bySkill(BY_SKILL.speed, a.skill) * this.between(0.92, 1.08);
+    a.swing = bySkill(a.ski ? BY_SKILL.skiSwing : BY_SKILL.boardSwing, a.skill) * this.between(0.92, 1.05);
+    a.radius = bySkill(BY_SKILL.radius, a.skill) * this.between(0.88, 1.12);
+    a.line = this.between(-1, 1);
     a.hue = this.random();
     a.act = 'ride';
     a.t = a.until = a.hold = a.seen = a.lean = a.scrub = a.slip = a.startle = a.pole = 0;
+    a.bump = a.crud = a.ice = a.body = a.bodyVel = a.dip = a.lift = a.liftVel = 0;
     a.avoid = a.last = null;
     a.pass = { side: 0, near: 99, close: false, hit: false };
     a.side = this.random() < 0.5 ? -1 : 1;
@@ -102,7 +109,7 @@ export class Traffic {
     const hi = Math.min(to - 25, player.s + STREAM.down);
     for (let tries = 0; tries < 12; tries++) {
       // Fast riders mostly come from behind; everyone slower waits further down.
-      const behind = a.kind === 'carver' ? 0.6 : 0.12;
+      const behind = a.skill > 0.8 ? 0.6 : 0.12;
       let s = initial ? lo + this.random() * (hi - lo)
         : this.random() < behind ? player.s - 85 - this.random() * 60 : player.s + 130 + this.random() * 125;
       if (s < from || s > hi) s = s < from ? player.s + 130 + this.random() * 125 : player.s - 85 - this.random() * 60;
@@ -125,15 +132,18 @@ export class Traffic {
     a.speed = a.target;
     a.rel = 0;
     if (a.kind === 'sitter') { a.act = 'parked'; a.speed = 0; a.board = (a.side * Math.PI) / 2; a.until = 1e9; }
-    if (a.kind === 'beginner') { a.rel = a.side * a.swing; a.board = Math.PI / 2; a.until = 3 + 4 * this.random(); a.t = this.random() * 2; }
+    if (this.leafing(a)) { a.rel = a.side * a.swing; a.board = Math.PI / 2; a.until = 3 + 4 * this.random(); a.t = this.random() * 2; }
     this.locate(a);
   }
+
+  /** First days on a snowboard are spent on the heel edge. */
+  private leafing(a: Agent): boolean { return a.kind === 'novice' && !a.ski; }
 
   private locate(a: Agent): void {
     const p = this.hill.spline.at(a.s, a.d);
     a.x = p.x; a.z = p.z; a.tx = p.tx; a.tz = p.tz;
-    const c = Math.cos(a.rel) * a.speed;
-    const n = Math.sin(a.rel) * a.speed;
+    const c = cos(a.rel) * a.speed;
+    const n = sin(a.rel) * a.speed;
     a.vx = p.tx * c - p.tz * n;
     a.vz = p.tz * c + p.tx * n;
   }
@@ -149,21 +159,63 @@ export class Traffic {
       if ((this.tick + a.id) % 8 === 0) {
         const m = this.hill.sample(a.x, a.z, this.tmp);
         const slope = -(m.hx * a.tx + m.hz * a.tz);
-        a.grade = slope / Math.hypot(1, slope);
+        a.grade = slope / hyp(1, slope);
       }
+      if ((this.tick + a.id) % FEEL === 0) this.feel(a, dt * FEEL);
+      this.spring(a, dt);
       a.t += dt;
       a.startle = Math.max(0, a.startle - dt);
       a.pole = Math.max(0, a.pole - dt * 3.2);
       if (a.act === 'ride') {
-        if (a.kind === 'beginner') this.leaf(a, dt);
+        if (this.leafing(a)) this.leaf(a, dt);
         else this.turns(a, dt);
       } else this.idle(a, dt);
       const k = this.curvature(a.s);
-      a.s = clamp(a.s + (Math.cos(a.rel) * a.speed * dt) / Math.max(0.4, 1 - k * a.d), from, to);
+      a.s = clamp(a.s + (cos(a.rel) * a.speed * dt) / Math.max(0.4, 1 - k * a.d), from, to);
       const w = this.hill.spline.widthAt(a.s) - 0.8;
-      a.d = clamp(a.d + Math.sin(a.rel) * a.speed * dt, -w, w);
+      a.d = clamp(a.d + sin(a.rel) * a.speed * dt, -w, w);
       this.locate(a);
     }
+  }
+
+  /** What the snow does to a rider: piles and ice, bumps under the legs, jumps, and now and then a fall. */
+  private feel(a: Agent, dt: number): void {
+    if (a.act === 'parked') return;
+    const m = this.hill.relief(a.x, a.z, a.s, a.d, this.under);
+    const drop = a.bump - m.h;
+    a.bump = m.h; a.crud = m.crud; a.ice = m.ice;
+    if (a.act !== 'ride') return;
+    const green = 1 - a.skill;
+    a.stamina = Math.max(0, a.stamina - dt * (0.004 + 0.008 * green));
+    if (a.lift === 0) {
+      // Good riders pop off the backs of bumps; stiff legs are simply thrown.
+      if (a.skill > 0.7 && drop > 0.04 && a.speed > 6 && this.random() < 0.3) a.liftVel = 1 + 1.4 * this.random();
+      else if (a.skill < 0.45 && drop > 0.07 && a.speed > 3.5) a.liftVel = 0.5 + 2 * drop;
+    }
+    // About one fall in a minute or two of rough snow for a beginner, hardly ever for an expert.
+    const risk = dt * green * green * (0.004 + 0.08 * (a.crud * 0.5 + a.ice * 0.9) * Math.min(2, a.speed / 5));
+    if (this.random() < risk) this.tip(a);
+  }
+
+  /** The legs: a spring between the hips and the snow, soft for good riders. */
+  private spring(a: Agent, dt: number): void {
+    const k = 190 - 150 * a.skill;
+    a.bodyVel += (k * (a.bump - a.body) - 1.5 * Math.sqrt(k) * a.bodyVel) * dt;
+    a.body += a.bodyVel * dt;
+    a.dip += (clamp(a.bump - a.body, -0.3, 0.3) - a.dip) * Math.min(1, dt / 0.05);
+    if (a.lift > 0 || a.liftVel > 0) {
+      a.liftVel -= 9.81 * dt;
+      a.lift = Math.max(0, a.lift + a.liftVel * dt);
+      if (a.lift === 0) a.liftVel = 0;
+    }
+  }
+
+  /** Go down. */
+  private tip(a: Agent): void {
+    this.become(a, 'tumble', 0);
+    a.last = null;
+    a.avoid = null;
+    a.stamina = Math.max(0, a.stamina - 0.15);
   }
 
   /** Positive when the run bends right. */
@@ -175,16 +227,18 @@ export class Traffic {
 
   /** Gravity down the line of travel, less snow and air drag. */
   private accelerate(a: Agent, dt: number, brake: number): void {
-    const pull = 9.81 * a.grade * Math.cos(a.rel) - 0.35 - 0.0048 * a.speed * a.speed;
-    const over = Math.max(0, a.speed - a.target);
-    const scrub = Math.min(7.5, over * 1.4 + brake);
+    const pull = 9.81 * a.grade * cos(a.rel) - 0.35 - 0.0048 * a.speed * a.speed - 0.5 * a.crud;
+    // Rough snow slows the careful and the unsure.
+    const goal = a.target * (1 - (0.35 * a.crud + 0.4 * a.ice) * (0.3 + 0.7 * a.caution) * (1 - 0.6 * a.skill));
+    const over = Math.max(0, a.speed - goal);
+    const scrub = Math.min(7.5, over * (1.4 + 1.5 * (1 - a.skill) * (1 - a.skill)) + brake);
     a.scrub += (scrub - a.scrub) * Math.min(1, dt / 0.15);
     a.speed = Math.max(0, a.speed + (pull - a.scrub) * dt);
     // Nobody stands still on the flat by accident: they push along.
     if (a.speed < 2 && a.act === 'ride' && !brake) a.speed = Math.min(2, a.speed + 1.4 * dt);
   }
 
-  /** Linked turns: skiers, cruisers and carvers differ in speed, radius and how far they come across. */
+  /** Linked turns: skill sets the speed, the radius, how far they come across and how much the tails slide. */
   private turns(a: Agent, dt: number): void {
     const width = this.hill.spline.widthAt(a.s) - 2.2;
     a.hold += dt;
@@ -196,7 +250,7 @@ export class Traffic {
       a.target = Math.max(0, last - 3 - (a.id % 7) * 2) * 0.35;
       this.accelerate(a, dt, 0);
       a.board = a.rel;
-      a.lean *= Math.exp(-dt / 0.3);
+      a.lean *= exp(-dt / 0.3);
       if (a.target < 0.4) { a.act = 'rest'; a.t = 0; a.until = 1e9; a.speed = 0; }
       return;
     }
@@ -209,17 +263,23 @@ export class Traffic {
       swing = Math.min(swing, 0.95);
       if (a.avoid.t <= 0) a.avoid = null;
     }
+    // Out of breath: stop on the feet for a moment, between turns.
+    if (a.stamina < 0.15 && !a.avoid && a.hold > 0.6) { this.become(a, 'rest', 4 + 6 * this.random()); return; }
+    // Come round further on the side of the run they like.
+    if (!a.avoid) swing *= 1 + 0.2 * a.line * a.side;
     // Never aim off the groomed snow.
-    const soon = a.d + Math.sin(a.rel) * a.speed * 0.9;
+    const soon = a.d + sin(a.rel) * a.speed * 0.9;
     if (Math.abs(soon) > width && Math.sign(soon) === a.side && a.side * a.rel > -0.2) this.change(a);
+    if (a.act !== 'ride') return;
     const rate = (Math.max(2.5, a.speed) / a.radius) * hurry;
     if (a.rel * a.side < swing) a.rel += a.side * Math.min(2.4, rate) * dt;
     else if (a.hold > 0.6 && !a.avoid) this.change(a);
-    const want = a.side * Math.min(1.05, Math.atan((a.speed * a.speed) / (a.radius * 9.81))) * (a.rel * a.side < swing ? 1 : 0.4);
-    a.lean += (want - a.lean) * (1 - Math.exp(-dt / 0.22));
+    if (a.act !== 'ride') return;
+    const want = a.side * Math.min(1.05, atan((a.speed * a.speed) / (a.radius * 9.81))) * (a.rel * a.side < swing ? 1 : 0.4);
+    a.lean += (want - a.lean) * (1 - exp(-dt / 0.22));
     this.accelerate(a, dt, a.avoid?.brake ? 6.5 : 0);
     // Scrubbing speed swings the tails out.
-    const skid = clamp(a.scrub * (a.kind === 'carver' ? 3 : 7), 0, 40);
+    const skid = clamp(bySkill(BY_SKILL.slide, a.skill) + a.scrub * bySkill(BY_SKILL.tail, a.skill), 0, 40);
     a.slip += (skid - a.slip) * Math.min(1, dt / 0.12);
     a.board = a.rel + a.side * a.slip * 0.0175;
   }
@@ -227,7 +287,9 @@ export class Traffic {
   private change(a: Agent): void {
     a.side = -a.side;
     a.hold = 0;
-    if (a.ski) a.pole = 1;
+    if (a.ski && a.skill > 0.4) a.pole = 1;
+    // The moment between two edges is where the unsure catch one.
+    if (!a.ski && a.skill < 0.5 && this.random() < 0.03 * (1 - a.skill) * (0.3 + a.crud + a.ice)) this.tip(a);
   }
 
   /** Falling leaf: the board stays across the hill and slides one way, then the other, with stops between. */
@@ -250,7 +312,7 @@ export class Traffic {
       if (this.random() < 0.35) { a.act = 'rest'; a.until = 1 + 3.5 * this.random(); }
     }
     a.board += (Math.PI / 2 - 0.28 * a.side - a.board) * Math.min(1, dt / 0.4);
-    a.lean += (-0.2 * Math.cos(a.board - Math.PI / 2) - a.lean) * Math.min(1, dt / 0.3);
+    a.lean += (-0.2 * cos(a.board - Math.PI / 2) - a.lean) * Math.min(1, dt / 0.3);
     a.slip = 38;
     a.scrub = 2 + a.speed * 0.6;
   }
@@ -258,21 +320,23 @@ export class Traffic {
   /** Not riding: standing about, sitting at the edge, or working through a fall. */
   private idle(a: Agent, dt: number): void {
     a.scrub = 0;
-    a.lean *= Math.exp(-dt / 0.25);
+    a.lean *= exp(-dt / 0.25);
     if (a.act === 'tumble') {
       // Sliding on clothes: friction always beats the slope in the end.
-      a.speed = Math.max(0, a.speed - 9.81 * Math.max(0.12, 0.5 - a.grade * Math.cos(a.rel)) * dt);
-      if (a.speed < 0.2 && a.t > 0.9) this.become(a, 'sit', 1.6 + this.random());
+      a.speed = Math.max(0, a.speed - 9.81 * Math.max(0.12, 0.5 - a.grade * cos(a.rel)) * dt);
+      if (a.speed < 0.2 && a.t > 0.9) this.become(a, 'sit', 1.4 + (1 + 2.5 * (1 - a.skill)) * this.random());
       return;
     }
     a.speed = Math.max(0, a.speed - 4 * dt);
     if (a.t < a.until) return;
-    if (a.act === 'sit') this.become(a, 'dust', 1.6);
+    if (a.act === 'sit') this.become(a, 'rise', 1.1);
+    else if (a.act === 'rise') this.become(a, 'dust', 1.6);
     else if (a.kind === 'sitter') this.become(a, 'parked', 1e9);
     else {
       this.become(a, 'ride', 3 + 4 * this.random());
       a.hold = 0;
-      if (a.kind !== 'beginner') a.rel = 0;
+      if (a.stamina < 0.3) a.stamina = 0.6 + 0.4 * this.random();
+      if (!this.leafing(a)) a.rel = 0;
     }
   }
 
@@ -288,15 +352,15 @@ export class Traffic {
    */
   private glance(a: Agent, player: Subject, dt: number): void {
     if (a.act !== 'ride') { a.seen = 0; return; }
-    const vs = Math.cos(a.rel) * a.speed;
-    const vd = Math.sin(a.rel) * a.speed;
+    const vs = cos(a.rel) * a.speed;
+    const vd = sin(a.rel) * a.speed;
     const reach = 7 + a.speed * 2.3;
     let worst = Infinity;
     let away = 0;
     const consider = (s: number, d: number, os: number, od: number, berth: number) => {
       const ds = s - a.s;
       const dd = d - a.d;
-      const dist = Math.hypot(ds, dd);
+      const dist = hyp(ds, dd);
       if (ds < 0.4 || dist > reach || ds / dist < (dist < 11 ? NEAR_CONE : CONE)) return;
       const closing = vs - os;
       const t = closing > 0.3 ? ds / closing : 9;
@@ -305,7 +369,7 @@ export class Traffic {
       if (t > berth || (Math.abs(gap) > berth && Math.abs(dd) > berth)) return;
       if (t < worst) { worst = t; away = gap >= 0 ? -1 : 1; }
     };
-    for (const o of this.agents) if (o !== a) consider(o.s, o.d, Math.cos(o.rel) * o.speed, Math.sin(o.rel) * o.speed, 2.8);
+    for (const o of this.agents) if (o !== a) consider(o.s, o.d, cos(o.rel) * o.speed, sin(o.rel) * o.speed, 2.8);
     // The player turns harder and less predictably than the crowd, so they get more room.
     if (player.onSnow) consider(player.s, player.d, player.vs, player.vd, 4.2);
     if (worst === Infinity) { a.seen = 0; return; }
@@ -327,9 +391,9 @@ export class Traffic {
   shove(a: Agent, dvx: number, dvz: number, down: boolean): void {
     const vx = a.vx + dvx;
     const vz = a.vz + dvz;
-    a.speed = Math.min(16, Math.hypot(vx, vz));
-    if (a.speed > 0.05) a.rel = Math.atan2(-vx * a.tz + vz * a.tx, vx * a.tx + vz * a.tz);
-    if (down && a.act !== 'tumble') { this.become(a, 'tumble', 0); a.last = null; a.avoid = null; }
+    a.speed = Math.min(16, hyp(vx, vz));
+    if (a.speed > 0.05) a.rel = atan2(-vx * a.tz + vz * a.tx, vx * a.tx + vz * a.tz);
+    if (down && a.act !== 'tumble') this.tip(a);
     else a.startle = 1.1;
     this.locate(a);
   }
@@ -337,10 +401,10 @@ export class Traffic {
   /** Cut everyone's tracks into the snow around the player. */
   mark(field: SnowField): void {
     for (const a of this.agents) {
-      if (a.act === 'parked' || a.act === 'rest' || a.speed < 0.3 || !field.near(a.x, a.z)) { a.last = null; continue; }
+      if (a.act === 'parked' || a.act === 'rest' || a.speed < 0.3 || a.lift > 0.03 || !field.near(a.x, a.z)) { a.last = null; continue; }
       const heading = a.act === 'tumble' ? a.rel + Math.PI / 2 : a.board;
-      const c = Math.cos(heading);
-      const n = Math.sin(heading);
+      const c = cos(heading);
+      const n = sin(heading);
       const half = a.act === 'tumble' ? 0.45 : a.ski ? 0.8 : 0.58;
       const ax = (a.tx * c - a.tz * n) * half;
       const az = (a.tz * c + a.tx * n) * half;
@@ -349,14 +413,17 @@ export class Traffic {
       const off = a.ski ? 0 : clamp(a.lean * 2, -1, 1) * 0.12;
       const x = a.x + (-az / half) * off;
       const z = a.z + (ax / half) * off;
-      a.last = field.trace(a.id + 1, a.last, { x, z, ax, az }, skid, a.ski ? 0.17 : 0, Math.abs(a.lean) > 0.12 ? 1 : 0.3);
+      a.last = field.trace(a.id + 1, a.last, { x, z, ax, az }, skid, a.ski ? 0.17 : 0, Math.abs(a.lean) > 0.12 ? 1 : 0.3, Math.abs(a.lean) > 0.2 ? (a.lean > 0 ? -1 : 1) * (a.ski ? 0.27 : 0.1) : 0);
     }
   }
 
   /** Run position of a world point, for tests and tools. */
   project(x: number, z: number): PisteQuery { return this.hill.spline.nearest(x, z, this.q); }
 
-  save() { return { agents: structuredClone(this.agents), rng: this.rng, tick: this.tick }; }
+  /** Work out how everyone stands, for drawing. */
+  strike(): void { for (const a of this.agents) strike(a, this.hill); }
+
+  save() { return { agents: this.agents.map((a) => structuredClone({ ...a, pose: noPose() })), rng: this.rng, tick: this.tick }; }
   restore(s: ReturnType<Traffic['save']>): void {
     this.agents.splice(0, this.agents.length, ...structuredClone(s.agents));
     this.rng = s.rng;

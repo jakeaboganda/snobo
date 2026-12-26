@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { atmospheric, NOISE, WOODS } from './atmosphere.ts';
+import { FAR_RELIEF_GLSL, PATCH_VERTEX, RELIEF_GLSL, type ReliefUniforms } from './reliefMap.ts';
 import { SNOW_GRID_GLSL, type SnowGridUniforms } from './snowGrid.ts';
 
 /**
@@ -9,33 +10,98 @@ import { SNOW_GRID_GLSL, type SnowGridUniforms } from './snowGrid.ts';
  */
 export interface ShadeUniforms { uShade: { value: THREE.Texture }; uShadeBox: { value: THREE.Vector4 } }
 
-export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms): THREE.MeshStandardMaterial {
+/** With `patch`, for the finely meshed square around the rider; without, for the terrain it replaces there. */
+export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms, bumps: ReliefUniforms, patch: boolean): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0 });
-  return atmospheric(mat, 'snow-v5', (shader) => {
-    Object.assign(shader.uniforms, shade, grid);
+  return atmospheric(mat, patch ? 'snow-patch-2' : 'snow-v7', (shader) => {
+    Object.assign(shader.uniforms, shade, grid, bumps);
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
-        attribute vec3 aRun; attribute vec2 aSnow;
+        ${patch ? RELIEF_GLSL : 'attribute vec3 aRun; attribute vec2 aSnow; attribute vec4 aMicro; varying vec4 vMicro;'}
         varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN;`)
-      .replace('#include <begin_vertex>', `#include <begin_vertex>
-        vRun = aRun; vSnow = aSnow; vWorld = position; vWorldN = normal;`);
+      .replace('#include <beginnormal_vertex>', patch ? `${PATCH_VERTEX}\nvec3 objectNormal = patchNormal;` : '#include <beginnormal_vertex>')
+      .replace('#include <begin_vertex>', patch ? `vec3 transformed = patchAt;
+        vRun = patchRun; vSnow = patchSnow; vWorld = patchAt; vWorldN = patchNormal;` : `#include <begin_vertex>
+        vRun = aRun; vSnow = aSnow; vMicro = aMicro; vWorld = position; vWorldN = normal;`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
         varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN;
         uniform sampler2D uShade; uniform vec4 uShadeBox;
         ${NOISE}
         ${WOODS}
-        ${SNOW_GRID_GLSL}`)
+        ${SNOW_GRID_GLSL}
+        ${RELIEF_GLSL}
+        ${patch ? '' : `varying vec4 vMicro; ${FAR_RELIEF_GLSL}`}
+        // Ground covered by one pixel, metres. Taken from distance and the smooth slope: derivatives of the
+        // position jump at every triangle edge and would print the mesh onto the snow.
+        float footprint, acrossRun;
+        void measure(){
+          vec3 toEye = cameraPosition - vWorld; float far = length(toEye); toEye /= far;
+          float ray = far * 0.7 * length(fwidth(toEye));
+          vec3 n = normalize(vWorldN);
+          float slant = 1.0 / max(0.06, abs(dot(n, toEye)));
+          footprint = 1.2 * ray * slant;
+          vec2 flat2 = normalize(toEye.xz + 1e-5);
+          float along = dot(vec2(vRun.y, vRun.z), flat2) / max(1e-4, length(vRun.yz));
+          acrossRun = 1.2 * ray * sqrt(1.0 + along * along * (slant * slant - 1.0));
+        }
+        vec3 bumps; vec2 bumpSlope; float bumpShade = 0.0, bumpHollow = 0.0;`)
+      .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+        ${patch ? '' : 'if (uPatch.w > 0.5) { vec2 inPatch = abs(vWorld.xz - uPatch.xy); if (max(inPatch.x, inPatch.y) < uPatch.z) discard; }'}`)
       .replace('#include <color_fragment>', `#include <color_fragment>
         float groomed = smoothstep(0.25, 0.75, vSnow.x);
         // What riding has done here: loose snow, compaction, trench depth, scrape.
         float gridNear = gridFade(vWorld.xz);
         vec4 ridden = gridNear > 0.0 ? snowAt(vWorld.xz) * gridNear : vec4(0.0);
-        float worn = clamp(ridden.y * 1.6 + ridden.w * 1.5, 0.0, 1.0);
-        float ice = groomed * uIce * icePatch(vWorld.xz) * 1.4;
+        // The bumps, piles and ice the solver rides on: from the map near the rider, worked out again far away.
+        ${patch ? `{
+          measure();
+          float in01 = patchFade(vWorld.xz);
+          vec4 c = reliefTexel(vWorld.xz);
+          // Height, slope and curvature of a cubic surface through the cells, so no cell shows as a flat tile.
+          vec2 cellAt = (vWorld.xz - uReliefOrigin) * 4.0;
+          ivec2 cell0 = ivec2(floor(cellAt)); vec2 f = cellAt - floor(cellAt), g = 1.0 - f;
+          vec4 wx = vec4(g.x*g.x*g.x, 4.0 - 6.0*f.x*f.x + 3.0*f.x*f.x*f.x, 4.0 - 6.0*g.x*g.x + 3.0*g.x*g.x*g.x, f.x*f.x*f.x) / 6.0;
+          vec4 wy = vec4(g.y*g.y*g.y, 4.0 - 6.0*f.y*f.y + 3.0*f.y*f.y*f.y, 4.0 - 6.0*g.y*g.y + 3.0*g.y*g.y*g.y, f.y*f.y*f.y) / 6.0;
+          vec4 dx = vec4(-g.x*g.x, 3.0*f.x*f.x - 4.0*f.x, 4.0*g.x - 3.0*g.x*g.x, f.x*f.x) * 2.0;
+          vec4 dy = vec4(-g.y*g.y, 3.0*f.y*f.y - 4.0*f.y, 4.0*g.y - 3.0*g.y*g.y, f.y*f.y) * 2.0;
+          vec4 cx = vec4(g.x, 3.0*f.x - 2.0, 3.0*g.x - 2.0, f.x), cy = vec4(g.y, 3.0*f.y - 2.0, 3.0*g.y - 2.0, f.y);
+          float curve = 0.0; c.x = 0.0; bumpSlope = vec2(0.0);
+          for (int j = 0; j < 4; j++) {
+            vec4 row;
+            for (int i = 0; i < 4; i++) row[i] = texelFetch(uRelief, (cell0 + ivec2(i - 1, j - 1)) & 511, 0).x;
+            float h = dot(row, wx);
+            c.x += h * wy[j]; bumpSlope += vec2(dot(row, dx) * wy[j], h * dy[j]); curve += dot(row, cx) * wy[j] + h * cy[j];
+          }
+          bumps = c.xyz;
+          // Hollows see less sky, crests see more.
+          bumpHollow = clamp(curve * 2.6, -0.35, 0.8);
+          // Piles throw short shadows of their own: walk a little way toward the sun over the map.
+          vec2 toSun = normalize(uSunDir.xz + 1e-5);
+          float climb = uSunDir.y / max(0.05, length(uSunDir.xz)) + dot(vWorldN.xz / vWorldN.y, toSun);
+          for (int i = 1; i <= 7; i++) { float t = float(i) * 0.34; bumpShade = max(bumpShade, (reliefTexel(vWorld.xz + toSun * t).x - c.x - climb * t) / (0.03 + 0.05 * t)); }
+          bumpShade = clamp(bumpShade, 0.0, 1.0) * in01 * uClear;
+        }` : `{
+          measure();
+          float farPx = footprint;
+          bumps = vec3(0.0); bumpSlope = vec2(0.0);
+          if (uSlope > 0.5 && vMicro.w > 0.0) {
+            bumps = farRelief(vWorld.xz, vRun.x, vMicro);
+            float seen = 1.0 - smoothstep(0.5, 2.2, farPx);
+            if (seen > 0.0) {
+              float e = max(0.25, farPx * 0.5);
+              // (d, s) shift too little over a step to matter.
+              bumpSlope = (vec2(farRelief(vWorld.xz + vec2(e, 0.0), vRun.x, vMicro).x, farRelief(vWorld.xz + vec2(0.0, e), vRun.x, vMicro).x) - bumps.x) / e * seen;
+            }
+            bumps.x *= seen;
+          }
+        }`}
+        float tracked = clamp(bumps.y * 2.4 + bumps.x * 3.0 + step(0.5, uSlope) * (0.25 + 0.6 * vnoise(vWorld.xz * 0.6)), 0.0, 1.0);
+        float worn = clamp(max(ridden.y * 1.6 + ridden.w * 1.5, tracked), 0.0, 1.0);
+        float ice = clamp(max(groomed * uIce * icePatch(vWorld.xz) * 1.4, bumps.z * 1.25), 0.0, 1.0);
         // The groomer's comb wanders a little and crumbles in places.
         float lat = vRun.x + 0.05 * (vnoise(vWorld.xz * 0.7) - 0.5);
-        float px = max(fwidth(vRun.x), 1e-5);
+        float px = max(acrossRun, 1e-5);
         float crumble = smoothstep(0.52, 0.80, vnoise(vWorld.xz * 1.3) * 0.55 + vnoise(vWorld.xz * 6.0) * 0.45);
         float slopeDeg = degrees(acos(clamp(normalize(vWorldN).y, 0.0, 1.0)));
         // Steeper snow reads cooler and darker, so pitch changes are visible ahead.
@@ -54,23 +120,35 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms)
         float lumps = vnoise(vWorld.xz * 0.55) * 0.6 + vnoise(vWorld.xz * 1.9) * 0.4;
         snow *= 1.0 - (1.0 - groomed) * 0.10 * (1.0 - lumps);
         // Unpisted ground is forest; tint it at range, where individual trees are no longer drawn.
-        float woodPx = length(fwidth(vWorld.xz));
-        float woods = vSnow.y * woodsMask(vWorld.xz, 0.62, woodPx)
-          * smoothstep(160.0, 650.0, distance(cameraPosition, vWorld)) * (1.0 - smoothstep(1650.0, 1850.0, vWorld.y));
-        snow = mix(snow, woodsColor(vWorld.xz, woodPx), woods * 0.85);
+        float woodPx = footprint;
+        float woods = vSnow.y * smoothstep(160.0, 650.0, distance(cameraPosition, vWorld)) * (1.0 - smoothstep(1650.0, 1850.0, vWorld.y));
+        if (woods > 0.0) snow = mix(snow, woodsColor(vWorld.xz, woodPx), woods * woodsMask(vWorld.xz, 0.62, woodPx) * 0.85);
         // Wind-packed drifts give unpisted snow some shape at mid distance.
         float drift = vnoise(vec2(vWorld.x * 0.11 + vWorld.z * 0.05, vWorld.z * 0.21));
         snow *= 1.0 - vSnow.y * 0.12 * (1.0 - drift);
+        // Pushed-up snow is brighter on top and greyer where it has been trodden.
+        snow *= 1.0 + 0.05 * bumps.y - 0.05 * tracked * vnoise(vWorld.xz * 3.1);
         // Hard, polished patches read as grey-blue glass before the board reaches them.
-        snow = mix(snow, vec3(0.50, 0.66, 0.80) * (0.92 + 0.16 * vnoise(vWorld.xz * vec2(1.3, 5.0))), clamp(ice, 0.0, 1.0) * 0.75);
+        snow = mix(snow, vec3(0.34, 0.49, 0.63) * (0.85 + 0.3 * vnoise(vWorld.xz * vec2(1.3, 5.0))), smoothstep(0.1, 0.8, ice) * 0.8);
         // Skids leave a pale scraped field, a locked edge a deep blue pencil line, ploughed snow a bright lip.
         snow = mix(snow, vec3(0.56, 0.65, 0.76) * (0.9 + 0.25 * vnoise(vWorld.xz * 26.0)), smoothstep(0.02, 0.5, ridden.w) * 0.85);
         float groove = smoothstep(0.0085, 0.0165, ridden.z) * (1.0 - smoothstep(0.05, 0.35, ridden.w));
         snow = mix(snow, vec3(0.25, 0.37, 0.56) * (0.9 + 0.2 * vnoise(vWorld.xz * 34.0)), groove * 0.86);
         snow = mix(snow, vec3(1.0), smoothstep(0.004, 0.03, ridden.x) * 0.8);
+        // Spindrift: thin veils of blown snow that run across the slope, thickest on crests and in gusts.
+        vec2 blow = vec2(dot(vWorld.xz, vec2(0.83, 0.56)), dot(vWorld.xz, vec2(-0.56, 0.83)));
+        float gust = smoothstep(0.45, 0.8, vnoise(vec2(blow.x * 0.035 - uTime * 0.22, blow.y * 0.05)));
+        float veil = 0.0;
+        if (gust > 0.0) {
+          vec2 w = vec2(blow.x * 0.32 - uTime * 2.3, blow.y * 1.5 + 0.8 * vnoise(vec2(blow.x * 0.3 - uTime * 1.6, blow.y * 0.4)));
+          veil = gust * smoothstep(0.42, 0.95, vnoise(w) * 0.6 + vnoise(w * vec2(2.1, 2.7) + vec2(-uTime * 1.7, 5.0)) * 0.4);
+          veil *= (0.22 + 0.3 * clamp(-bumpHollow * 3.0, 0.0, 1.0)) * (1.0 - smoothstep(0.6, 3.0, footprint));
+        }
+        snow = mix(snow, vec3(0.98, 0.99, 1.0), veil);
+        ice *= 1.0 - veil;
         diffuseColor.rgb *= snow;`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.34, clamp(ice + ridden.w * 0.4, 0.0, 1.0) * 0.8);`)
+        roughnessFactor = mix(mix(0.8, 0.9, tracked), 0.17, clamp(smoothstep(0.1, 0.75, ice) + ridden.w * 0.3, 0.0, 1.0));`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
         {
           vec3 latDir = normalize((viewMatrix * vec4(vRun.y, 0.0, vRun.z, 0.0)).xyz + vec3(1e-5));
@@ -78,44 +156,55 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms)
           float e = 0.35;
           float n0 = vnoise(vWorld.xz * 0.8);
           vec2 g = vec2(vnoise((vWorld.xz + vec2(e, 0.0)) * 0.8) - n0, vnoise((vWorld.xz + vec2(0.0, e)) * 0.8) - n0) / e;
-          float nearFade = 1.0 - smoothstep(0.2, 1.2, length(fwidth(vWorld.xz)));
+          float nearFade = 1.0 - smoothstep(0.2, 1.2, footprint);
           vec3 lump = (viewMatrix * vec4(-g.x, 0.0, -g.y, 0.0)).xyz * 0.38 * nearFade;
           // Loose ridge the groomer leaves along the edge of the piste.
           float ridge = (vSnow.x - 0.5) * 2.0;
           float berm = ridge * exp(-ridge * ridge * 3.0) * 1.1 * sign(lat) * (1.0 - smoothstep(0.4, 2.0, px));
           // Wind-packed relief that carries on into the middle distance.
+          float windFade = (1.0 - smoothstep(0.8, 6.0, footprint)) * (1.0 - groomed);
+          if (windFade > 0.0) {
           float w0 = fbm(vWorld.xz * 0.11);
           vec2 wg = vec2(fbm((vWorld.xz + vec2(1.4, 0.0)) * 0.11) - w0, fbm((vWorld.xz + vec2(0.0, 1.4)) * 0.11) - w0);
-          lump += (viewMatrix * vec4(-wg.x, 0.0, -wg.y, 0.0)).xyz * 1.9 * (1.0 - smoothstep(0.8, 6.0, length(fwidth(vWorld.xz))));
+          lump += (viewMatrix * vec4(-wg.x, 0.0, -wg.y, 0.0)).xyz * 1.9 * windFade;
+          }
           // Small clods left on top of the corduroy.
-          float clodFade = 1.0 - smoothstep(0.02, 0.09, length(fwidth(vWorld.xz)));
+          float clodFade = 1.0 - smoothstep(0.02, 0.09, footprint);
+          vec3 clods = vec3(0.0), grain = vec3(0.0);
+          if (clodFade > 0.0) {
           vec2 cp = vWorld.xz * 9.0;
           float c0 = vnoise(cp);
           vec2 cg = vec2(vnoise(cp + vec2(0.3, 0.0)) - c0, vnoise(cp + vec2(0.0, 0.3)) - c0) * smoothstep(0.58, 0.8, c0);
-          vec3 clods = (viewMatrix * vec4(-cg.x, 0.0, -cg.y, 0.0)).xyz * 2.6 * clodFade * (0.35 + crumble) * (1.0 - worn);
+          clods = (viewMatrix * vec4(-cg.x, 0.0, -cg.y, 0.0)).xyz * 2.6 * clodFade * (0.35 + crumble) * (1.0 - worn);
+          }
           // Crystal grain right in front of the board.
-          float grainFade = 1.0 - smoothstep(0.004, 0.02, length(fwidth(vWorld.xz)));
-          vec2 gr = vec2(vnoise(vWorld.xz * 42.0), vnoise(vWorld.xz * 42.0 + 19.0)) - 0.5;
-          vec3 grain = (viewMatrix * vec4(gr.x, 0.0, gr.y, 0.0)).xyz * 0.34 * grainFade;
+          float grainFade = 1.0 - smoothstep(0.004, 0.02, footprint);
+          if (grainFade > 0.0) { vec2 gr = vec2(vnoise(vWorld.xz * 42.0), vnoise(vWorld.xz * 42.0 + 19.0)) - 0.5;
+          grain = (viewMatrix * vec4(gr.x, 0.0, gr.y, 0.0)).xyz * 0.34 * grainFade; }
           vec3 cut = vec3(0.0);
           if (gridNear > 0.0) {
             vec2 slope = vec2(relief(vWorld.xz + vec2(CELL, 0.0)) - relief(vWorld.xz - vec2(CELL, 0.0)), relief(vWorld.xz + vec2(0.0, CELL)) - relief(vWorld.xz - vec2(0.0, CELL))) / (2.0 * CELL);
             cut = (viewMatrix * vec4(-slope.x, 0.0, -slope.y, 0.0)).xyz * 2.1 * gridNear;
           }
-          normal = normalize(normal + latDir * (bump * groomed * (1.0 - worn) * (1.0 - 0.7 * ice) + berm) + lump * (1.0 - groomed) + clods + grain * (1.0 - ice) + cut);
+          normal = normalize(normal + latDir * (bump * groomed * (1.0 - worn) * (1.0 - 0.7 * ice) + berm) + lump * (1.0 - groomed) + (viewMatrix * vec4(-bumpSlope.x, 0.0, -bumpSlope.y, 0.0)).xyz + clods + grain * (1.0 - ice) + cut);
         }`)
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>
         {
-          // Beyond the real-time shadow area, tree shade comes from the baked map.
-          float away = smoothstep(27.0, 40.0, distance(vWorld.xz, uShadowCenter.xz));
-          float shade = texture2D(uShade, (vWorld.xz - uShadeBox.xy) * uShadeBox.zw).r * away;
+          // Where trees are drawn as pictures, their shade comes from the baked map.
+          float away = smoothstep(54.0, 72.0, distance(vWorld.xz, uTreeCenter.xz));
+          float shade = max(texture2D(uShade, (vWorld.xz - uShadeBox.xy) * uShadeBox.zw).r * away, bumpShade * 0.9);
           reflectedLight.directDiffuse *= 1.0 - shade;
           reflectedLight.directSpecular *= 1.0 - shade;
+          // Light that enters the snow and comes out again: it creeps round into the shade, a little blue.
+          float facing = dot(normal, directLight.direction);
+          float creep = max(0.0, (facing + 0.35) / 1.35) - max(0.0, facing);
+          reflectedLight.directDiffuse += vec3(0.72, 0.86, 1.0) * creep * directLight.color * BRDF_Lambert(material.diffuseColor) * 0.55 * (1.0 - shade) * (1.0 - ice);
+          reflectedLight.indirectDiffuse *= 1.0 - 0.45 * bumpHollow;
           // Shadowed snow is lit by blue sky alone.
           float lit = clamp(dot(reflectedLight.directDiffuse, vec3(0.6)), 0.0, 1.0);
           reflectedLight.indirectDiffuse *= mix(vec3(1.0), mix(vec3(0.74, 0.87, 1.06), vec3(1.0), smoothstep(0.0, 0.30, lit)), uClear);
           // Sun glints off single crystals: each cell catches the light only from its own narrow angle.
-          float cellPx = length(fwidth(vWorld.xz)) * 40.0;
+          float cellPx = footprint * 40.0;
           vec2 cell = floor(vWorld.xz * 40.0);
           float pick = hash21(cell);
           vec2 inCell = fract(vWorld.xz * 40.0) - 0.5;

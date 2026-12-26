@@ -6,6 +6,7 @@ import { noise2 } from '../terrain/procedural.ts';
 import { atmospheric, NOISE, WOODS } from './atmosphere.ts';
 import type { ShadeMap } from './Forest.ts';
 import type { SnowGridUniforms } from './snowGrid.ts';
+import { patchGeometry, ReliefMap, reliefUniforms } from './reliefMap.ts';
 import { createSnowMaterial, type ShadeUniforms } from './snowMaterial.ts';
 
 const NEAR = 2;
@@ -16,11 +17,20 @@ export class TerrainMesh {
   readonly group = new THREE.Group();
   private readonly shade: ShadeUniforms = { uShade: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }, uShadeBox: { value: new THREE.Vector4(0, 0, 1, 1) } };
   private readonly material: THREE.MeshStandardMaterial;
+  /** Bumps around the rider, and the fine mesh that shows them. */
+  private readonly bumps: ReliefMap;
+  private readonly patch: THREE.Mesh;
   private readonly s: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
 
-  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms) {
-    this.material = createSnowMaterial(this.shade, snow);
+  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGLRenderer) {
+    const relief = reliefUniforms();
+    this.material = createSnowMaterial(this.shade, snow, relief, false);
+    this.bumps = new ReliefMap(mountain, relief, renderer);
+    this.patch = new THREE.Mesh(patchGeometry(), createSnowMaterial(this.shade, snow, relief, true));
+    this.patch.frustumCulled = false;
+    this.patch.receiveShadow = true;
+    this.patch.matrixAutoUpdate = false;
     const { field, spline } = mountain;
     const nearRun = (x: number, z: number, size: number, reach: number) => {
       const half = size / 2;
@@ -44,7 +54,17 @@ export class TerrainMesh {
         }
       }
     }
+    this.group.add(this.patch);
   }
+
+  /** Bring the bumps to where the rider is; `x`, `z` is the middle of what is worth showing in detail. */
+  focus(renderer: THREE.WebGLRenderer, x: number, z: number): void {
+    this.bumps.update(renderer, x, z);
+    this.patch.visible = this.bumps.on;
+  }
+
+  /** The slope has been given another condition. */
+  resurface(): void { this.bumps.reset(); }
 
   setShade(map: ShadeMap): void {
     this.shade.uShade.value.dispose();
@@ -63,6 +83,7 @@ export class TerrainMesh {
     const nor = new Float32Array(count * 3);
     const run = new Float32Array(count * 3);
     const snow = new Float32Array(count * 2);
+    const micro = new Float32Array(count * 4);
     const { s, q } = this;
     let k = 0;
     for (let j = -1; j <= nz + 1; j++) {
@@ -77,6 +98,7 @@ export class TerrainMesh {
         spline.nearest(x, z, q);
         const past = Math.max(0, -q.s - 30, q.s - spline.length - 60);
         let off = Math.hypot(q.d, past) - spline.widthAt(q.s);
+        micro.set(this.mountain.reliefTerms(x, z, q.s), k * 4);
         let d = q.d;
         let tx = q.tx;
         let tz = q.tz;
@@ -108,6 +130,7 @@ export class TerrainMesh {
     g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     g.setAttribute('aRun', new THREE.BufferAttribute(run, 3));
     g.setAttribute('aSnow', new THREE.BufferAttribute(snow, 2));
+    g.setAttribute('aMicro', new THREE.BufferAttribute(micro, 4));
     g.setIndex(new THREE.BufferAttribute(index, 1));
     const mesh = new THREE.Mesh(g, this.material);
     mesh.receiveShadow = true;
@@ -115,8 +138,10 @@ export class TerrainMesh {
     return mesh;
   }
 
-  /** Height of the *rendered* triangles beside the run, so tracks and board sit exactly on the snow. */
-  renderedHeight(x: number, z: number): number {
+  /** Height of the *rendered* triangles beside the run, bumps included, so tracks and board sit exactly on the snow. */
+  renderedHeight(x: number, z: number): number { return this.smoothHeight(x, z) + this.bumps.drawn(x, z); }
+
+  private smoothHeight(x: number, z: number): number {
     const { field } = this.mountain;
     const gx = (x - field.minX) / NEAR;
     const gz = (z - field.minZ) / NEAR;
@@ -138,6 +163,8 @@ export class TerrainMesh {
   dispose(): void {
     for (const m of this.group.children) (m as THREE.Mesh).geometry.dispose();
     this.material.dispose();
+    (this.patch.material as THREE.Material).dispose();
+    this.bumps.dispose();
     this.shade.uShade.value.dispose();
   }
 }

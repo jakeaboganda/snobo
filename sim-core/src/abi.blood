@@ -1,0 +1,230 @@
+//! What the browser calls. Every argument is a number, a handle or a flat array in this module's own
+//! memory, so nothing is copied or allocated on the way in or out. The layouts here are mirrored in
+//! src/engine/layout.ts.
+namespace carve
+
+/// Keeps every export alive in the build.
+pub fn root() -> u32 { 1 }
+
+/// Build a mountain and an idle simulation on it. Answers 0 when there is no room.
+@export("sim_new")
+pub fn sim_new(grid: [f32], world: [f64]) -> u64 {
+    match std.hot.try_box_new_shared<Sim>(move sim_make(move read_world(grid, world))) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+@export("sim_free")
+pub fn sim_free(handle: u64) -> u32 { if std.hot.try_box_drop<Sim>(handle) { 1 } else { 0 } }
+
+/// options: loops, top, riders, seed, sidecut, edge length, stiffness, regular, x, z, yaw, speed, condition of the slope
+@export("sim_start")
+pub fn sim_start(handle: u64, mut snow: [f32], options: [f64], mut out: [f64]) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    let o = options
+    let opt = Options { loops: o[0] == 1.0, top: o[1] == 1.0, riders: o[2].to_u64(), seed: o[3].to_i64(), slope: o[12].to_i32(), board: board_new(o[4], o[5], o[6], o[7] == 1.0) }
+    m.start(mut snow, opt, o[8], o[9], o[10], o[11])
+    report(m, mut out)
+}
+
+@export("sim_step")
+pub fn sim_step(handle: u64, mut snow: [f32], control: [f64], mut out: [f64]) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    m.now.hush()
+    m.step(mut snow, read_control(control, 0))
+    report(m, mut out)
+}
+
+/// Ride up to `ticks` recorded ticks again. Answers how many there were.
+@export("sim_replay")
+pub fn sim_replay(handle: u64, mut snow: [f32], ticks: u32, mut out: [f64]) -> u32 {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return 0 }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    let done: u32 = 0
+    while done < ticks {
+        m.now.hush()
+        if !m.replay(mut snow) { break }
+        done += 1
+    }
+    report(m, mut out)
+    done
+}
+
+/// Make this moment one that can be returned to exactly.
+@export("sim_keep")
+pub fn sim_keep(handle: u64, snow: [f32]) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    m.keep(snow)
+}
+
+/// Go to the best place to ride on to `tick` from, or, when `exact`, to the key itself.
+@export("sim_jump")
+pub fn sim_jump(handle: u64, mut snow: [f32], tick: f64, exact: u32, mut out: [f64]) -> f64 {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return -1.0 }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    let at = m.jump(mut snow, tick.to_u64(), exact != 0).to_f64()
+    m.now.hush()
+    m.now.meetings.clear()
+    report(m, mut out)
+    at
+}
+
+@export("sim_trim")
+pub fn sim_trim(handle: u64, tick: f64) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    m.trim(tick.to_u64())
+}
+
+/// Rectangles of snow changed since the last call.
+@export("sim_dirty")
+pub fn sim_dirty(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return 0 }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    m.snow.take_dirty(mut out).to_u32()
+}
+
+@export("sim_paint")
+pub fn sim_paint(handle: u64, mut snow: [f32], x: f64, z: f64, radius: f64, loose: f64, pack: f64, trench: f64, ice: f64) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    m.snow.paint(mut snow, x, z, radius, loose, pack, trench, ice)
+}
+
+/// Height, both slopes and the snow type at a point.
+@export("sim_ground")
+pub fn sim_ground(handle: u64, x: f64, z: f64, mut out: [f64]) {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    let g = m.world.heights.sample(x, z)
+    out[0] = g.h
+    out[1] = g.hx
+    out[2] = g.hz
+    out[3] = m.world.surface_at(x, z).to_f64()
+}
+
+pub const AGENT_STRIDE: u64 = 46
+
+/// Everyone else on the run, AGENT_STRIDE numbers each.
+@export("sim_agents")
+pub fn sim_agents(handle: u64, mut out: [f64]) -> u32 {
+    let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return 0 }
+    defer { std.hot.box_put<Sim>(handle, move m) }
+    let n = m.now.crowd.agents.len()
+    for i in 0..n {
+        let a = m.now.crowd.agents[i]
+        let o = i * AGENT_STRIDE
+        out[o] = a.id.to_f64()
+        out[o + 1] = a.kind.to_f64()
+        out[o + 2] = flag(a.ski)
+        out[o + 3] = a.act.to_f64()
+        out[o + 4] = a.t
+        out[o + 5] = a.until
+        out[o + 6] = a.s
+        out[o + 7] = a.d
+        out[o + 8] = a.rel
+        out[o + 9] = a.board
+        out[o + 10] = a.speed
+        out[o + 11] = a.lean
+        out[o + 12] = a.side
+        out[o + 13] = a.slip
+        out[o + 14] = a.scrub
+        out[o + 15] = a.startle
+        out[o + 16] = a.pole
+        out[o + 17] = a.grade
+        out[o + 18] = a.x
+        out[o + 19] = a.z
+        out[o + 20] = a.vx
+        out[o + 21] = a.vz
+        out[o + 22] = a.tx
+        out[o + 23] = a.tz
+        out[o + 24] = a.hue
+        out[o + 25] = a.hold
+        out[o + 26] = a.mass
+        out[o + 27] = a.target
+        let p = strike(m.world, m.now.crowd.slope, a)
+        out[o + 28] = p.y
+        out[o + 29] = p.pitch
+        out[o + 30] = p.roll
+        out[o + 31] = p.hip
+        out[o + 32] = p.knee
+        out[o + 33] = p.twist
+        out[o + 34] = p.look
+        out[o + 35] = p.arm_l
+        out[o + 36] = p.arm_r
+        out[o + 37] = p.phase
+        out[o + 38] = a.skill
+        out[o + 39] = a.stance
+        out[o + 40] = a.stamina
+        out[o + 41] = a.caution
+        out[o + 42] = a.crud
+        out[o + 43] = a.ice
+        out[o + 44] = a.lift
+        out[o + 45] = a.dip
+    }
+    n.to_u32()
+}
+
+@inline fn flag(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// Where each part of the report begins.
+pub const OUT_TRIP: u64 = 64
+pub const OUT_EVENTS: u64 = 96
+pub const OUT_MOMENTS: u64 = 128
+pub const OUT_MEETINGS: u64 = 160
+pub const MOST_MEETINGS: u64 = 32
+pub const OUT_EXTRA: u64 = 384
+pub const OUT_SIZE: u64 = 392
+
+fn list(events: Vec<i32>, at: u64, mut out: [f64]) {
+    let n = if events.len() < 31 { events.len() } else { 31 }
+    out[at] = n.to_f64()
+    for i in 0..n { out[at + 1 + i] = events[i].to_f64() }
+}
+
+/// Write the whole visible state into one flat buffer.
+fn report(m: Sim, mut out: [f64]) {
+    let s = m.now.rider
+    let v: [f64; 64] = [
+        s.x, s.y, s.z, s.vx, s.vy, s.vz, s.yaw, s.yaw_rate, s.fx, s.fy, s.fz, s.rx, s.ry, s.rz, s.nx, s.ny,
+        s.nz, s.speed, s.edge, s.inclination, s.angulation, s.natural, s.balanced, s.stability, s.com, s.g_eff, s.ice, s.turn_side, s.slip_signed, s.slip, s.radius, s.required,
+        s.available, s.lateral, s.g_force, s.normal_load, s.unweight, s.camber, s.edge_lock, s.chatter, s.balance, s.pitch, s.knee, s.fore_aft, s.distance, s.time, s.air, s.act,
+        flag(s.washing), flag(s.pure), s.failure.to_f64(), s.surface.to_f64(), s.binding.to_f64(), s.fall.kind.to_f64(), s.fall.side, flag(s.fall.rising), s.fall.t, s.fall.impact, s.fall.cause.to_f64(), m.now.along.s,
+        m.now.along.d, m.now.along.tx, m.now.along.tz, m.tick.to_f64(),
+    ]
+    for i in 0u64..64 { out[i] = v[i] }
+    out[OUT_EXTRA] = s.hop
+    out[OUT_EXTRA + 1] = s.compression
+    out[OUT_EXTRA + 2] = s.crud
+    let d = m.now.trip
+    let grades: f64 = 0.0
+    let place: f64 = 1.0
+    // Three grades fit in one number, in base four, shifted by one so that zero means none.
+    for i in 0..d.grades.len() { grades += (d.grades[i] + 1).to_f64() * place; place *= 4.0 }
+    let t: [f64; 32] = [
+        d.phase.to_f64(), d.t, d.leg.to_f64(), d.time, d.along, d.v, d.since_kick, flag(d.pushing), d.kicks.to_f64(), d.gate, flag(d.ticket), d.chair, d.bar,
+        d.swing_a, d.swing_va, d.swing_b, d.swing_vb, d.last_s, d.last_v, flag(d.glide.on), d.glide.then.to_f64(), d.max_edge, d.falls.to_f64(), flag(d.down), flag(d.hit_chair),
+        grades, d.runs.to_f64(), m.tape.start.to_f64(), m.tape.end.to_f64(), m.tape.keys.len().to_f64(), m.now.crowd.agents.len().to_f64(), 0.0,
+    ]
+    for i in 0u64..32 { out[OUT_TRIP + i] = t[i] }
+    list(s.events, OUT_EVENTS, mut out)
+    list(d.events, OUT_MOMENTS, mut out)
+    let n = m.now.meetings.len()
+    if n > MOST_MEETINGS - 1 { n = MOST_MEETINGS - 1 }
+    out[OUT_MEETINGS] = n.to_f64()
+    for i in 0..n {
+        let e = m.now.meetings[i]
+        let o = OUT_MEETINGS + 1 + i * 7
+        out[o] = e.type.to_f64()
+        out[o + 1] = e.agent.to_f64()
+        out[o + 2] = e.x
+        out[o + 3] = e.z
+        out[o + 4] = e.speed
+        out[o + 5] = e.cause.to_f64()
+        out[o + 6] = e.outcome.to_f64()
+    }
+}

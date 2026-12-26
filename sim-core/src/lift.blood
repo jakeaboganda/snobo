@@ -1,0 +1,429 @@
+//! Chairlifts and the trip round the resort. Ports of LiftSystem.ts (the parts that decide where the
+//! player is), LiftCrowd.ts (the people on the ramp) and ResortLoopState.ts.
+namespace carve
+
+const GAUGE: f64 = 2.1
+const LOAD_A: f64 = 4.5
+const UNLOAD_A: f64 = -6.0
+const HANGER: f64 = 3.0
+const SEAT: f64 = -0.28
+const CLOCK_STEP: f64 = 0.5
+const LANE_START: f64 = -12.0
+const LANE_LENGTH: f64 = 16.5
+const GATE_AT: f64 = 7.0
+const WAIT_AT: f64 = 13.9
+const STRAP_TIME: f64 = 2.2
+
+/// One detachable quad; everything about it is a function of time.
+pub struct Lift {
+    base: Station, top: Station, length: f64, circuit: f64, period: f64, interval: f64, ride_time: f64,
+    load_s: f64, unload_s: f64, load_clock: f64,
+    px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>, cum: Vec<f64>, clock: Vec<f64>, towers: Vec<f64>,
+}
+
+pub fn read_lift(mut r: Reader, data: [f64]) -> Lift {
+    let base = read_station(mut r, data)
+    let top = read_station(mut r, data)
+    let length = r.next(data)
+    let circuit = r.next(data)
+    let period = r.next(data)
+    let interval = r.next(data)
+    let ride_time = r.next(data)
+    let load_s = r.next(data)
+    let unload_s = r.next(data)
+    let load_clock = r.next(data)
+    let px = r.list(data)
+    let py = r.list(data)
+    let pz = r.list(data)
+    let cum = r.list(data)
+    let clock = r.list(data)
+    let towers = r.list(data)
+    Lift { base, top, length, circuit, period, interval, ride_time, load_s, unload_s, load_clock, px, py, pz, cum, clock, towers }
+}
+
+@overflow(wrap)
+fn mix(h: u32, v: i64) -> u32 {
+    let a = (h ^ v.to_u32()) * 0x85ebca6bu32
+    a = a ^ (a >> 13)
+    a = a * 0xc2b2ae35u32
+    a ^ (a >> 16)
+}
+/// Mixes integers into 0..1.
+fn roll3(a: i64, b: i64, c: i64) -> f64 { mix(mix(mix(0x9e3779b9u32, a), b), c).to_f64() / 4294967296.0 }
+
+fn modulo(a: f64, m: f64) -> f64 { a - (a / m).floor() * m }
+
+/// Chairs detach and crawl through the stations.
+fn Lift.speed_at(l: Lift, s: f64) -> f64 {
+    let half = l.length + PI * GAUGE
+    let u = modulo(s, half)
+    let out = fmax(0.0, fmin(u - 14.0, l.length - 14.0 - u))
+    fmin(5.0, (1.0 + 2.0 * 0.9 * out).sqrt())
+}
+
+/// The last index whose value is at or below `v`.
+fn find(list: Vec<f64>, v: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len() - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if list[m] <= v { lo = m } else { hi = m }
+    }
+    lo
+}
+
+fn Lift.distance_at(l: Lift, age: f64) -> f64 {
+    let t = modulo(age + l.load_clock, l.period)
+    let lo = find(l.clock, t)
+    (lo.to_f64() + (t - l.clock[lo]) / (l.clock[lo + 1] - l.clock[lo])) * CLOCK_STEP
+}
+
+@derive(Copy) struct Grip { x: f64, y: f64, z: f64, tx: f64, ty: f64, tz: f64 }
+
+/// Grip position on the uphill cable, the only part the player ever rides.
+fn Lift.grip_at(l: Lift, s: f64) -> Grip {
+    let u = clamp(s, 0.0, l.length)
+    let lo = find(l.cum, u)
+    let hi = lo + 1
+    let len = l.cum[hi] - l.cum[lo]
+    if len == 0.0 { len = 1.0 }
+    let t = (u - l.cum[lo]) / len
+    Grip {
+        x: l.px[lo] + (l.px[hi] - l.px[lo]) * t - l.base.uz * GAUGE,
+        y: l.py[lo] + (l.py[hi] - l.py[lo]) * t,
+        z: l.pz[lo] + (l.pz[hi] - l.pz[lo]) * t + l.base.ux * GAUGE,
+        tx: (l.px[hi] - l.px[lo]) / len, ty: (l.py[hi] - l.py[lo]) / len, tz: (l.pz[hi] - l.pz[lo]) / len,
+    }
+}
+
+fn Lift.last_chair(l: Lift, time: f64) -> f64 { (time / l.interval + 0.000000001).floor() }
+fn Lift.until_next(l: Lift, time: f64) -> f64 { (l.last_chair(time) + 1.0) * l.interval - time }
+
+/// Seats taken on a departure, one bit each.
+fn passengers(seed: i64, k: i64) -> u32 {
+    let v = roll3(seed, k, 77)
+    if v < 0.42 { 0 } else if v < 0.62 { 12 } else if v < 0.8 { 8 } else if v < 0.93 { 4 } else { 13 }
+}
+
+/// Whether someone who has just got off the lift stands within reach of (x, z). `own` is the player's chair.
+fn Lift.ramp_blocked(l: Lift, time: f64, seed: i64, own: f64, x: f64, z: f64) -> bool {
+    let side = l.top.exit
+    let now = time - l.ride_time
+    let first = (now / l.interval).floor()
+    let seats: [f64; 4] = [-0.84, -0.28, 0.28, 0.84]
+    for back in 0i64..4 {
+        let k = first - back.to_f64()
+        let mask = passengers(seed, k.to_i64())
+        if mask == 0 || k == own { continue }
+        let t = now - k * l.interval
+        let fell = roll3(seed, k.to_i64(), 91) < 0.15
+        if fell && t > 4.4 { t = if t < 13.4 { 4.4 } else { t - 9.0 } }
+        // Metres travelled: off the seat, faster down the ramp, then an easy cruise.
+        let m: f64 = if t < 3.0 { 1.9 * t + 0.45 * t * t } else { 9.75 + 4.2 * (t - 3.0) }
+        for seat in 0u64..4 {
+            if mask & (1u32 << seat.to_u32()) == 0 { continue }
+            let offset = seats[seat]
+            let r0 = 2.1 + offset
+            let pa: [f64; 6] = if side != 0.0 { [UNLOAD_A, 9.0, 17.0, 11.0, -22.0, -60.0] } else { [UNLOAD_A, 9.0, 18.0, 30.0, 0.0, 0.0] }
+            let pr: [f64; 6] = if side != 0.0 { [r0, r0, side * (9.0 + offset), side * (15.5 + offset), side * (15.0 + offset), side * (15.0 + offset * 3.0)] }
+                else { [r0, r0, 5.0 + offset, 8.0 + offset, 0.0, 0.0] }
+            let left = m + (if fell { offset * 0.8 } else { 0.0 })
+            let legs: u64 = if side != 0.0 { 6 } else { 4 }
+            for i in 1..legs {
+                let da = pa[i] - pa[i - 1]
+                let dr = pr[i] - pr[i - 1]
+                let len = hyp(da, dr)
+                if left > len { left -= len; continue }
+                let at = l.top.at(pa[i - 1] + da * (left / len), pr[i - 1] + dr * (left / len))
+                if hyp(at.x - x, at.z - z) < 0.75 { return true }
+                break
+            }
+        }
+    }
+    false
+}
+
+fn lane_r(a: f64) -> f64 { 6.5 + (2.1 + SEAT - 6.5) * ease((a + 8.0) / (LOAD_A + 7.0)) }
+fn lane_turn(a: f64) -> f64 { atan((lane_r(a + 0.1) - lane_r(a - 0.1)) / 0.2) }
+
+// --- The loop ---
+
+pub const CORRAL: i32 = 0
+pub const LOADING: i32 = 1
+pub const RIDING_UP: i32 = 2
+pub const UNLOADING: i32 = 3
+pub const STRAPPING: i32 = 4
+pub const RIDING: i32 = 5
+
+pub const LV_KICK: i32 = 0
+pub const LV_GATE: i32 = 1
+pub const LV_LOAD: i32 = 2
+pub const LV_BAR: i32 = 3
+pub const LV_SHEAVE: i32 = 4
+pub const LV_SKIP: i32 = 5
+pub const LV_UNLOAD: i32 = 6
+pub const LV_UNLOADED: i32 = 7
+pub const LV_TRANSFER: i32 = 8
+pub const LV_CLICK: i32 = 9
+pub const LV_DROP_IN: i32 = 10
+pub const LV_ARRIVE: i32 = 11
+
+const TO_CORRAL: i32 = 0
+const TO_STRAP: i32 = 1
+const TO_TRANSFER: i32 = 2
+
+@derive(Copy) struct Glide {
+    on: bool = false, x0: f64 = 0.0, z0: f64 = 0.0, x1: f64 = 0.0, z1: f64 = 0.0, mx0: f64 = 0.0, mz0: f64 = 0.0, mx1: f64 = 0.0, mz1: f64 = 0.0,
+    yaw0: f64 = 0.0, yaw1: f64 = 0.0, t: f64 = 0.0, time: f64 = 1.0, binding: i32 = 0, then: i32 = 0,
+}
+
+/// Everything that changes as the player goes round.
+pub struct Loop {
+    seed: i64, phase: i32 = 0, t: f64 = 0.0, leg: u64 = 0, time: f64 = 0.0, along: f64 = 0.0, v: f64 = 0.0, since_kick: f64 = 9.0,
+    pushing: bool = false, kicks: u32 = 0, gate: f64 = 0.0, ticket: bool = false, chair: f64 = 0.0, bar: f64 = 0.0,
+    swing_a: f64 = 0.0, swing_va: f64 = 0.0, swing_b: f64 = 0.0, swing_vb: f64 = 0.0, last_s: f64 = 0.0, last_v: f64 = 0.0,
+    glide: Glide = Glide {}, max_edge: f64 = 0.0, falls: u32 = 0, down: bool = false, hit_chair: bool = false,
+    grades: Vec<i32>, runs: u32 = 0, events: Vec<i32>,
+}
+
+pub fn loop_new(seed: i64) -> Loop {
+    let n = if seed < 0 { -seed } else { seed }
+    // Somewhere in the middle of the lift's day, different for every seed.
+    Loop { seed, time: 600.0 + (n % 97).to_f64() * 1.7, grades: [], events: [] }
+}
+
+pub fn Loop.on_chair(d: Loop) -> bool { d.phase == LOADING || d.phase == RIDING_UP }
+
+fn Loop.go(mut d: Loop, phase: i32) { d.phase = phase; d.t = 0.0 }
+
+pub fn Loop.enter_corral(mut d: Loop, w: World, mut p: Rider) {
+    d.go(CORRAL)
+    d.along = 0.0
+    d.v = 0.6
+    d.gate = 0.0
+    d.ticket = false
+    d.since_kick = 9.0
+    d.pushing = false
+    d.glide = Glide {}
+    d.bar = 0.0
+    let base = w.route[d.leg].base
+    let at = base.at(LANE_START, lane_r(LANE_START))
+    p.place(w, at.x, at.z, base.yaw(), 0.0, SKATE)
+}
+
+/// Coming off the hill into the corral area.
+pub fn Loop.arrive(mut d: Loop, w: World, mut p: Rider) {
+    d.leg = 0
+    d.runs += 1
+    d.grades.clear()
+    d.go(CORRAL)
+    let base = w.route[0].base
+    d.glide_to(p, base.at(LANE_START, lane_r(LANE_START)), base.yaw(), 0.6, SKATE, TO_CORRAL)
+    d.events.push(LV_ARRIVE)
+}
+
+pub fn Loop.drop_in(mut d: Loop, w: World, mut p: Rider) {
+    let at = w.piste.at(1.0, 0.0)
+    d.glide = Glide {}
+    d.go(RIDING)
+    p.place(w, at.x, at.z, atan2(at.tx, -at.tz), 2.4, STRAPPED)
+    d.events.push(LV_DROP_IN)
+}
+
+pub fn Loop.step(mut d: Loop, w: World, mut p: Rider, mut field: Snow, mut data: [f32], c: Control) {
+    d.t += DT
+    d.time += DT
+    if d.glide.on { d.step_glide(w, mut p); return }
+    if d.phase == RIDING { p.step(w, mut field, mut data, c) }
+    else if d.phase == CORRAL { d.skate(w, mut p, c) }
+    else if d.phase == UNLOADING { d.unload(w, mut p, mut field, mut data, c) }
+    else if d.phase == STRAPPING { d.strap(w, mut p) }
+    else { d.ride(w, mut p, c) }
+}
+
+/// Coast smoothly from here to somewhere, arriving with a heading and a speed.
+fn Loop.glide_to(mut d: Loop, s: Rider, to: Point, yaw: f64, speed: f64, binding: i32, then: i32) {
+    let dist = hyp(to.x - s.x, to.z - s.z)
+    let time = clamp((2.0 * dist) / (s.speed + speed + 1.2), 1.2, 5.0)
+    let k = fmin(1.0, (1.3 * dist) / fmax(0.1, s.speed * time))
+    d.glide = Glide {
+        on: true, x0: s.x, z0: s.z, x1: to.x, z1: to.z, mx0: s.vx * time * k, mz0: s.vz * time * k,
+        mx1: sin(yaw) * speed * time, mz1: -cos(yaw) * speed * time,
+        yaw0: s.yaw, yaw1: s.yaw + wrap_angle(yaw - s.yaw), t: 0.0, time, binding, then,
+    }
+}
+
+fn hermite(t: f64, a: f64, ma: f64, b: f64, mb: f64) -> f64 {
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * a + (t3 - 2.0 * t2 + t) * ma + (3.0 * t2 - 2.0 * t3) * b + (t3 - t2) * mb
+}
+fn hermite_rate(t: f64, time: f64, a: f64, ma: f64, b: f64, mb: f64) -> f64 {
+    let t2 = t * t
+    ((6.0 * t2 - 6.0 * t) * a + (3.0 * t2 - 4.0 * t + 1.0) * ma + (6.0 * t - 6.0 * t2) * b + (3.0 * t2 - 2.0 * t) * mb) / time
+}
+
+fn Loop.step_glide(mut d: Loop, w: World, mut p: Rider) {
+    d.glide.t = fmin(d.glide.time, d.glide.t + DT)
+    let g = d.glide
+    let t = g.t / g.time
+    p.carry(w, hermite(t, g.x0, g.mx0, g.x1, g.mx1), hermite(t, g.z0, g.mz0, g.z1, g.mz1), g.yaw0 + (g.yaw1 - g.yaw0) * ease(t),
+        hermite_rate(t, g.time, g.x0, g.mx0, g.x1, g.mx1), hermite_rate(t, g.time, g.z0, g.mz0, g.z1, g.mz1), 0.0, g.binding, 1.0)
+    if t < 1.0 { return }
+    d.glide = Glide {}
+    if g.then == TO_CORRAL { d.enter_corral(w, mut p) }
+    else if g.then == TO_STRAP { d.go(STRAPPING) }
+    else {
+        d.leg += 1
+        d.events.push(LV_TRANSFER)
+        d.enter_corral(w, mut p)
+    }
+}
+
+/// Whether the way to the red line is clear: the last chair has gone and the next is not too close.
+fn may_load(line: Lift, time: f64) -> bool {
+    let next = line.until_next(time)
+    next > 2.8 && line.interval - next > 0.4
+}
+
+fn Loop.skate(mut d: Loop, w: World, mut p: Rider, c: Control) {
+    let line = w.route[d.leg]
+    // A push: weight driven forward over the front foot, or a sharp drive up from the knee.
+    let want = c.fore_aft > 0.3 || c.vertical > 0.6
+    d.since_kick += DT
+    if want && d.since_kick > (if d.pushing { 0.85 } else { 0.45 }) {
+        d.since_kick = 0.0
+        d.kicks += 1
+        d.events.push(LV_KICK)
+    }
+    d.pushing = want
+    if d.since_kick < 0.32 { d.v += 3.6 * DT }
+    d.v = clamp(d.v - (0.42 + 0.12 * d.v) * DT, 0.0, 2.6)
+    if d.along < WAIT_AT + 0.05 && !may_load(line, d.time) { d.v = fmin(d.v, (2.0 * 2.2 * fmax(0.0, WAIT_AT - d.along)).sqrt()) }
+    d.v = fmin(d.v, (2.0 * 2.2 * fmax(0.0, LANE_LENGTH - d.along)).sqrt() + 0.02)
+    d.along = fmin(LANE_LENGTH, d.along + d.v * DT)
+    // The lane reads the pass through the jacket.
+    if !d.ticket && d.along > GATE_AT - 1.6 { d.ticket = true; d.events.push(LV_GATE) }
+    let open: f64 = if d.ticket && d.along < GATE_AT + 1.4 { 1.0 } else { 0.0 }
+    d.gate += clamp(open - d.gate, -4.0 * DT, 6.0 * DT)
+    let a = LANE_START + d.along
+    let at = line.base.at(a, lane_r(a))
+    let yaw = line.base.yaw() + lane_turn(a)
+    p.carry(w, at.x, at.z, yaw, sin(yaw) * d.v, -cos(yaw) * d.v, 0.0, SKATE, fmin(1.0, d.since_kick / 0.8))
+    let k = line.last_chair(d.time)
+    if line.last_chair(d.time - DT) != k && d.along > WAIT_AT + 0.3 {
+        d.chair = k
+        d.swing_a = 0.0
+        d.swing_va = 0.32
+        d.swing_b = 0.0
+        d.swing_vb = 0.0
+        d.last_s = line.load_s
+        d.last_v = line.speed_at(line.load_s)
+        d.go(LOADING)
+        d.events.push(LV_LOAD)
+    }
+}
+
+/// Seat position now: the grip on the cable, and the chair hanging and swinging from it.
+fn Loop.ride(mut d: Loop, w: World, mut p: Rider, c: Control) {
+    let line = w.route[d.leg]
+    if c.skip && d.phase == RIDING_UP {
+        let target = d.chair * line.interval + line.ride_time - 9.0
+        if d.time < target {
+            d.time = target
+            d.swing_a = 0.0
+            d.swing_va = 0.0
+            d.swing_b = 0.0
+            d.swing_vb = 0.0
+            d.last_s = line.distance_at(d.time - d.chair * line.interval)
+            d.last_v = line.speed_at(d.last_s)
+            d.events.push(LV_SKIP)
+        }
+    }
+    let age = d.time - d.chair * line.interval
+    let s = line.distance_at(age)
+    let v = line.speed_at(s)
+    // A pendulum on a 3 m hanger, driven by the line speeding up, sheaves going by, and the wind.
+    let crossed = false
+    for i in 0..line.towers.len() { if line.towers[i] > d.last_s && line.towers[i] <= s { crossed = true } }
+    if crossed {
+        d.swing_va += 0.13
+        d.swing_vb += 0.03
+        d.events.push(LV_SHEAVE)
+    }
+    let up = ease((s - 20.0) / 60.0) * ease((line.length - s - 20.0) / 60.0)
+    let climbed = clamp(age / line.ride_time, 0.0, 1.0)
+    let wind = up * (0.6 + 0.6 * climbed) * 0.05 * (sin(d.time * 0.37 + 1.0) + sin(d.time * 0.83) + 0.6 * sin(d.time * 2.1))
+    let k = 9.81 / HANGER
+    let held = 1.0 - up
+    d.swing_va += (-k * d.swing_a - (0.55 + 3.0 * held) * d.swing_va - (v - d.last_v) / DT / HANGER + wind) * DT
+    d.swing_vb += (-k * d.swing_b - (0.5 + 3.0 * held) * d.swing_vb + 0.7 * wind) * DT
+    d.swing_a += d.swing_va * DT
+    d.swing_b += d.swing_vb * DT
+    d.last_s = s
+    d.last_v = v
+    let lowered = d.bar
+    let wanted: f64 = if age > 3.4 && s < line.unload_s - 16.0 { 1.0 } else { 0.0 }
+    d.bar = clamp(d.bar + sgn(wanted - d.bar) * DT * 1.1, 0.0, 1.0)
+    if (lowered < 1.0 && d.bar == 1.0) || (lowered > 0.0 && d.bar == 0.0) { d.events.push(LV_BAR) }
+
+    if age >= line.ride_time {
+        // Stand up off the seat at the top of the ramp.
+        let at = line.top.at(UNLOAD_A, 2.1 + SEAT)
+        p.place(w, at.x, at.z, line.top.yaw(), 1.9, ONE_FOOT)
+        d.max_edge = 0.0
+        d.falls = 0
+        d.down = false
+        d.hit_chair = false
+        d.go(UNLOADING)
+        d.events.push(LV_UNLOAD)
+        return
+    }
+    let g = line.grip_at(s)
+    let along = sin(d.swing_a) * HANGER
+    let across = sin(d.swing_b) * HANGER + SEAT
+    let sit = ease(if d.phase == LOADING { age / 0.7 } else { 1.0 })
+    let x = g.x + line.base.ux * along - line.base.uz * across
+    let z = g.z + line.base.uz * along + line.base.ux * across
+    let seat = g.y - HANGER * cos(d.swing_a) * cos(d.swing_b)
+    p.carry(w, x, z, line.base.yaw(), g.tx * v, g.tz * v, fmax(0.0, seat - w.heights.sample(x, z).h) * sit, SEATED, d.bar)
+    p.vy = g.ty * v
+    if d.phase == LOADING && age > 5.0 { d.go(RIDING_UP) }
+}
+
+fn Loop.unload(mut d: Loop, w: World, mut p: Rider, mut field: Snow, mut data: [f32], c: Control) {
+    let line = w.route[d.leg]
+    let top = line.top
+    p.step(w, mut field, mut data, c)
+    let fell = p.fall.kind >= 0
+    if fell && !d.down { d.falls += 1 }
+    d.down = fell
+    if !fell { d.max_edge = fmax(d.max_edge, p.edge.abs()) }
+    let at = top.local(p.x, p.z)
+    if !fell {
+        let off = at.r - (2.1 + SEAT)
+        let right: f64 = if off < 0.0 { -1.0 } else { 1.0 }
+        if at.a < 7.0 && off.abs() > 3.0 && p.speed > 0.8 && d.falls < 2 { p.start_fall(FALL_STEP, right, RAMP_EDGE) }
+        else if !d.hit_chair && at.a < 0.0 && (at.r - 2.1).abs() < 1.8 && d.time > (d.chair + 1.0) * line.interval + line.ride_time {
+            d.hit_chair = true
+            p.start_fall(FALL_STEP, 1.0, CHAIR)
+        } else if p.speed > 0.8 && d.falls == 0 && line.ramp_blocked(d.time, d.seed, d.chair, p.x, p.z) { p.start_fall(FALL_STEP, right, BUMPED) }
+    }
+    // Clear of the ramp, or wandered off it altogether.
+    if p.fall.kind < 0 && (at.a > 10.0 || at.r.abs() > 14.0 || at.a < -14.0 || d.t > 45.0) {
+        d.grades.push(if d.falls > 0 { 2 } else if d.max_edge > ONE_FOOT_EDGE * 0.75 { 1 } else { 0 })
+        d.events.push(LV_UNLOADED)
+        if d.leg + 1 < w.route.len() { d.glide_to(p, top.at(19.0, 5.0), top.yaw(), 1.5, ONE_FOOT, TO_TRANSFER) }
+        else {
+            let to = w.piste.at(1.0, 0.0)
+            d.glide_to(p, Point { x: to.x, z: to.z }, atan2(to.tx, -to.tz), 0.0, ONE_FOOT, TO_STRAP)
+        }
+    }
+}
+
+fn Loop.strap(mut d: Loop, w: World, mut p: Rider) {
+    let clicks: [f64; 4] = [0.7, 1.05, 1.4, 1.75]
+    for i in 0u64..4 { if d.t >= clicks[i] && d.t - DT < clicks[i] { d.events.push(LV_CLICK) } }
+    p.carry(w, p.x, p.z, p.yaw, 0.0, 0.0, 0.0, RATCHET, fmin(1.0, d.t / STRAP_TIME))
+    if d.t >= STRAP_TIME { d.drop_in(w, mut p) }
+}

@@ -2,7 +2,7 @@ import type { Camera } from 'three';
 import type { Meeting } from '../physics/CollisionResolver.ts';
 import type { LiftLine } from '../resort/LiftSystem.ts';
 import type { LoopEvent } from '../resort/ResortLoopState.ts';
-import type { Agent } from '../traffic/riders.ts';
+import type { AgentView } from '../traffic/riders.ts';
 import type { EdgeSynth } from './EdgeSynth.ts';
 
 const VOICES = 5;
@@ -101,7 +101,7 @@ export class ResortSynth {
   }
 
   /** `chair` is null on the ground, otherwise how far up the lift the rider is, 0..1. */
-  update(camera: Camera, ears: { x: number; y: number; z: number }, agents: readonly Agent[], route: readonly LiftLine[], chair: number | null, time: number): void {
+  update(camera: Camera, ears: { x: number; y: number; z: number }, agents: readonly AgentView[], route: readonly LiftLine[], chair: number | null, time: number): void {
     if (!this.ready()) return;
     const { ctx } = this;
     const t = ctx!.currentTime;
@@ -124,7 +124,7 @@ export class ResortSynth {
       if (!n) { v.gain.gain.setTargetAtTime(0, t, 0.08); continue; }
       const { a } = n;
       const skid = a.act === 'tumble' ? 1 : Math.min(1, a.slip / 30);
-      v.gain.gain.setTargetAtTime(Math.min(1, a.speed / 9) * (0.12 + 0.55 * skid + (a.kind === 'carver' ? 0.2 : 0)), t, 0.05);
+      v.gain.gain.setTargetAtTime(Math.min(1, a.speed / 9) * (0.12 + 0.55 * skid + 0.25 * Math.max(0, a.skill - 0.6)), t, 0.05);
       // A clean edge hisses high, a skid scrapes low.
       v.band.frequency.setTargetAtTime(a.act === 'tumble' ? 260 : 620 + 2300 * (1 - skid) * Math.min(1, a.speed / 13), t, 0.05);
       v.chop.gain.setTargetAtTime(0.65, t, 0.05);

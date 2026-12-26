@@ -4,6 +4,9 @@ import '@fontsource/barlow-semi-condensed/700.css';
 import './ui/style.css';
 import { EdgeSynth } from './audio/EdgeSynth.ts';
 import { ResortSynth } from './audio/ResortSynth.ts';
+import type { EngineKind, Player, SimEngine } from './engine/SimEngine.ts';
+import { loadModule, WasmCore } from './engine/WasmCore.ts';
+import { WasmSim } from './engine/WasmSim.ts';
 import { DemoRider } from './drills/DemoRider.ts';
 import { createDrill, DRILLS, type Drill } from './drills/drills.ts';
 import { TelemetryRecorder, type RunReport } from './drills/Telemetry.ts';
@@ -13,16 +16,18 @@ import { KeyboardController } from './input/KeyboardController.ts';
 import { neutralFrame, type InputController, type RiderControlFrame } from './input/types.ts';
 import { WebcamController } from './input/WebcamController.ts';
 import { boardParams, type BoardParams } from './physics/boards.ts';
-import { DEFAULT_BOARD, ONE_FOOT_EDGE, PHYSICS_DT, type CarvingPhysics, type FallKind, type RiderState } from './physics/CarvingPhysics.ts';
+import { DEFAULT_BOARD, ONE_FOOT_EDGE, PHYSICS_DT, type FallKind, type RiderState } from './physics/CarvingPhysics.ts';
 import { FAILURE_TEXT } from './physics/failures.ts';
 import { ReplayLog } from './physics/ReplayLog.ts';
-import { REPLAY_RATES, ReplayPlayer } from './physics/ReplayPlayer.ts';
+import { REPLAY_RATES } from './physics/ReplayPlayer.ts';
 import { CAMERA_LABEL } from './render/CameraRig.ts';
 import type { LiftView } from './render/LiftScenery.ts';
+import { MAX_AGENTS } from './render/Crowd.ts';
 import { World } from './render/World.ts';
 import { loopPrompt, type UnloadGrade } from './resort/ResortLoopState.ts';
-import { ResortSim } from './resort/ResortSim.ts';
-import { SnowField } from './snow/SnowField.ts';
+import { ResortSim, type SimOptions } from './resort/ResortSim.ts';
+import { SnowField, type Rect, type SnowSource } from './snow/SnowField.ts';
+import { CONDITIONS, type SlopeCondition } from './terrain/micro.ts';
 import { COURSES, type Course } from './terrain/courses.ts';
 import { importTerrain } from './terrain/import.ts';
 import { loadBaked } from './terrain/load.ts';
@@ -38,17 +43,26 @@ type Mode = 'menu' | 'countdown' | 'running' | 'paused' | 'report' | 'replay' | 
 const STORE = 'carving-trainer';
 const query = new URLSearchParams(location.search);
 
+/** `?engine=ts` or `?engine=wasm` picks the simulation for this visit. */
+const FORCED: { engine?: EngineKind } = query.get('engine') === 'ts' ? { engine: 'ts' } : query.get('engine') === 'wasm' ? { engine: 'wasm' } : {};
+/** `?slope=fresh|chop|mogul|storm` picks the snow for this visit. */
+const SLOPE: { slope?: SlopeCondition } = CONDITIONS.some((c) => c.id === query.get('slope')) ? { slope: query.get('slope') as SlopeCondition } : {};
+
+function storedEngine(): EngineKind {
+  try { return JSON.parse(localStorage.getItem(STORE) ?? '{}').engine === 'ts' ? 'ts' : 'wasm'; } catch { return 'wasm'; }
+}
+
 function loadSettings(): Settings {
-  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'carve', roll: true, flow: 'loop', traffic: true };
+  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'carve', roll: true, flow: 'loop', traffic: true, crowd: 'normal', slope: 'chop', engine: 'wasm' };
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(STORE) ?? '{}') };
+    return { ...defaults, ...JSON.parse(localStorage.getItem(STORE) ?? '{}'), ...FORCED, ...SLOPE };
   } catch {
     return defaults;
   }
 }
 
 /** Everything the renderer reads that moves between ticks. */
-const BLEND = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'fx', 'fy', 'fz', 'rx', 'ry', 'rz', 'nx', 'ny', 'nz', 'yawRate', 'edgeAngle', 'inclination', 'angulation', 'lateralAccel', 'gForce', 'normalLoad', 'gEff', 'kneeFlex', 'foreAft', 'balance', 'air', 'act'] as const;
+const BLEND = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'fx', 'fy', 'fz', 'rx', 'ry', 'rz', 'nx', 'ny', 'nz', 'hop', 'compression', 'yawRate', 'edgeAngle', 'inclination', 'angulation', 'lateralAccel', 'gForce', 'normalLoad', 'gEff', 'kneeFlex', 'foreAft', 'balance', 'air', 'act'] as const;
 
 const FALL_TEXT: Record<FallKind, string> = {
   'edge-catch': 'Edge catch! Flatten the board before switching',
@@ -65,10 +79,22 @@ const FAST = 8;
 /** One finished trip down, kept so it can be looked at from the lift. */
 interface Lap { report: RunReport; log: ReplayLog | null }
 
+/** Whichever engine's snow is being ridden, for the renderer to hold on to. */
+class LiveSnow implements SnowSource {
+  source: SnowSource = new SnowField();
+  get data(): Float32Array { return this.source.data; }
+  takeDirty(): Rect[] { return this.source.takeDirty(); }
+}
+
 class App {
   private readonly ui = document.querySelector<HTMLDivElement>('#ui')!;
+  /** Snow of the TypeScript engine. */
   private readonly field = new SnowField();
-  private readonly world = new World(document.querySelector<HTMLCanvasElement>('#view')!, this.field);
+  private readonly snow = new LiveSnow();
+  private module: WebAssembly.Module | null = null;
+  /** The current mountain in WebAssembly memory. */
+  private core: WasmCore | null = null;
+  private readonly world = new World(document.querySelector<HTMLCanvasElement>('#view')!, this.snow);
   private readonly audio = new EdgeSynth();
   private readonly resortAudio = new ResortSynth(this.audio);
   private readonly hud = new Hud(this.ui, { fast: () => this.fastForward(), skip: () => this.skipLift(), report: () => this.lapReport() });
@@ -85,10 +111,12 @@ class App {
   private calibration: Calibration | null = null;
   private input: InputController = this.keyboard;
 
+  /** The rider's own choice, kept apart from one forced by the address or by a failure. */
+  private engineChoice: EngineKind = storedEngine();
+
   private mode: Mode = 'menu';
   private mountain: Mountain | null = null;
-  private sim: ResortSim | null = null;
-  private physics: CarvingPhysics | null = null;
+  private sim: SimEngine | null = null;
   /** Where a run in the full loop starts: from the corral, or straight at the top. */
   private begin: 'corral' | 'top' = 'corral';
   private fast = false;
@@ -97,7 +125,7 @@ class App {
   private skip = false;
   private lap: Lap | null = null;
   /** The live resort, set aside while an earlier lap is replayed. */
-  private aside: ReturnType<ResortSim['save']> | null = null;
+  private aside: unknown = null;
   private readonly gaze = { yaw: 0, pitch: -0.12 };
   private demo: DemoRider | null = null;
   private drill: Drill = createDrill('free', null as never, 'heel', 1);
@@ -106,7 +134,7 @@ class App {
   private readonly view = {} as RiderState;
   private readonly prev = Object.fromEntries(BLEND.map((k) => [k, 0])) as Record<(typeof BLEND)[number], number>;
   private log: ReplayLog | null = null;
-  private player: ReplayPlayer<ResortSim> | null = null;
+  private player: Player | null = null;
   private seekTo: number | null = null;
   private acc = 0;
   private last = 0;
@@ -139,7 +167,7 @@ class App {
     const token = ++this.loadToken;
     this.settings.course = course.id;
     this.save();
-    this.mountain = this.sim = this.physics = null;
+    this.mountain = this.sim = this.core = null;
     this.menu();
     try {
       const baked = this.imported.get(course.id) ?? (await loadBaked(course.region));
@@ -148,6 +176,8 @@ class App {
       const mountain = Mountain.create(course, baked);
       this.world.load(mountain);
       this.mountain = mountain;
+      await this.prepareEngine();
+      if (token !== this.loadToken) return;
       this.hud.setBadge(mountain.procedural ? 'Procedural Fallback — run npm run fetch-dem for GSI 5m LiDAR' : '');
       this.startDemo();
     } catch (err) {
@@ -155,6 +185,20 @@ class App {
       this.status = `This slope could not be loaded: ${(err as Error).message}`;
     }
     this.menu();
+  }
+
+  /** Put the mountain into WebAssembly memory. If that fails the TypeScript engine carries on alone. */
+  private async prepareEngine(): Promise<void> {
+    if (this.settings.engine !== 'wasm' || this.core) return;
+    const { mountain } = this;
+    try {
+      this.module ??= await loadModule(`${import.meta.env.BASE_URL}wasm/carve_sim.wasm`);
+      if (this.mountain === mountain && mountain) this.core = new WasmCore(this.module, mountain);
+    } catch (err) {
+      console.error(err);
+      this.settings.engine = 'ts';
+      this.status = 'The WebAssembly simulation could not start, so the TypeScript one is running instead.';
+    }
   }
 
   private async importFiles(files: File[]): Promise<void> {
@@ -210,7 +254,7 @@ class App {
 
   private save(): void {
     if (this.imported.has(this.settings.course)) return; // imports do not survive a reload
-    localStorage.setItem(STORE, JSON.stringify(this.settings));
+    localStorage.setItem(STORE, JSON.stringify({ ...this.settings, engine: this.engineChoice }));
   }
 
   private menu(): void {
@@ -220,9 +264,14 @@ class App {
         this.status = '';
         const { course, ...rest } = s;
         Object.assign(this.settings, rest);
+        if (rest.engine) this.engineChoice = rest.engine;
         this.save();
         if (course && course !== this.settings.course) void this.selectCourse(course);
-        else this.menu();
+        else if (rest.engine) void this.prepareEngine().then(() => { if (this.mode === 'menu') { this.startDemo(); this.menu(); } });
+        else {
+          if (rest.slope) this.startDemo();
+          this.menu();
+        }
       },
       ride: (kind) => {
         this.audio.start();
@@ -269,8 +318,10 @@ class App {
   private newSim(board: BoardParams, flow: Settings['flow'], traffic: boolean): void {
     // Every run meets different people; the seed is all a replay needs to meet the same ones.
     const seed = Number(query.get('seed')) || 1 + Math.floor(Math.random() * 1e6);
-    this.sim = new ResortSim(this.mountain!, board, this.field, { flow, traffic, seed, begin: this.begin });
-    this.physics = this.sim.physics;
+    const riders = Number(query.get('riders')) || { normal: undefined, busy: 120, packed: 250 }[this.settings.crowd];
+    const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: riders && Math.min(MAX_AGENTS, riders), slope: this.settings.slope };
+    this.sim = this.settings.engine === 'wasm' && this.core ? new WasmSim(this.mountain!, board, this.core, options) : new ResortSim(this.mountain!, board, this.field, options);
+    this.snow.source = this.sim.kind === 'wasm' ? this.core! : this.field;
     this.world.setBoard(board);
     this.player = null;
     this.lap = this.aside = null;
@@ -281,7 +332,7 @@ class App {
     const at = this.mountain!.spline.at(this.mountain!.runStart + 10);
     const start = { x: at.x, z: at.z, yaw: Math.atan2(at.tx, -at.tz), speed: 4 };
     this.sim!.reset(start.x, start.z, start.yaw, start.speed);
-    this.log = new ReplayLog(start, { ...this.sim!.board });
+    this.log = new ReplayLog(start, { ...this.sim!.board }, this.sim!.mark());
     this.sim!.clear();
     this.snapshot();
     this.acc = 0;
@@ -374,7 +425,7 @@ class App {
     const { sim } = this;
     if (!sim) return;
     this.aside = carryOn ? sim.save() : null;
-    this.player = new ReplayPlayer(log, sim);
+    this.player = sim.open(log);
     this.fast = false;
     this.world.resetRun();
     this.snapshot();
@@ -395,7 +446,7 @@ class App {
     this.player = null;
     const carryOn = this.aside !== null;
     if (this.aside) {
-      this.sim!.restore(this.aside);
+      this.sim!.restore(this.aside as never);
       this.aside = null;
       this.world.resetRun();
       this.snapshot();
@@ -417,15 +468,15 @@ class App {
     this.control = p.step();
     this.waistBreak = p.log.waistBreakAt(tick);
     this.trackStep();
-    this.audio.events(p.ride.events, p.ride.state);
+    this.audio.events(this.sim!.events, this.sim!.state);
     this.happenings();
-    p.ride.clear();
+    this.sim!.clear();
     if (p.done) p.playing = false;
   }
 
   /** Only a board on the snow leaves a line in it. */
   private trackStep(): void {
-    const { state, board } = this.physics!;
+    const { state, board } = this.sim!;
     if (state.binding === 'strapped' || state.binding === 'one-foot') this.world.trackStep(state, board.effectiveEdgeLength, board.stance);
   }
 
@@ -558,7 +609,7 @@ class App {
   // --- Simulation ---
 
   private snapshot(): void {
-    const s = this.physics!.state;
+    const s = this.sim!.state;
     for (const k of BLEND) this.prev[k] = s[k];
   }
 
@@ -574,8 +625,9 @@ class App {
 
   private tick(): void {
     const sim = this.sim!;
-    const { physics, loop } = sim;
-    const s = physics.state;
+    const { loop } = sim;
+    const s = sim.state;
+    if (this.demo) sim.sync();
     this.control = this.demo ? this.demo.update(s, PHYSICS_DT) : this.input.update(PHYSICS_DT);
     this.control.skip = this.skip;
     this.skip = false;
@@ -595,19 +647,19 @@ class App {
     this.telemetry.meet(sim.meetings);
     if (loop) this.loopMoments();
     if (loop && !loop.riding) {
-      this.audio.events(physics.events, s);
+      this.audio.events(sim.events, s);
       this.stoppedFor = 0;
       sim.clear();
       return;
     }
     const heading = (Math.atan2(q.tx * s.fz - q.tz * s.fx, q.tx * s.fx + q.tz * s.fz) * 180) / Math.PI;
-    this.drill.update({ state: s, control: this.control, events: physics.events, s: q.s, d: q.d, heading, dt: PHYSICS_DT });
+    this.drill.update({ state: s, control: this.control, events: sim.events, s: q.s, d: q.d, heading, dt: PHYSICS_DT });
     if (this.drill.cue) this.audio.tone(this.drill.cue);
-    this.telemetry.record(s, this.control, physics.events, this.waistBreak, PHYSICS_DT);
-    this.audio.events(physics.events, s);
+    this.telemetry.record(s, this.control, sim.events, this.waistBreak, PHYSICS_DT);
+    this.audio.events(sim.events, s);
     const now = s.time;
-    if (physics.events.includes('nose-dive')) this.goodCue = { text: 'Nose diving. Ease back', until: now + 1.4 };
-    else if (physics.events.includes('transition') && s.unweight > 0.25) this.goodCue = { text: 'Great Unweight!', until: now + 0.8 };
+    if (sim.events.includes('nose-dive')) this.goodCue = { text: 'Nose diving. Ease back', until: now + 1.4 };
+    else if (sim.events.includes('transition') && s.unweight > 0.25) this.goodCue = { text: 'Great Unweight!', until: now + 0.8 };
     sim.clear();
 
     this.bankedFor = this.control.bank > 16 && Math.abs(s.edgeAngle) > 15 ? this.bankedFor + PHYSICS_DT : 0;
@@ -636,6 +688,7 @@ class App {
       } else if (e === 'arrive') {
         this.lap = this.lapNow(true);
         this.newLap();
+        this.sim!.forgetBefore(this.log!);
         this.log = new ReplayLog(this.log!.start, { ...sim.board }, sim.save());
         this.hud.showToast('Run complete. Press T for the report', 5);
       }
@@ -651,7 +704,7 @@ class App {
 
   /** The active alert, with the physical reason whenever an edge or the balance has let go. */
   private cue(): Cue | null {
-    const s = this.physics!.state;
+    const s = this.sim!.state;
     const loop = this.sim!.loop;
     if (loop && !loop.riding) return this.loopCue();
     const cue = this.advice();
@@ -663,7 +716,7 @@ class App {
 
   /** On the lift nothing needs correcting until the ramp. */
   private loopCue(): Cue | null {
-    const s = this.physics!.state;
+    const s = this.sim!.state;
     if (this.input.kind === 'webcam' && this.webcam && !this.webcam.tracking) return { text: 'Step back into frame', tone: 'warn' };
     if (this.sim!.loop!.data.phase !== 'LIFT_UNLOAD_ONE_FOOT') return null;
     const cause = s.failure ? FAILURE_TEXT[s.failure] : undefined;
@@ -674,7 +727,7 @@ class App {
 
   /** Only the most important one; a wall of corrections teaches nothing. */
   private advice(): Cue | null {
-    const s = this.physics!.state;
+    const s = this.sim!.state;
     const c = this.control;
     const posture = this.webcam?.analysis;
     if (this.input.kind === 'webcam' && this.webcam && !this.webcam.tracking) return { text: 'Step back into frame', tone: 'warn' };
@@ -703,8 +756,7 @@ class App {
     const player = this.mode === 'replay' ? this.player : null;
     // Slow motion slows everything drawn, not just the solver.
     const dt = player ? (player.playing ? real * player.rate : 0) : real;
-    const { physics } = this;
-    if (!physics || !this.mountain) return;
+    if (!this.sim || !this.mountain) return;
     this.world.adapt(ms);
 
     if (this.mode === 'countdown') {
@@ -736,15 +788,16 @@ class App {
         this.step();
       }
     }
-    const sim = this.sim!;
+    const { sim } = this;
     const { loop } = sim;
+    sim.sync();
     if (loop?.onChair && this.mode === 'running' && this.input === this.keyboard && !this.demo) this.turnGaze((this.control.edgeAngleTarget / 64) * 1.5 * dt, (this.control.foreAftWeight - 0.05) * -0.9 * dt);
     // Turning your head looks further round than the head itself turns: the screen stays in front of you.
     this.world.rig.gaze.yaw = this.gaze.yaw + (this.control.look * 2.2 * Math.PI) / 180;
     this.world.rig.gaze.pitch = this.gaze.pitch;
 
     // Draw between the last two physics states so 120 Hz steps never beat against the display.
-    const v = Object.assign(this.view, physics.state);
+    const v = Object.assign(this.view, sim.state);
     let behind = 0;
     if (live || player) {
       const a = Math.min(1, this.acc / PHYSICS_DT);
@@ -755,9 +808,9 @@ class App {
     // Mirror the rider before the start too, so they can see they are being tracked.
     const waiting = this.mode === 'countdown' && this.input.kind === 'webcam';
     if (waiting) this.control = this.input.update(dt);
-    this.world.render(v, this.control, physics.board.stance, fold, live || waiting || player ? dt : 0, { lift: this.liftView(behind), agents: sim.traffic?.agents ?? [], behind });
+    this.world.render(v, this.control, sim.board.stance, fold, live || waiting || player ? dt : 0, { lift: this.liftView(behind), agents: sim.traffic?.agents ?? [], behind });
     if (this.mode === 'running' || player?.playing) {
-      this.audio.update(physics.state);
+      this.audio.update(sim.state);
       this.resortAudio.update(this.world.rig.camera, v, sim.traffic?.agents ?? [], this.mountain.route, loop?.onChair ? loop.climbed : null, loop?.data.time ?? v.time);
     } else if (player) { this.audio.silence(); this.resortAudio.silence(); }
     if (this.mode === 'running') this.world.props?.updateGates(this.drill.gates);
@@ -789,9 +842,9 @@ class App {
 
   /** Read-only snapshot for automated checks. */
   inspect() {
-    const s = this.physics?.state;
+    const s = this.sim?.state;
     const info = this.world.renderer.info.render;
-    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.calls,
+    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, engine: this.sim?.kind, riders: this.sim?.traffic?.agents.length ?? 0, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.calls,
       pose: this.webcam && { tracking: this.webcam.tracking, latency: this.webcam.tracker.latency, fps: this.webcam.tracker.fps, delegate: this.webcam.tracker.delegate, frame: this.webcam.analysis?.frame } };
   }
 }

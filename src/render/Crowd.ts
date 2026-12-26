@@ -1,338 +1,325 @@
 import * as THREE from 'three';
-import type { Agent } from '../traffic/riders.ts';
+import type { AgentView } from '../traffic/riders.ts';
 import { atmospheric } from './atmosphere.ts';
-import { BONES, bystander, bystanderHead, clothe, REST_INVERSE } from './body.ts';
+import { fabricBump, REST_INVERSE } from './body.ts';
+import { figure, memory, Poser, type Act, type Figure, type Memory } from './figure.ts';
+import { KIT, M, RIG, riderMesh } from './riderMesh.ts';
 
-/** Riders beyond this are drawn every other frame and without poles. */
-const FAR = 120;
-const MAX_AGENTS = 45;
+/** Most riders of the traffic that can be drawn. */
+export const MAX_AGENTS = 300;
 const MAX_OTHERS = 90;
-const SLOTS = MAX_AGENTS + MAX_OTHERS;
-const JACKETS = ['#d8432f', '#2467b8', '#e8a21c', '#1f9d70', '#7a4bb0', '#e46a9b', '#23303d', '#1fa3b8', '#c9d1d8', '#8c2f39'];
-const PANTS = ['#1f2937', '#3b4a5a', '#5c5446', '#20344f', '#6b7280', '#111827'];
-const GEAR = ['#f2c14e', '#ef4444', '#38bdf8', '#111827', '#a3e635', '#f97316'];
-
-export type Pose = 'ski' | 'board' | 'sit' | 'tumble' | 'dust' | 'chair' | 'stand';
-export interface Figure {
-  x: number; y: number; z: number;
-  /** Way the board or skis point. */
-  yaw: number;
-  /** Roll into the turn, and slope pitch along the board, radians. */
-  lean: number;
-  pitch: number;
-  roll: number;
-  pose: Pose;
-  ski: boolean;
-  /** 0 tall .. 1 deep crouch. */
-  crouch: number;
-  /** Seconds into the pose, for anything that moves. */
-  t: number;
-  /** Which side faces: +1 regular, -1 goofy; for skiers the side of the pole plant. */
-  side: number;
-  pole: number;
-  startle: number;
-  hue: number;
-  poles: boolean;
-}
-
-type P = [number, number, number];
-
+/** People at the lifts come first in the table, the traffic after them. */
+const SLOTS = MAX_OTHERS + MAX_AGENTS;
+/** The nearest few within this distance are drawn in full, then simpler to `MID`, then simplest. */
+const CLOSE = 55;
+const MID = 140;
+const FULL = 20;
 /** `hue` of lift staff, who wear a uniform. */
 export const STAFF = -1;
 
-const TEXELS = BONES * 3;
-/** Bend the shared body by this instance's bones, read from a texture with one row per person. */
-const BEND = {
-  head: `attribute vec4 skinIndex, skinWeight; uniform highp sampler2D uBones;
-    vec4 boneRow(int bone, int row){ return texelFetch(uBones, ivec2(bone * 3 + row, gl_InstanceID), 0); }
-    mat3x4 bent(){ mat3x4 m = mat3x4(0.0); for (int i = 0; i < 4; i++) { int b = int(skinIndex[i]); m += skinWeight[i] * mat3x4(boneRow(b, 0), boneRow(b, 1), boneRow(b, 2)); } return m; }`,
-  position: 'transformed = vec4(position, 1.0) * bent();',
-  normal: 'objectNormal = vec4(normal, 0.0) * bent();',
-};
-/** Paint by part: first instance colour, second instance colour, or the vertex's own. */
-const PAINT = `vColor.rgb = aPart.x * instanceColor.rgb + aPart.y * aSecond + (1.0 - aPart.x - aPart.y) * color.rgb;`;
+/** One row per person: three texels a bone, then what they wear. */
+const LOOK = RIG.count * 3;
+const TEXELS = LOOK + 7;
 
-/** Everyone on the hill except the player, in five draw calls. */
+interface Palette { jackets: string[]; seconds: string[]; pants: string[] }
+/** What people wear on a Japanese hill: mostly quiet colours, some alpine colour-blocking, and hire-shop neon. */
+const EARTH: Palette = { jackets: ['#5b5a3e', '#8a6a45', '#3f4a43', '#6d3b2e', '#a59a83', '#2f3b46', '#4b3f52'], seconds: ['#2a2b26', '#3a3128', '#c9bfa8', '#1f252b'], pants: ['#2b2a27', '#514a3c', '#22292f', '#6f6753', '#1c1f22'] };
+const ALPINE: Palette = { jackets: ['#a8241f', '#1c4f8f', '#d9dcdd', '#c98a16', '#12181f', '#15706b', '#d4571c'], seconds: ['#10161d', '#e4e6e6', '#0f2f57', '#1a1d21'], pants: ['#11161c', '#1b2b42', '#2a2d31', '#8f9499'] };
+const NEON: Palette = { jackets: ['#e0287d', '#17b0a7', '#b5d321', '#7b46c9', '#f07a12'], seconds: ['#ffe23f', '#1b1d5e', '#ffffff', '#111318'], pants: ['#16181c', '#f3f3ee', '#1f3f9b', '#c91f6b'] };
+const HATS = ['#e6e3da', '#191c20', '#8e2a22', '#2d4a66', '#c9a23a', '#4d5a48', '#b9bcc0'];
+const GEAR = ['#d9a32a', '#c23a2e', '#2a86b8', '#14171b', '#7fae2c', '#dd6a1f', '#e8e4d8', '#5a3f8c'];
+const PACKS = ['#1f252c', '#4a5136', '#7a2f25', '#28486b', '#6b6458'];
+const LENSES = ['#ff8a2a', '#3f8dff', '#8a4dff', '#2fd0a0', '#c9ccd2', '#ff4f5e'];
+
+const BEND = `
+  attribute vec4 skinIndex, skinWeight; attribute float aSlot; attribute vec2 aTag; uniform highp sampler2D uRiders;
+  vec4 look(int k){ return texelFetch(uRiders, ivec2(${LOOK} + k, int(aSlot)), 0); }
+  vec4 boneRow(int bone, int row){ return texelFetch(uRiders, ivec2(bone * 3 + row, int(aSlot)), 0); }
+  mat3x4 bent(){ mat3x4 m = mat3x4(0.0); for (int i = 0; i < 4; i++) { if (skinWeight[i] > 0.0) { int b = int(skinIndex[i]); m += skinWeight[i] * mat3x4(boneRow(b, 0), boneRow(b, 1), boneRow(b, 2)); } } return m; }
+  bool worn(){ int kit = int(aTag.y); return kit == 0 || ((int(look(0).w) >> (kit - 1)) & 1) == 1; }
+  // Cut of the garment: length of the jacket, bagginess, quilting, and how far loose things have swung.
+  vec3 cutOf(vec3 p, vec3 n){
+    int part = int(aTag.x); vec4 a = look(1), b = look(2), c = look(3), s = look(6);
+    if (part == ${M.jacket}) {
+      p.y -= c.w * smoothstep(0.14, -0.08, p.y) * step(abs(p.z), 0.24);
+      float hem = smoothstep(0.12, -0.08, p.y);
+      p += s.xyz * 0.5 * hem; p.xz *= 1.0 + 0.10 * c.w * 8.0 * hem;
+      if (a.w > 1.5 && a.w < 2.5 && p.y < 0.56) p += n * 0.013;
+    } else if (part == ${M.pants}) p += n * (b.w * smoothstep(0.05, -0.3, p.y) - 0.002);
+    else if (part == ${M.pack}) p += s.xyz * (0.35 + 1.2 * clamp(-p.x - 0.12, 0.0, 0.2) * 5.0);
+    else if (part == ${M.hood} && p.y > 0.3) p += s.xyz * 1.1 * clamp(-p.x * 5.0, 0.0, 1.0);
+    return p;
+  }`;
+const POSITION = 'transformed = worn() ? vec4(cutOf(position, normal), 1.0) * bent() : vec3(0.0);';
+
+/** Everything painted onto a rider, worked out from where the cloth lay before it was bent. */
+const PAINT = `
+  flat varying int vPart; flat varying vec4 vLook[6]; varying vec3 vCut; flat varying float vHue;
+  uniform sampler2D uWeave;
+  float roughOf, metalOf, sheenOf, coatOf;
+  float hashOf(float k){ return fract(sin(vHue * 91.7 + k * 17.3) * 4373.1); }
+  float ink(float d, float w, float px){ return 1.0 - smoothstep(w, w + px, abs(d)); }
+  vec3 painted(float px){
+    vec3 main = vLook[1].rgb, second = vLook[2].rgb, pants = vLook[3].rgb, hat = vLook[4].rgb, gear = vLook[5].rgb;
+    vec3 dark = vec3(0.022, 0.024, 0.028); float a = abs(vCut.z), y = vCut.y;
+    float style = vLook[1].w; vec3 c = dark;
+    roughOf = 0.86; metalOf = 0.0; sheenOf = 0.0; coatOf = 0.0;
+    float arm = smoothstep(0.2, 0.24, a);
+    if (vPart == ${M.jacket} || vPart == ${M.hood}) {
+      sheenOf = 0.6; roughOf = 0.74; c = main;
+      if (vPart == ${M.jacket}) {
+        // 0 yoke, 1 diagonal block, 2 quilted, 3 smock with a chest pocket, 4 plain with taped seams.
+        float line = 0.40 - 0.35 * max(0.0, a - 0.2);
+        if (style < 0.5) c = mix(c, second, smoothstep(-px, px, y - line));
+        else if (style < 1.5) c = mix(c, second, smoothstep(-px, px, y - 0.24 - vCut.z * 0.45 + arm * 0.12));
+        else if (style < 2.5) roughOf = 0.62;
+        else if (style < 3.5) { vec2 q = abs(vec2(y - 0.27, vCut.z)) - vec2(0.075, 0.105); if (vCut.x > 0.05) c = mix(c, second, step(max(q.x, q.y), 0.0)); c = mix(c, second, step(0.5, a) * 0.9); }
+        vec3 trim = mix(second, dark, 0.35);
+        if (vCut.x > 0.05 && a < 0.2) {
+          // Storm zip and taped hand pockets.
+          c = mix(c, trim, ink(vCut.z + (style > 2.5 && style < 3.5 ? 0.0 : 0.012), 0.0065, px) * (style > 2.5 && style < 3.5 ? step(0.3, y) : 1.0));
+          float slot = max(abs(y - 0.04 - (a - 0.1) * 0.9) - 0.006, abs(a - 0.11) - 0.042);
+          c = mix(c, trim, 1.0 - smoothstep(0.0, px, slot));
+          float chestSlot = max(abs(vCut.z - 0.085) - 0.005, abs(y - 0.33) - 0.045);
+          c = mix(c, trim, 0.9 * (1.0 - smoothstep(0.0, px, chestSlot)));
+        }
+        // Cuffs, elastic hem, and pack straps where a pack is worn.
+        c = mix(c, trim, smoothstep(-px, px, a - 0.53)); c = mix(c, trim, 1.0 - smoothstep(-0.058 - px, -0.058 + px, y));
+        bool pack = ((int(vLook[0].w) >> ${KIT.pack - 1}) & 1) == 1;
+        if (pack) {
+          vec3 web = vLook[0].rgb * 0.7;
+          c = mix(c, web, ink(a - 0.105, 0.021, px) * step(0.12, y) * step(y, 0.53));
+          if (vCut.x > 0.0) c = mix(c, web, ink(y - 0.34, 0.009, px) * step(a, 0.11));
+        }
+      }
+    } else if (vPart == ${M.pants}) {
+      sheenOf = 0.5; roughOf = 0.8; c = pants;
+      vec3 panel = mix(pants, dark, 0.65);
+      float knee = length(vec2((y + 0.42) * 0.8, (a - 0.115) * 1.3));
+      if (hashOf(3.0) > 0.45 && vCut.x > 0.02) c = mix(c, panel, 0.75 * (1.0 - smoothstep(0.075 - px, 0.075 + px, knee)));
+      c = mix(c, panel, 1.0 - smoothstep(-0.745 - px, -0.745 + px, y + 0.03 * sin(vCut.x * 30.0)));
+      c = mix(c, panel, 0.8 * ink(vCut.x - 0.01, 0.003, px) * step(0.15, a));
+      // Thigh pockets with a flap.
+      vec2 q = abs(vec2(y + 0.2, vCut.x)) - vec2(0.055, 0.048); float box = max(q.x, q.y);
+      c = mix(c, panel, 0.7 * ink(box, 0.0025, px) * step(0.17, a)); c = mix(c, panel, 0.5 * step(max(abs(y + 0.155) - 0.014, q.y), 0.0) * step(0.17, a));
+    } else if (vPart == ${M.hat}) { c = mix(hat, dark, 0.9 * ink(vCut.z, 0.009, px) * step(0.05, y) * step(0.5, hashOf(5.0))); roughOf = 0.42; coatOf = 0.5; }
+    else if (vPart == ${M.knit}) { c = mix(hat, second, step(0.45, hashOf(6.0)) * step(0.5, fract(y * 22.0)) * step(0.08, y)); roughOf = 0.95; sheenOf = 0.75; }
+    else if (vPart == ${M.lens}) { c = vec3(0.02); roughOf = 0.07; metalOf = 0.0; coatOf = 1.0; }
+    else if (vPart == ${M.skin}) { c = mix(vec3(0.56, 0.33, 0.22), vec3(0.42, 0.22, 0.14), hashOf(8.0)); roughOf = 0.6; }
+    else if (vPart == ${M.wool}) { c = mix(second, dark, 0.4) * (0.92 + 0.08 * sin(y * 260.0) * (1.0 - smoothstep(0.001, 0.006, px))); roughOf = 0.95; sheenOf = 0.6; }
+    else if (vPart == ${M.glove}) { c = mix(dark * 1.4, vec3(0.30, 0.17, 0.08), step(0.6, hashOf(9.0))); roughOf = 0.7; }
+    else if (vPart == ${M.boot}) { c = mix(dark * 1.6, hat, 0.85 * step(0.6, hashOf(10.0))); roughOf = 0.5; coatOf = 0.25; }
+    else if (vPart == ${M.pack}) { c = vLook[0].rgb; roughOf = 0.85; sheenOf = 0.45; c = mix(c, dark, 0.7 * max(ink(y - 0.435, 0.004, px), ink(y - 0.33, 0.003, px) * step(vCut.x, -0.28))); }
+    else if (vPart == ${M.deck}) {
+      // Graphic on the board: bands, a split, or a fade, and a pale bar near the nose.
+      float k = hashOf(11.0); vec3 other = mix(second, vec3(0.8), step(0.5, hashOf(12.0)));
+      float t = k < 0.33 ? step(0.5, fract(vCut.z * 3.2 + vCut.x * 2.0)) : k < 0.66 ? smoothstep(-px, px, vCut.x + vCut.z * 0.12) : smoothstep(-0.6, 0.6, vCut.z);
+      c = mix(gear, other, t); c = mix(c, vec3(0.85), ink(vCut.z + 0.55, 0.02, px)); roughOf = 0.3; coatOf = 0.8;
+    } else if (vPart == ${M.ski}) { c = mix(gear, dark, smoothstep(-px, px, abs(vCut.z + 0.1) - 0.45) * step(0.5, hashOf(13.0))); c = mix(c, vec3(0.85), ink(vCut.z + 0.6, 0.05, px) * step(0.4, hashOf(14.0))); roughOf = 0.3; coatOf = 0.8; }
+    else if (vPart == ${M.metal}) { c = vec3(0.62, 0.64, 0.67); metalOf = 0.9; roughOf = 0.34; }
+    return c;
+  }
+  // Height of the cloth, metres: weave and rumples, quilted chambers, seams and zips standing proud.
+  float clothHeight(){
+    if (sheenOf <= 0.0) return 0.0;
+    vec2 uv = vec2(vCut.x + vCut.z, vCut.y) * 3.0;
+    float h = (texture2D(uWeave, uv).r - 0.5) * 0.0062;
+    float a = abs(vCut.z), arm = smoothstep(0.19, 0.25, a);
+    if (vPart == ${M.jacket} && vLook[1].w > 1.5 && vLook[1].w < 2.5) h += 0.010 * sqrt(abs(sin(mix(vCut.y * 48.0, (a * 0.9 - vCut.y * 0.45) * 52.0, step(0.21, a)))));
+    if (vPart == ${M.jacket} && vCut.x > 0.05 && a < 0.2) h += 0.0022 * smoothstep(0.011, 0.006, abs(vCut.z + 0.012));
+    if (vPart == ${M.jacket} && vLook[1].w < 0.5) h -= 0.0014 * smoothstep(0.004, 0.0, abs(vCut.y - 0.40 + 0.35 * max(0.0, a - 0.2)));
+    if (vPart == ${M.knit}) h += 0.0016 * sin(atan(vCut.z, vCut.x) * 44.0);
+    return h;
+  }`;
+
+/** Everyone on the hill except the player: three meshes, one per level of detail. */
 export class Crowd {
   readonly group = new THREE.Group();
-  private readonly cloth = atmospheric(new THREE.MeshLambertMaterial(), 'haze');
-  private readonly boneData = new Float32Array(TEXELS * SLOTS * 4);
-  private readonly boneTexture = new THREE.DataTexture(this.boneData, TEXELS, SLOTS, THREE.RGBAFormat, THREE.FloatType);
-  private readonly pose = Array.from({ length: BONES }, () => new THREE.Matrix4());
-  private readonly bodies: THREE.InstancedMesh;
-  private readonly second: THREE.InstancedBufferAttribute;
-  private readonly heads: THREE.InstancedMesh;
-  private readonly boards: THREE.InstancedMesh;
-  private readonly skis: THREE.InstancedMesh;
-  private readonly poles: THREE.InstancedMesh;
-  /** Meshes placed by an instance matrix; bodies are placed by their bones. */
-  private readonly all: THREE.InstancedMesh[];
-  private readonly extras: { dispose(): void }[];
-  private readonly hues = new Float32Array(SLOTS).fill(-1);
+  private readonly data = new Float32Array(TEXELS * SLOTS * 4);
+  private readonly table = new THREE.DataTexture(this.data, TEXELS, SLOTS, THREE.RGBAFormat, THREE.FloatType);
+  private readonly weave = fabricBump();
+  private readonly levels: { mesh: THREE.Mesh<THREE.InstancedBufferGeometry>; slots: THREE.InstancedBufferAttribute; n: number }[];
+  private readonly materials: THREE.Material[];
+  private readonly hues = new Float32Array(SLOTS).fill(-2);
+  private readonly skis = new Uint8Array(SLOTS).fill(9);
+  private readonly poled = new Uint8Array(SLOTS);
+  private readonly far = new Float32Array(SLOTS);
   private readonly shown = new Uint8Array(SLOTS);
+  private readonly drawn = new Float64Array(SLOTS).fill(-1);
+  private readonly memories: Memory[] = Array.from({ length: SLOTS }, memory);
+  private readonly order: number[] = [];
+  private readonly poser = new Poser();
+  private readonly sway = new THREE.Vector3();
+  private readonly eye = new THREE.Vector3();
+  private readonly m = new THREE.Matrix4();
+  private readonly c = new THREE.Color();
   private others = 0;
   private frame = 0;
-  private readonly m = new THREE.Matrix4();
-  private readonly q = new THREE.Quaternion();
-  private readonly a = new THREE.Vector3();
-  private readonly b = new THREE.Vector3();
-  private readonly d = new THREE.Vector3();
-  private readonly one = new THREE.Vector3();
-  private readonly base = new THREE.Matrix4();
-  private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
-  private readonly c = new THREE.Color();
-  private static readonly UP = new THREE.Vector3(0, 1, 0);
+  private time = 0;
+  private height: ((x: number, z: number) => number) | null = null;
 
   constructor() {
-    const make = (g: THREE.BufferGeometry, per: number, shadow: boolean, m: THREE.Material = this.cloth) => {
-      const mesh = new THREE.InstancedMesh(g, m, SLOTS * per);
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      mesh.instanceMatrix.array.fill(0);
-      mesh.setColorAt(0, this.c.set('#ffffff'));
-      mesh.frustumCulled = false;
-      mesh.castShadow = shadow;
-      this.group.add(mesh);
-      return mesh;
-    };
-    const bones = { value: this.boneTexture };
-    const painted = (skinned: boolean) => atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true }), skinned ? 'crowd-body' : 'crowd-head', (sh) => {
-      if (skinned) sh.uniforms.uBones = bones;
+    const uniforms = { uRiders: { value: this.table }, uWeave: { value: this.weave } };
+    const dressed = <T extends THREE.Material>(mat: T, key: string, close: boolean): T => atmospheric(mat, key, (sh) => {
+      Object.assign(sh.uniforms, uniforms);
       sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', `#include <common>\nattribute vec2 aPart; attribute vec3 aSecond;${skinned ? BEND.head : ''}`)
-        .replace('#include <color_vertex>', `#include <color_vertex>\n${skinned ? PAINT : PAINT.replace('aSecond', 'vec3(0.0)')}`);
-      if (skinned) sh.vertexShader = sh.vertexShader.replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>\n${BEND.normal}`).replace('#include <begin_vertex>', `#include <begin_vertex>\n${BEND.position}`);
+        .replace('#include <common>', `#include <common>\n${BEND}\nflat varying int vPart; flat varying vec4 vLook[6]; varying vec3 vCut; flat varying float vHue;`)
+        .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = vec4(normal, 0.0) * bent();')
+        .replace('#include <begin_vertex>', `vec3 transformed;\n${POSITION}
+          vPart = int(aTag.x); vCut = position; vHue = look(6).w; for (int i = 0; i < 6; i++) vLook[i] = look(i);`);
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', `#include <common>\n${PAINT}`)
+        .replace('#include <color_fragment>', '{ float px = max(length(fwidth(vCut)) * 0.7, 0.0004); diffuseColor.rgb = painted(px); }')
+        .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = roughOf;')
+        .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = metalOf;');
+      if (!close) return;
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <normal_fragment_maps>', `
+          if (sheenOf > 0.0) {
+            // Tilt the normal by the slope of the cloth's height across the screen.
+            vec3 at = -vViewPosition, dx = dFdx(at), dy = dFdy(at); float h = clothHeight(), hx = dFdx(h), hy = dFdy(h);
+            vec3 r1 = cross(dy, normal), r2 = cross(normal, dx); float det = dot(dx, r1);
+            normal = normalize(abs(det) * normal - sign(det) * (hx * r1 + hy * r2));
+          }`)
+        .replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
+          material.sheenColor = mix(vec3(0.5), diffuseColor.rgb, 0.6) * sheenOf; material.sheenRoughness = 0.72;
+          material.clearcoat = coatOf; material.clearcoatRoughness = 0.06;
+          // Mirrored lenses: a coloured metal film over dark glass.
+          if (vPart == ${M.lens}) { material.specularColor = vec3(0.06) + 0.75 * vec3(vLook[4].w, vLook[5].w, vLook[3].w * 0.0 + hashOf(20.0)); material.specularColorBlended = material.specularColor; material.diffuseColor = vec3(0.01); material.diffuseContribution = vec3(0.01); }`);
     });
-    const figure = bystander();
-    this.second = new THREE.InstancedBufferAttribute(new Float32Array(SLOTS * 3), 3);
-    figure.setAttribute('aSecond', this.second);
-    const bodyMat = painted(true);
-    this.bodies = make(figure, 1, true, bodyMat);
-    for (let i = 0; i < SLOTS; i++) this.bodies.setMatrixAt(i, this.m.identity());
+    const full = dressed(new THREE.MeshPhysicalMaterial({ sheen: 1, clearcoat: 1 }), 'rider-0', true);
+    const mid = dressed(new THREE.MeshStandardMaterial(), 'rider-1', false);
+    const low = dressed(new THREE.MeshLambertMaterial(), 'rider-2', false);
     const depth = new THREE.MeshDepthMaterial();
     depth.onBeforeCompile = (sh) => {
-      sh.uniforms.uBones = bones;
-      sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>\n${BEND.head}`).replace('#include <begin_vertex>', `#include <begin_vertex>\n${BEND.position}`);
+      Object.assign(sh.uniforms, uniforms);
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>\n${BEND}`).replace('#include <begin_vertex>', `vec3 transformed;\n${POSITION}`);
     };
-    depth.customProgramCacheKey = () => 'crowd-depth';
-    this.bodies.customDepthMaterial = depth;
-    const headMat = painted(false);
-    this.heads = make(bystanderHead(), 1, true, headMat);
-    this.extras = [bodyMat, depth, headMat, this.boneTexture];
-    this.boards = make(new THREE.CapsuleGeometry(0.13, 1.28, 2, 8).rotateX(Math.PI / 2).scale(1, 0.1, 1), 1, true);
-    this.skis = make(new THREE.BoxGeometry(0.085, 0.022, 1.68), 2, true);
-    this.poles = make(new THREE.CylinderGeometry(0.011, 0.009, 1, 4), 2, false);
-    this.all = [this.heads, this.boards, this.skis, this.poles];
+    depth.customProgramCacheKey = () => 'rider-depth';
+    this.materials = [full, mid, low, depth];
+    this.levels = ([full, mid, low] as THREE.Material[]).map((mat, k) => {
+      const shape = riderMesh(k as 0 | 1 | 2);
+      const g = new THREE.InstancedBufferGeometry();
+      g.setIndex(shape.getIndex());
+      for (const [name, a] of Object.entries(shape.attributes)) g.setAttribute(name, a);
+      const slots = new THREE.InstancedBufferAttribute(new Float32Array(SLOTS), 1).setUsage(THREE.DynamicDrawUsage);
+      g.setAttribute('aSlot', slots);
+      g.instanceCount = 0;
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.customDepthMaterial = depth;
+      mesh.frustumCulled = false;
+      mesh.castShadow = k < 2;
+      mesh.receiveShadow = k < 2;
+      mesh.matrixAutoUpdate = false;
+      this.group.add(mesh);
+      return { mesh, slots, n: 0 };
+    });
   }
 
-  /** Start a frame. */
-  begin(): void {
+  /** Start a frame seen from `eye`; `height` is the snow as drawn. */
+  begin(eye: THREE.Vector3, time: number, height: (x: number, z: number) => number): void {
     this.frame++;
     this.others = 0;
+    this.time = time;
+    this.eye.copy(eye);
+    this.height = height;
   }
 
-  /** Whether this rider needs redrawing now: distant ones take turns. */
-  due(id: number, distance: number): boolean { return distance < FAR || (this.frame + id) % 2 === 0 || !this.shown[id]; }
+  /** Whether this rider needs posing now: distant ones take turns. */
+  due(id: number, distance: number): boolean { return distance < 90 || (this.frame + id) % (distance < 220 ? 2 : 4) === 0 || !this.shown[MAX_OTHERS + id]; }
 
-  /** Draw a rider from the traffic. `y`, `pitch` and `roll` come from the drawn snow. */
-  agent(a: Agent, x: number, z: number, y: number, pitch: number, roll: number, distance: number, time: number): void {
-    const yaw = Math.atan2(a.tx, -a.tz) + a.board;
-    const act: Pose = a.act === 'tumble' ? 'tumble' : a.act === 'sit' || a.act === 'parked' ? 'sit' : a.act === 'dust' ? 'dust' : a.ski ? 'ski' : 'board';
-    this.put(a.id, {
-      x, y, z, yaw, lean: a.lean, pitch, roll, pose: act, ski: a.ski,
-      crouch: a.act === 'rest' ? 0.12 : 0.3 + 0.45 * Math.min(1, Math.abs(a.lean)) + 0.12 * a.pole,
-      t: a.act === 'parked' ? time + a.id : a.t, side: a.ski ? a.side : a.id % 3 ? 1 : -1, pole: a.pole, startle: a.startle, hue: a.hue, poles: a.ski && distance < FAR,
+  /** Draw a rider from the traffic, standing on snow at height `y`. */
+  agent(a: AgentView, x: number, z: number, y: number): void {
+    if (a.id >= MAX_AGENTS) return;
+    const p = a.pose;
+    const act: Act = a.act === 'parked' ? 'sit' : a.act;
+    // Whoever sits, slides or waits across the hill faces down it.
+    const across = Math.abs(Math.sin(a.board)) > 0.8;
+    const novice = a.skill < 0.22;
+    const downhill = act === 'sit' || act === 'rise' || (novice && !a.ski) || (act === 'rest' && !a.ski);
+    const side = downhill && across ? (Math.sin(a.board) > 0 ? -1 : 1) : a.ski ? (a.side > 0 ? 1 : -1) : a.stance;
+    const green = Math.max(0, 1 - a.skill / 0.5);
+    this.put(MAX_OTHERS + a.id, {
+      x, y, z, yaw: Math.atan2(a.tx, -a.tz) + a.board, act, ski: a.ski, t: a.act === 'parked' ? this.time + a.id * 3 : a.t, phase: p.phase,
+      pitch: p.pitch, roll: p.roll, lean: a.lean, hip: a.act === 'ride' && !(novice && !a.ski) ? p.hip : 0, knee: p.knee, twist: p.twist, look: p.look, armL: p.armL, armR: p.armR,
+      side, pole: a.ski ? a.pole : 0, wedge: a.ski && a.act === 'ride' ? 0.36 * Math.max(0, 1 - a.skill / 0.3) : 0, lift: a.lift, stoop: 0.8 * green * green, startle: a.startle, hue: a.hue, poles: a.ski,
     });
   }
 
   /** Draw someone at a lift. */
-  extra(f: Figure): void {
-    if (this.others < MAX_OTHERS) this.put(MAX_AGENTS + this.others++, f);
-  }
+  extra(f: Parameters<typeof figure>[0]): void { if (this.others < MAX_OTHERS) this.put(this.others++, figure(f)); }
 
-  /** Hide unused slots and send the changes. */
+  /** Sort everybody by distance into levels of detail and send the changes. */
   end(agents: number): void {
+    const { order, levels } = this;
+    order.length = 0;
     for (let i = 0; i < SLOTS; i++) {
-      const used = i < MAX_AGENTS ? i < agents : i - MAX_AGENTS < this.others;
-      if (!used && this.shown[i]) this.hide(i);
+      this.shown[i] &= (i < MAX_OTHERS ? i < this.others : i - MAX_OTHERS < agents) ? 1 : 0;
+      if (this.shown[i]) order.push(i);
     }
-    for (const m of this.all) m.instanceMatrix.needsUpdate = true;
-    this.boneTexture.needsUpdate = true;
-  }
-
-  private hide(slot: number): void {
-    this.shown[slot] = 0;
-    this.boneData.fill(0, slot * TEXELS * 4, (slot + 1) * TEXELS * 4);
-    this.m.makeScale(0, 0, 0);
-    for (const mesh of this.all) {
-      const per = mesh.count / SLOTS;
-      for (let k = 0; k < per; k++) mesh.setMatrixAt(slot * per + k, this.m);
-    }
-  }
-
-  private paint(slot: number, hue: number): void {
-    this.hues[slot] = hue;
-    const staff = hue === STAFF;
-    const pick = (list: string[], k: number) => list[Math.floor(((hue * k) % 1) * list.length)];
-    const jacket = staff ? '#e0a022' : pick(JACKETS, 97.3);
-    const pants = staff ? '#22303e' : pick(PANTS, 53.1);
-    const gear = pick(GEAR, 31.7);
-    this.bodies.setColorAt(slot, this.c.set(jacket));
-    this.bodies.instanceColor!.needsUpdate = true;
-    this.c.set(pants).toArray(this.second.array, slot * 3);
-    this.second.needsUpdate = true;
-    this.heads.setColorAt(slot, this.c.set(staff ? '#b8392c' : pick(['#ece8df', '#23272e', '#a8362a', '#38587f'], 71.9)));
-    this.boards.setColorAt(slot, this.c.set(gear));
-    for (let k = 0; k < 2; k++) { this.skis.setColorAt(slot * 2 + k, this.c.set(gear)); this.poles.setColorAt(slot * 2 + k, this.c.set('#4b5563')); }
-    for (const m of this.all) m.instanceColor!.needsUpdate = true;
+    order.sort((a, b) => this.far[a] - this.far[b]);
+    for (const l of levels) l.n = 0;
+    order.forEach((slot, rank) => {
+      const l = levels[this.far[slot] < CLOSE && rank < FULL ? 0 : this.far[slot] < MID ? 1 : 2];
+      l.slots.array[l.n++] = slot;
+    });
+    for (const l of levels) { l.mesh.geometry.instanceCount = l.n; l.mesh.visible = l.n > 0; l.slots.needsUpdate = true; }
+    this.table.needsUpdate = true;
   }
 
   private put(slot: number, f: Figure): void {
-    if (this.hues[slot] !== f.hue) this.paint(slot, f.hue);
+    if (this.hues[slot] !== Math.fround(f.hue) || this.skis[slot] !== +f.ski || this.poled[slot] !== +f.poles) this.dress(slot, f);
+    this.far[slot] = Math.hypot(f.x - this.eye.x, f.z - this.eye.z);
+    const near = this.far[slot] < CLOSE;
+    const dt = this.shown[slot] && this.drawn[slot] >= 0 ? this.time - this.drawn[slot] : 99;
     this.shown[slot] = 1;
-    // Local axes: x to the right of the board, y up, -z toward its nose.
-    this.e.set(f.pitch, -f.yaw, -f.roll);
-    this.base.makeRotationFromEuler(this.e).setPosition(f.x, f.y, f.z);
-
-    const { crouch: c, t } = f;
-    const roll = f.pose === 'chair' || f.pose === 'sit' ? 0 : f.lean;
-    const sin = Math.sin(roll);
-    const cos = Math.cos(roll);
-    /** Lean the body over the edge; feet stay put. */
-    const tip = (x: number, y: number, z: number): P => [x * cos + y * sin, y * cos - x * sin, z];
-    let feet: P[]; let knees: P[]; let hip: P; let neck: P; let hands: P[];
-    // Direction the chest faces, in local x/z.
-    let fx = 0; let fz = -1;
-    const k = f.side;
-    if (f.pose === 'chair') {
-      feet = [[-0.12, -0.42, -0.42], [0.12, -0.42, -0.42]];
-      knees = [[-0.12, 0.06, -0.48], [0.12, 0.06, -0.48]];
-      hip = [0, 0.12, -0.05];
-      neck = [0, 0.66, 0.02 + 0.02 * Math.sin(t * 0.9)];
-      hands = [[-0.2, 0.28, -0.42], [0.2, 0.28, -0.42]];
-    } else if (f.pose === 'stand') {
-      // Weight shifting from foot to foot, one arm waving riders on.
-      const sway = 0.02 * Math.sin(t * 0.3);
-      const wave = Math.sin(t);
-      feet = [[-0.13, 0.06, 0], [0.13, 0.06, -0.04]];
-      knees = [[-0.13 + sway, 0.48, -0.05], [0.13 + sway, 0.48, -0.08]];
-      hip = [sway * 2, 0.91, 0.01];
-      neck = [sway * 2.4, 1.43, 0];
-      hands = [[-0.27, 0.92, -0.12], [0.46 + 0.05 * wave, 1.5 + 0.16 * wave, -0.24 + 0.12 * wave]];
-    } else if (f.pose === 'sit') {
-      // On the snow facing across the board, arms round the knees or propped behind.
-      fx = k; fz = 0;
-      feet = [[0.02 * k, 0.1, -0.26], [0.02 * k, 0.1, 0.26]];
-      knees = [[-0.3 * k, 0.42, -0.22], [-0.3 * k, 0.42, 0.22]];
-      hip = [-0.62 * k, 0.16, 0];
-      const nod = 0.04 * Math.sin(t * 0.8);
-      neck = [(-0.66 + nod) * k, 0.68, 0];
-      const up = Math.max(0, f.startle > 0 ? 0.35 : 0);
-      hands = [[-0.24 * k, 0.4 + up, -0.18], [-0.24 * k, 0.4 + up, 0.18]];
-    } else if (f.pose === 'tumble') {
-      const w = t * 7;
-      const y = 0.32 + 0.1 * Math.abs(Math.sin(w));
-      const s = Math.sin(w) * Math.exp(-t * 0.6);
-      feet = [[0.75, y - 0.1 + 0.35 * s, -0.2], [0.75, y - 0.1 + 0.35 * s, 0.25]];
-      knees = [[0.42, y + 0.25 * s, -0.15], [0.42, y + 0.1, 0.2]];
-      hip = [0, y - 0.05, 0];
-      neck = [-0.5, y + 0.05 - 0.3 * s, 0.05];
-      hands = [[-0.75, y + 0.3 * Math.cos(w), -0.4], [-0.6, y + 0.3 * s, 0.5]];
-      fx = 0; fz = 1;
-    } else if (f.ski) {
-      const h = 0.86 - 0.3 * c;
-      feet = [[-0.17, 0.08, 0], [0.17, 0.08, 0]];
-      // The outside leg stays long, the inside knee folds.
-      knees = [tip(-0.16, h * 0.52, -0.16 - 0.16 * c), tip(0.16, h * 0.52, -0.16 - 0.16 * c)];
-      const give = -Math.sin(roll) * 0.1;
-      hip = tip(give, h, 0.06 + 0.1 * c);
-      // Shoulders stay more level than the legs.
-      neck = [hip[0] + sin * 0.22, hip[1] + 0.5, hip[2] - 0.18 - 0.16 * c];
-      const plant = f.pole;
-      const flap = f.pose === 'dust' ? 0.12 * Math.sin(t * 16) : 0;
-      const alarm = f.startle > 0 ? 0.3 * Math.abs(Math.sin(f.startle * 9)) : 0;
-      hands = [-1, 1].map((s): P => [neck[0] + s * 0.34, neck[1] - 0.34 + alarm + flap * s, neck[2] - 0.26 - (s === f.side ? 0.18 * plant : 0)]);
-    } else {
-      fx = k * 0.75; fz = -0.66;
-      const h = 0.84 - 0.32 * c;
-      feet = [tip(0, 0.08, -0.26), tip(0, 0.08, 0.26)];
-      knees = [tip(k * (0.1 + 0.16 * c), h * 0.52, -0.25), tip(k * (0.1 + 0.16 * c), h * 0.52, 0.25)];
-      hip = tip(-k * 0.12 * c, h, 0);
-      const flap = f.pose === 'dust' ? 0.16 * Math.sin(t * 16) : 0;
-      neck = [hip[0] + sin * 0.26 + k * 0.12 * c + (f.pose === 'dust' ? k * 0.25 : 0), hip[1] + (f.pose === 'dust' ? 0.42 : 0.5), -0.04];
-      const alarm = f.startle > 0 ? 0.35 * Math.sin(f.startle * 11) : 0;
-      hands = f.pose === 'dust'
-        ? [[hip[0] + k * 0.12, hip[1] - 0.12 + flap, -0.22], [hip[0] + k * 0.12, hip[1] - 0.12 - flap, 0.22]]
-        : [[neck[0] + k * 0.1, neck[1] - 0.24 + alarm, -0.52], [neck[0] - k * 0.08, neck[1] - 0.26 - alarm, 0.5]];
+    this.drawn[slot] = this.time;
+    this.poser.strike(f, this.memories[slot], dt, near, this.height, this.sway);
+    const row = slot * TEXELS * 4;
+    for (let n = 0; n < RIG.count; n++) {
+      const { elements: e } = n < REST_INVERSE.length ? this.m.multiplyMatrices(this.poser.bones[n], REST_INVERSE[n]) : this.poser.bones[n];
+      const at = row + n * 12;
+      for (let r = 0; r < 3; r++) for (let q = 0; q < 4; q++) this.data[at + r * 4 + q] = e[q * 4 + r];
     }
-
-    // The rider's own +z side, seen with the chest toward +x.
-    const mirror = f.ski || f.pose === 'chair' || f.pose === 'tumble' ? 1 : k;
-    const flat = Math.hypot(fx, fz) || 1;
-    const world = (p: P) => new THREE.Vector3(p[0], p[1], p[2]).applyMatrix4(this.base);
-    const either = (at: (i: number, s: number) => P): [THREE.Vector3, THREE.Vector3] => [world(at(0, -mirror)), world(at(1, mirror))];
-    const across: P = [-fz / flat, 0, fx / flat];
-    const beside = (p: P, by: number, drop = 0): P => [p[0] + across[0] * by, p[1] - drop, p[2] + across[2] * by];
-    const shoulder = either((_, s) => beside(neck, 0.18 * s, 0.05));
-    const hand = either((i) => hands[i]);
-    const elbow = [0, 1].map((i) => {
-      // Elbows hang down, out and a little behind.
-      const s = (i ? 1 : -1) * mirror;
-      const pole = this.d.set(across[0] * s * 0.7 - (fx / flat) * 0.4, -0.7, across[2] * s * 0.7 - (fz / flat) * 0.4).transformDirection(this.base);
-      const d = hand[i].clone().sub(shoulder[i]);
-      const l = Math.max(0.1, d.length());
-      const reach = 0.3;
-      const out = Math.sqrt(Math.max(0.0004, reach * reach - (l / 2) ** 2));
-      return shoulder[i].clone().addScaledVector(d, 0.5).addScaledVector(pole.addScaledVector(d, -pole.dot(d) / (l * l)).normalize(), out);
-    }) as [THREE.Vector3, THREE.Vector3];
-    const toes = new THREE.Vector3(fx, 0, fz).transformDirection(this.base);
-    clothe({ ankle: either((i) => [feet[i][0], feet[i][1] + 0.04, feet[i][2]]), knee: either((i) => knees[i]), hip: either((_, s) => beside(hip, 0.09 * s)), shoulder, elbow, hand }, [toes, toes], mirror, this.pose);
-    for (let n = 0; n < BONES; n++) {
-      const e = this.pose[n].multiply(REST_INVERSE[n]).elements;
-      const at = (slot * TEXELS + n * 3) * 4;
-      for (let row = 0; row < 3; row++) for (let q = 0; q < 4; q++) this.boneData[at + row * 4 + q] = e[q * 4 + row];
-    }
-    const head: P = [neck[0] + (neck[0] - hip[0]) * 0.16 + (fx / flat) * 0.03, neck[1] + 0.17, neck[2] + (neck[2] - hip[2]) * 0.16 + (fz / flat) * 0.03];
-    // Everyone looks where they are going, not where their chest points.
-    this.m.makeRotationY(-(f.pose === 'board' ? Math.atan2(-0.9, k * 0.4) : Math.atan2(fz, fx))).setPosition(...head).premultiply(this.base);
-    this.heads.setMatrixAt(slot, this.m);
-
-    const nil = () => this.m.makeScale(0, 0, 0);
-    const mid = [(feet[0][0] + feet[1][0]) / 2, (feet[0][1] + feet[1][1]) / 2, (feet[0][2] + feet[1][2]) / 2];
-    if (f.ski) nil();
-    else {
-      this.e.set(0, f.pose === 'chair' ? 0.35 : 0, f.pose === 'sit' ? 0.5 * k : f.pose === 'tumble' ? -1.2 : -roll * 1.15);
-      this.m.makeRotationFromEuler(this.e).setPosition(mid[0], mid[1] - 0.06, mid[2]).premultiply(this.base);
-    }
-    this.boards.setMatrixAt(slot, this.m);
-    for (let i = 0; i < 2; i++) {
-      if (!f.ski || f.pose === 'stand') nil();
-      else {
-        this.e.set(f.pose === 'tumble' ? 0.6 * (i ? 1 : -1) : f.pose === 'chair' ? 0.12 : 0, f.pose === 'tumble' ? i * 1.1 : 0, -roll);
-        this.m.makeRotationFromEuler(this.e).setPosition(feet[i][0], feet[i][1] - 0.065, feet[i][2] - 0.08).premultiply(this.base);
-      }
-      this.skis.setMatrixAt(slot * 2 + i, this.m);
-      if (!f.poles || f.pose === 'tumble' || f.pose === 'sit') { nil(); this.poles.setMatrixAt(slot * 2 + i, this.m); }
-      else {
-        const h = hands[i];
-        const planted = (i ? 1 : -1) === f.side ? f.pole : 0;
-        this.span(this.poles, slot * 2 + i, h, [h[0] + (i ? 0.1 : -0.1), Math.max(0, h[1] - 0.85 - 0.15 * planted), h[2] + 0.62 * (1 - planted) - 0.12], 1);
-      }
-    }
+    this.sway.toArray(this.data, row + (LOOK + 6) * 4);
   }
 
-  /** Stretch a unit part between two local points. */
-  private span(mesh: THREE.InstancedMesh, i: number, a: P, b: P, thick: number): void {
-    this.a.set(a[0], a[1], a[2]).applyMatrix4(this.base);
-    this.b.set(b[0], b[1], b[2]).applyMatrix4(this.base);
-    this.d.subVectors(this.b, this.a);
-    const l = this.d.length() || 1e-3;
-    this.q.setFromUnitVectors(Crowd.UP, this.d.divideScalar(l));
-    mesh.setMatrixAt(i, this.m.compose(this.a.add(this.b).multiplyScalar(0.5), this.q, this.one.set(thick, l, thick)));
+  /** Choose an outfit from the seed. */
+  private dress(slot: number, f: Figure): void {
+    this.hues[slot] = f.hue; this.skis[slot] = +f.ski; this.poled[slot] = +f.poles;
+    const staff = f.hue === STAFF;
+    const roll = (k: number) => { const v = Math.sin((f.hue + 1.31) * (k * 12.9898 + 4.1)) * 43758.5453; return v - Math.floor(v); };
+    const pick = <T>(list: readonly T[], k: number): T => list[Math.floor(roll(k) * list.length)];
+    const taste = roll(1);
+    const wear = staff ? ALPINE : taste < 0.45 ? EARTH : taste < 0.85 ? ALPINE : NEON;
+    const head = roll(2);
+    // Helmets are most common; hoods go up over them or over a beanie.
+    const helmet = staff ? false : head < 0.66;
+    const up = !staff && roll(3) < 0.16;
+    let kit = 0;
+    const has = (k: number) => { kit |= 1 << (k - 1); };
+    has(helmet ? KIT.helmet : KIT.beanie);
+    has(up && !helmet ? KIT.hoodUp : KIT.hoodDown);
+    if (up && !helmet) kit &= ~(1 << (KIT.beanie - 1));
+    if (!staff && roll(4) < 0.3) has(KIT.pack);
+    if (f.act !== 'stand') has(f.ski ? KIT.skis : KIT.board);
+    if (f.poles) has(KIT.poles);
+    const row = (slot * TEXELS + LOOK) * 4;
+    const lens = this.c.set(pick(LENSES, 5)).toArray();
+    const set = (k: number, colour: string, w: number) => { this.c.set(colour).toArray(this.data, row + k * 4); this.data[row + k * 4 + 3] = w; };
+    set(0, pick(PACKS, 6), kit);
+    set(1, staff ? '#c98a12' : pick(wear.jackets, 7), staff ? 0 : Math.floor(roll(8) * 5));
+    set(2, staff ? '#1d2a36' : pick(wear.seconds, 9), 0.004 + 0.02 * roll(10));
+    set(3, staff ? '#1d2a36' : pick(wear.pants, 11), staff ? 0.05 : 0.11 * roll(12) ** 1.5);
+    set(4, staff ? '#8e2a22' : pick(HATS, 13), lens[0]);
+    set(5, pick(GEAR, 14), lens[1]);
+    this.data[row + 27] = f.hue < 0 ? 0.37 : f.hue;
   }
 
   dispose(): void {
-    for (const m of [...this.all, this.bodies]) { m.geometry.dispose(); m.dispose(); }
-    for (const e of this.extras) e.dispose();
-    this.cloth.dispose();
+    for (const { mesh } of this.levels) mesh.geometry.dispose();
+    for (const m of this.materials) m.dispose();
+    this.table.dispose();
+    this.weave.dispose();
   }
 }

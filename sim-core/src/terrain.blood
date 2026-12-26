@@ -1,0 +1,280 @@
+//! The mountain: bicubic B-spline height field, piste centrelines, stations and snow types.
+//! Ports of DemTerrainField.ts, PisteSpline.ts and the query half of Mountain.ts.
+namespace carve
+
+/// Reads one number after another out of the flat world description TypeScript hands over.
+pub struct Reader { at: u64 = 0 }
+pub fn Reader.next(mut r: Reader, data: [f64]) -> f64 {
+    let v = data[r.at]
+    r.at += 1
+    v
+}
+pub fn Reader.count(mut r: Reader, data: [f64]) -> u64 { r.next(data).to_u64() }
+pub fn Reader.list(mut r: Reader, data: [f64]) -> Vec<f64> {
+    let n = r.count(data)
+    let out: Vec<f64> = []
+    out.reserve(n)
+    for _i in 0..n { out.push(r.next(data)) }
+    out
+}
+
+@derive(Copy) pub struct Slope { h: f64 = 0.0, hx: f64 = 0.0, hz: f64 = 0.0 }
+
+pub struct Heights { coef: Vec<f32>, w: i64, h: i64, cell: f64, min_x: f64, min_z: f64 }
+
+fn prefilter(mut c: Vec<f64>, n: u64) {
+    if n < 2 { return }
+    let pole = (3.0f64).sqrt() - 2.0
+    let sum: f64 = 0.0
+    let zk: f64 = 1.0
+    let horizon: u64 = if n < 24 { n } else { 24 }
+    for k in 0..horizon {
+        sum += c[k] * zk
+        zk *= pole
+    }
+    c[0] = 6.0 * sum
+    for k in 1..n { c[k] = 6.0 * c[k] + pole * c[k - 1] }
+    c[n - 1] = (pole / (pole * pole - 1.0)) * (c[n - 1] + pole * c[n - 2])
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        c[k] = pole * (c[k + 1] - c[k])
+    }
+}
+
+/// Turn height samples into spline coefficients.
+pub fn heights_new(data: [f32], w: u64, h: u64, cell: f64, min_x: f64, min_z: f64) -> Heights {
+    let coef = std.Vec.filled<f32>(w * h, 0.0f32)
+    let line = std.Vec.filled<f64>(if w > h { w } else { h }, 0.0)
+    for r in 0..h {
+        for c in 0..w { line[c] = data[r * w + c].to_f64() }
+        prefilter(mut line, w)
+        for c in 0..w { coef[r * w + c] = line[c].to_f32() }
+    }
+    for c in 0..w {
+        for r in 0..h { line[r] = coef[r * w + c].to_f64() }
+        prefilter(mut line, h)
+        for r in 0..h { coef[r * w + c] = line[r].to_f32() }
+    }
+    Heights { coef, w: w.to_i64(), h: h.to_i64(), cell, min_x, min_z }
+}
+
+/// Height and its exact partial derivatives. Positions are clamped to the grid.
+pub fn Heights.sample(f: Heights, x: f64, z: f64) -> Slope {
+    let gx = fmin((f.w - 1).to_f64(), fmax(0.0, (x - f.min_x) / f.cell))
+    let gz = fmin((f.h - 1).to_f64(), fmax(0.0, (z - f.min_z) / f.cell))
+    let ix = gx.to_i64()
+    if ix > f.w - 2 { ix = f.w - 2 }
+    let iz = gz.to_i64()
+    if iz > f.h - 2 { iz = f.h - 2 }
+    let u = gx - ix.to_f64()
+    let v = gz - iz.to_f64()
+    let u1 = 1.0 - u
+    let wx0 = (u1 * u1 * u1) / 6.0
+    let wx1 = (3.0 * u * u * u - 6.0 * u * u + 4.0) / 6.0
+    let wx3 = (u * u * u) / 6.0
+    let wx2 = 1.0 - wx0 - wx1 - wx3
+    let dx0 = -0.5 * u1 * u1
+    let dx1 = 1.5 * u * u - 2.0 * u
+    let dx3 = 0.5 * u * u
+    let dx2 = -(dx0 + dx1 + dx3)
+    let v1 = 1.0 - v
+    let wz: [f64; 4] = [
+        (v1 * v1 * v1) / 6.0, (3.0 * v * v * v - 6.0 * v * v + 4.0) / 6.0,
+        (3.0 * v1 * v1 * v1 - 6.0 * v1 * v1 + 4.0) / 6.0, (v * v * v) / 6.0,
+    ]
+    let dz: [f64; 4] = [-0.5 * v1 * v1, 1.5 * v * v - 2.0 * v, -(1.5 * v1 * v1 - 2.0 * v1), 0.5 * v * v]
+    let c0 = if ix == 0 { 1 } else { ix - 1 }
+    let c3 = if ix + 2 >= f.w { f.w - 2 } else { ix + 2 }
+    let out = Slope {}
+    for j in 0u64..4 {
+        let r = iz - 1 + j.to_i64()
+        if r < 0 { r = 1 } else if r >= f.h { r = f.h - 2 }
+        let o = r * f.w
+        let a = f.coef[(o + c0).to_u64()].to_f64()
+        let b = f.coef[(o + ix).to_u64()].to_f64()
+        let c = f.coef[(o + ix + 1).to_u64()].to_f64()
+        let d = f.coef[(o + c3).to_u64()].to_f64()
+        let row = a * wx0 + b * wx1 + c * wx2 + d * wx3
+        let drow = a * dx0 + b * dx1 + c * dx2 + d * dx3
+        out.h += row * wz[j]
+        out.hx += drow * wz[j]
+        out.hz += row * dz[j]
+    }
+    out.hx = out.hx / f.cell
+    out.hz = out.hz / f.cell
+    out
+}
+
+/// Place on the run: metres down it, metres right of the centre, and which way it goes there.
+@derive(Copy) pub struct Along { s: f64 = 0.0, d: f64 = 0.0, tx: f64 = 0.0, tz: f64 = 1.0 }
+@derive(Copy) pub struct Spot { x: f64, z: f64, tx: f64, tz: f64 }
+
+const STEP: f64 = 2.0
+const LINK_WIDTH: f64 = 7.0
+
+pub struct Piste { xs: Vec<f64>, zs: Vec<f64>, tx: Vec<f64>, tz: Vec<f64>, count: u64, length: f64, half: f64, lead: f64, tail: f64 }
+
+pub fn read_piste(mut r: Reader, data: [f64]) -> Piste {
+    let length = r.next(data)
+    let half = r.next(data)
+    let lead = r.next(data)
+    let tail = r.next(data)
+    let xs = r.list(data)
+    let zs = r.list(data)
+    let tx = r.list(data)
+    let tz = r.list(data)
+    let count = xs.len()
+    Piste { xs, zs, tx, tz, count, length, half, lead, tail }
+}
+
+pub fn Piste.width_at(p: Piste, s: f64) -> f64 {
+    if p.lead == 0.0 && p.tail == 0.0 { return p.half }
+    let a: f64 = if p.lead != 0.0 { (s - 30.0) / 70.0 } else { 1.0 }
+    let b: f64 = if p.tail != 0.0 { (p.length - 25.0 - s) / 70.0 } else { 1.0 }
+    let t = fmin(1.0, fmax(0.0, fmin(a, b)))
+    LINK_WIDTH + (p.half - LINK_WIDTH) * t * t * (3.0 - 2.0 * t)
+}
+
+pub fn Piste.at(p: Piste, s: f64, lateral: f64) -> Spot {
+    let f = fmin(p.count.to_f64() - 1.001, fmax(0.0, s / STEP))
+    let i = f.to_u64()
+    let t = f - i.to_f64()
+    let tx = p.tx[i] + (p.tx[i + 1] - p.tx[i]) * t
+    let tz = p.tz[i] + (p.tz[i + 1] - p.tz[i]) * t
+    let l = hyp(tx, tz)
+    if l == 0.0 { l = 1.0 }
+    tx = tx / l
+    tz = tz / l
+    Spot {
+        x: p.xs[i] + (p.xs[i + 1] - p.xs[i]) * t - tz * lateral,
+        z: p.zs[i] + (p.zs[i + 1] - p.zs[i]) * t + tx * lateral,
+        tx, tz,
+    }
+}
+
+pub fn Piste.nearest(p: Piste, x: f64, z: f64) -> Along {
+    let coarse: u64 = 8
+    let best: u64 = 0
+    let bd = INF
+    let i: u64 = 0
+    while i < p.count {
+        let a = p.xs[i] - x
+        let b = p.zs[i] - z
+        let q = a * a + b * b
+        if q < bd { bd = q; best = i }
+        i += coarse
+    }
+    let lo = if best > coarse { best - coarse } else { 0 }
+    let hi = if best + coarse < p.count - 1 { best + coarse } else { p.count - 1 }
+    for k in lo..hi + 1 {
+        let a = p.xs[k] - x
+        let b = p.zs[k] - z
+        let q = a * a + b * b
+        if q < bd { bd = q; best = k }
+    }
+    let ax = x - p.xs[best]
+    let az = z - p.zs[best]
+    let along = ax * p.tx[best] + az * p.tz[best]
+    if best > 0 && best < p.count - 1 { along = fmin(STEP, fmax(-STEP, along)) }
+    let nb = if along >= 0.0 { if best + 1 < p.count { best + 1 } else { p.count - 1 } } else if best > 0 { best - 1 } else { 0 }
+    let t = fmin(1.0, along.abs() / STEP)
+    let tx = p.tx[best] + (p.tx[nb] - p.tx[best]) * t
+    let tz = p.tz[best] + (p.tz[nb] - p.tz[best]) * t
+    let l = hyp(tx, tz)
+    if l == 0.0 { l = 1.0 }
+    tx = tx / l
+    tz = tz / l
+    Along { s: best.to_f64() * STEP + along, d: -ax * tz + az * tx, tx, tz }
+}
+
+/// A lift station: `a` runs up the line from the wheel, `r` to the right of it.
+@derive(Copy) pub struct Station { x: f64, z: f64, ux: f64, uz: f64, top: bool, exit: f64 }
+
+pub fn read_station(mut r: Reader, data: [f64]) -> Station {
+    let x = r.next(data)
+    let z = r.next(data)
+    let ux = r.next(data)
+    let uz = r.next(data)
+    let top = r.next(data) == 1.0
+    let exit = r.next(data)
+    Station { x, z, ux, uz, top, exit }
+}
+
+@derive(Copy) pub struct Point { x: f64, z: f64 }
+@derive(Copy) pub struct Local { a: f64, r: f64 }
+
+pub fn Station.at(s: Station, a: f64, r: f64) -> Point { Point { x: s.x + s.ux * a - s.uz * r, z: s.z + s.uz * a + s.ux * r } }
+pub fn Station.local(s: Station, x: f64, z: f64) -> Local {
+    let dx = x - s.x
+    let dz = z - s.z
+    Local { a: dx * s.ux + dz * s.uz, r: -dx * s.uz + dz * s.ux }
+}
+pub fn Station.yaw(s: Station) -> f64 { atan2(s.ux, -s.uz) }
+pub fn Station.covers(s: Station, x: f64, z: f64, margin: f64) -> bool {
+    let p = s.local(x, z)
+    if !s.top { return p.a > -17.0 - margin && p.a < 11.0 + margin && p.r > -5.0 - margin && p.r < 11.0 + margin }
+    let r0: f64 = if s.exit < 0.0 { -18.0 } else { -8.0 }
+    let r1: f64 = if s.exit > 0.0 { 18.0 } else { 11.0 }
+    p.a > -9.0 - margin && p.a < 20.0 + margin && p.r > r0 - margin && p.r < r1 + margin
+}
+
+/// Snow types, in the order TypeScript lists them.
+pub const FIRM: i32 = 0
+pub const SOFT: i32 = 1
+pub const CHOPPED: i32 = 2
+pub const DEEP: i32 = 3
+pub const TREES: i32 = 4
+
+@derive(Copy) pub struct Surface { firmness: f64, glide: f64, depth: f64, roughness: f64, ice: f64 }
+
+pub fn surface(kind: i32) -> Surface {
+    if kind == FIRM { return Surface { firmness: 1.0, glide: 0.032, depth: 0.0, roughness: 0.0, ice: 0.6 } }
+    if kind == SOFT { return Surface { firmness: 0.93, glide: 0.042, depth: 0.12, roughness: 0.05, ice: 0.2 } }
+    if kind == CHOPPED { return Surface { firmness: 0.82, glide: 0.06, depth: 0.4, roughness: 0.5, ice: 0.0 } }
+    if kind == DEEP { return Surface { firmness: 0.78, glide: 0.095, depth: 1.0, roughness: 0.1, ice: 0.0 } }
+    Surface { firmness: 0.7, glide: 0.2, depth: 1.0, roughness: 0.3, ice: 0.0 }
+}
+
+/// Everything that stays the same during a run.
+pub struct World { heights: Heights, piste: Piste, others: Vec<Piste>, stations: Vec<Station>, route: Vec<Lift>, snow: i32, powder: f64, pitches: Vec<f64> }
+
+pub fn read_world(grid: [f32], data: [f64]) -> World {
+    let r = Reader {}
+    let w = r.count(data)
+    let h = r.count(data)
+    let cell = r.next(data)
+    let min_x = r.next(data)
+    let min_z = r.next(data)
+    let snow = r.next(data).to_i32()
+    let powder = r.next(data)
+    let piste = read_piste(mut r, data)
+    let others: Vec<Piste> = []
+    let n = r.count(data)
+    for _i in 0..n { others.push(read_piste(mut r, data)) }
+    let stations: Vec<Station> = []
+    n = r.count(data)
+    for _i in 0..n { stations.push(read_station(mut r, data)) }
+    let route: Vec<Lift> = []
+    n = r.count(data)
+    for _i in 0..n { route.push(read_lift(mut r, data)) }
+    let heights = heights_new(grid, w, h, cell, min_x, min_z)
+    let steepness = pitches(heights, piste)
+    World { heights, pitches: steepness, piste, others, stations, route, snow, powder }
+}
+
+pub fn World.surface_at(w: World, x: f64, z: f64) -> i32 {
+    let q = w.piste.nearest(x, z)
+    let off = hyp(q.d, fmax(0.0, fmax(-q.s - 30.0, q.s - w.piste.length - 60.0))) - w.piste.width_at(q.s)
+    if off < -3.0 { return w.snow }
+    for i in 0..w.stations.len() { if w.stations[i].covers(x, z, 2.0) { return w.snow } }
+    if off < 2.0 { return CHOPPED }
+    for i in 0..w.others.len() {
+        let o = w.others[i]
+        let reach = o.length + 60.0
+        if (o.xs[0] - x).abs() > reach || (o.zs[0] - z).abs() > reach { continue }
+        let p = o.nearest(x, z)
+        if hyp(p.d, fmax(0.0, fmax(-p.s, p.s - o.length))) < o.half { return SOFT }
+    }
+    if off < 2.0 + w.powder { DEEP } else { TREES }
+}

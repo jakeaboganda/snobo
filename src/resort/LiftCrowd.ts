@@ -1,3 +1,4 @@
+import { atan, atan2, hyp } from '../math/exact.ts';
 import type { LiftLine } from './LiftSystem.ts';
 import { PLAYER_SEAT, roll, SEATS } from './LiftSystem.ts';
 import { LOAD_A, UNLOAD_A } from './stations.ts';
@@ -8,7 +9,7 @@ const ease = (t: number) => { const k = Math.min(1, Math.max(0, t)); return k * 
 
 /** The corral lane runs up beside the wheel and slides in behind the player's seat. */
 export const laneR = (a: number) => 6.5 + (2.1 + SEATS[PLAYER_SEAT] - 6.5) * ease((a + 8) / (LOAD_A + 7));
-export const laneTurn = (a: number) => Math.atan((laneR(a + 0.1) - laneR(a - 0.1)) / 0.2);
+export const laneTurn = (a: number) => atan((laneR(a + 0.1) - laneR(a - 0.1)) / 0.2);
 
 /** Someone else at a lift station. */
 export interface Passenger { chair: number; seat: number; x: number; z: number; yaw: number; speed: number; down: boolean; hue: number; ski: boolean }
@@ -61,11 +62,11 @@ export function leaving(line: LiftLine, time: number, seed: number): Passenger[]
       for (let i = 1; i < pts.length; i++) {
         const da = pts[i][0] - pts[i - 1][0];
         const dr = pts[i][1] - pts[i - 1][1];
-        const len = Math.hypot(da, dr);
+        const len = hyp(da, dr);
         if (left > len) { left -= len; continue; }
         const f = left / len;
         const p = top.at(pts[i - 1][0] + da * f, pts[i - 1][1] + dr * f);
-        const turn = down ? 1.3 + seat : Math.atan2(dr, da);
+        const turn = down ? 1.3 + seat : atan2(dr, da);
         out.push({ chair: k, seat, ...p, yaw: top.yaw + turn, speed: down ? 0 : t < 3 ? 2 + 0.9 * t : 4.2, down, hue: roll(seed, k, seat), ski: roll(seed, k, seat, 5) < 0.6 });
         break;
       }
