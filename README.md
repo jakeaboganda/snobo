@@ -99,4 +99,8 @@ npm run bench:sim    # simulation speed
 - **Runs and lifts:** © OpenStreetMap contributors, ODbL, with the resort catalog from OpenSkiMap / OpenSkiData.
 - **Body tracking:** MediaPipe Pose Landmarker, Apache 2.0.
 
+## License
+
+The code is under the [MIT License](LICENSE). The map data in `public/resorts` and `public/terrain` is not: run and lift data stays under the [ODbL](https://opendatacommons.org/licenses/odbl/), and elevation data follows the [GSI terms of use](https://www.gsi.go.jp/ENGLISH/page_e30286.html). Keep the credits above if you reuse either.
+
 Snobo is for practice and fun. It doesn't replace lessons, or a helmet.
