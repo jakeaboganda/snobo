@@ -18,13 +18,13 @@ pub fn sim_new(grid: [f32], world: [f64]) -> u64 {
 @export("sim_free")
 pub fn sim_free(handle: u64) -> u32 { if std.hot.try_box_drop<Sim>(handle) { 1 } else { 0 } }
 
-/// options: loops, top, riders, seed, sidecut, edge length, stiffness, regular, x, z, yaw, speed, condition of the slope
+/// options: loops, top, riders, seed, sidecut, edge length, stiffness, regular, x, z, yaw, speed, condition of the slope, lift, start
 @export("sim_start")
 pub fn sim_start(handle: u64, mut snow: [f32], options: [f64], mut out: [f64]) {
     let .Some(m) = std.hot.try_box_take<Sim>(handle) else { return }
     defer { std.hot.box_put<Sim>(handle, move m) }
     let o = options
-    let opt = Options { loops: o[0] == 1.0, top: o[1] == 1.0, riders: o[2].to_u64(), seed: o[3].to_i64(), slope: o[12].to_i32(), board: board_new(o[4], o[5], o[6], o[7] == 1.0) }
+    let opt = Options { loops: o[0] == 1.0, top: o[1] == 1.0, riders: o[2].to_u64(), seed: o[3].to_i64(), slope: o[12].to_i32(), board: board_new(o[4], o[5], o[6], o[7] == 1.0), lift: o[13].to_u64(), start: o[14] }
     m.start(mut snow, opt, o[8], o[9], o[10], o[11])
     report(m, mut out)
 }

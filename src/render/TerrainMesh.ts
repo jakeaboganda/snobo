@@ -9,21 +9,31 @@ import type { SnowGridUniforms } from './snowGrid.ts';
 import { patchGeometry, ReliefMap, reliefUniforms } from './reliefMap.ts';
 import { createSnowMaterial, type ShadeUniforms } from './snowMaterial.ts';
 
-const NEAR = 2;
+export const NEAR = 2;
 const TILE = 320;
 /** For a headset: how far from the viewer tiles are drawn with every, every second and every fourth vertex, metres. */
 const FULL = 80;
 const HALF = 230;
 
+/** What the rest of the renderer needs from the snow, however it is put together. */
+export interface Ground {
+  readonly group: THREE.Group;
+  focus(renderer: THREE.WebGLRenderer, x: number, z: number): void;
+  lite: boolean;
+  resurface(): void;
+  setShade(map: ShadeMap): void;
+  renderedHeight(x: number, z: number): number;
+  dispose(): void;
+}
+
 /** Chunked terrain: 2 m cells along the run, coarser away from it, with skirts hiding LOD seams. */
-export class TerrainMesh {
+export class TerrainMesh implements Ground {
   readonly group = new THREE.Group();
-  private readonly shade: ShadeUniforms = { uShade: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }, uShadeBox: { value: new THREE.Vector4(0, 0, 1, 1) } };
+  private readonly shade: ShadeUniforms = { uShade: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }, uShadeBox: { value: new THREE.Vector4(0, 0, 1, 1) }, uShadeFar: { value: 1e9 } };
   private readonly material: THREE.MeshStandardMaterial;
   /** Bumps around the rider, and the fine mesh that shows them. */
   private readonly bumps: ReliefMap;
   private readonly patch: THREE.Mesh;
-  private readonly s: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
 
   private readonly tiles: { mesh: THREE.Mesh; x: number; z: number; w: number; d: number; nx: number; nz: number }[] = [];
@@ -75,6 +85,7 @@ export class TerrainMesh {
    * All tiles as one batch with three levels of detail, for a headset: it draws everything twice and has a
    * fraction of the power. The flat screen keeps full detail to the horizon.
    */
+  get lite(): boolean { return !!this.batch; }
   set lite(on: boolean) {
     if (on === !!this.batch) return;
     if (!on) {
@@ -118,66 +129,8 @@ export class TerrainMesh {
   }
 
   private chunk(x0: number, z0: number, size: number, cell: number): THREE.Mesh {
-    const { field, spline } = this.mountain;
-    const others = this.mountain.others.filter((o) => touches(o, x0 - 25, z0 - 25, size + 50));
-    const nx = Math.max(1, Math.round(Math.min(size, field.maxX - x0) / cell));
-    const nz = Math.max(1, Math.round(Math.min(size, field.maxZ - z0) / cell));
-    const stride = nx + 3; // one skirt vertex on each side
-    const count = stride * (nz + 3);
-    const pos = new Float32Array(count * 3);
-    const nor = new Float32Array(count * 3);
-    const run = new Float32Array(count * 3);
-    const snow = new Float32Array(count * 2);
-    const micro = new Float32Array(count * 4);
-    const { s, q } = this;
-    let k = 0;
-    for (let j = -1; j <= nz + 1; j++) {
-      for (let i = -1; i <= nx + 1; i++, k++) {
-        const skirt = i < 0 || j < 0 || i > nx || j > nz;
-        const x = x0 + Math.min(nx, Math.max(0, i)) * cell;
-        const z = z0 + Math.min(nz, Math.max(0, j)) * cell;
-        field.sample(x, z, s);
-        const inv = 1 / Math.hypot(s.hx, 1, s.hz);
-        pos.set([x, s.h - (skirt ? cell * 0.8 + 1 : 0), z], k * 3);
-        nor.set([-s.hx * inv, inv, -s.hz * inv], k * 3);
-        spline.nearest(x, z, q);
-        const past = Math.max(0, -q.s - 30, q.s - spline.length - 60);
-        let off = Math.hypot(q.d, past) - spline.widthAt(q.s);
-        micro.set(this.mountain.reliefTerms(x, z, q.s), k * 4);
-        let d = q.d;
-        let tx = q.tx;
-        let tz = q.tz;
-        if (off > 0) {
-          for (const o of others) {
-            o.nearest(x, z, q);
-            const oo = Math.hypot(q.d, Math.max(0, -q.s, q.s - o.length)) - o.halfWidth;
-            if (oo < off) { off = oo; d = q.d; tx = q.tx; tz = q.tz; }
-          }
-        }
-        const station = off > -3 ? this.mountain.stations.find((st) => st.covers(x, z, 2)) : undefined;
-        if (station) { off = -5; tx = station.ux; tz = station.uz; d = station.local(x, z).r; }
-        run.set([d, -tz, tx], k * 3);
-        snow.set([Math.min(1, Math.max(0, (1.5 - off) / 3)), Math.min(1, Math.max(0, off / 6))], k * 2);
-      }
-    }
-    const index = new Uint32Array((nx + 2) * (nz + 2) * 6);
-    let n = 0;
-    for (let j = 0; j < nz + 2; j++) {
-      for (let i = 0; i < nx + 2; i++) {
-        const a = j * stride + i;
-        // Diagonal from (i+1, j) to (i, j+1); MeshSurface below relies on it.
-        index.set([a, a + stride, a + 1, a + 1, a + stride, a + stride + 1], n);
-        n += 6;
-      }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-    g.setAttribute('aRun', new THREE.BufferAttribute(run, 3));
-    g.setAttribute('aSnow', new THREE.BufferAttribute(snow, 2));
-    g.setAttribute('aMicro', new THREE.BufferAttribute(micro, 4));
-    g.setIndex(new THREE.BufferAttribute(index, 1));
-    const mesh = new THREE.Mesh(g, this.material);
+    const { geometry, nx, nz } = finish(tileGeometry(this.mountain, x0, z0, size, cell));
+    const mesh = new THREE.Mesh(geometry, this.material);
     mesh.receiveShadow = true;
     mesh.matrixAutoUpdate = false;
     this.tiles.push({ mesh, x: x0, z: z0, w: nx * cell, d: nz * cell, nx, nz });
@@ -185,26 +138,7 @@ export class TerrainMesh {
   }
 
   /** Height of the *rendered* triangles beside the run, bumps included, so tracks and board sit exactly on the snow. */
-  renderedHeight(x: number, z: number): number { return this.smoothHeight(x, z) + this.bumps.drawn(x, z); }
-
-  private smoothHeight(x: number, z: number): number {
-    const { field } = this.mountain;
-    const gx = (x - field.minX) / NEAR;
-    const gz = (z - field.minZ) / NEAR;
-    const ix = Math.floor(gx);
-    const iz = Math.floor(gz);
-    const u = gx - ix;
-    const v = gz - iz;
-    const at = (i: number, j: number) => field.getHeightAt(field.minX + (ix + i) * NEAR, field.minZ + (iz + j) * NEAR);
-    const b = at(1, 0);
-    const c = at(0, 1);
-    if (u + v <= 1) {
-      const a = at(0, 0);
-      return a + (b - a) * u + (c - a) * v;
-    }
-    const d = at(1, 1);
-    return d + (c - d) * (1 - u) + (b - d) * (1 - v);
-  }
+  renderedHeight(x: number, z: number): number { return latticeHeight(this.mountain, x, z) + this.bumps.drawn(x, z); }
 
   dispose(): void {
     for (const t of this.tiles) t.mesh.geometry.dispose();
@@ -215,6 +149,101 @@ export class TerrainMesh {
     this.bumps.dispose();
     this.shade.uShade.value.dispose();
   }
+}
+
+export interface Tile { geometry: THREE.BufferGeometry; nx: number; nz: number }
+
+export function finish<T>(g: Generator<void, T>): T { for (;;) { const r = g.next(); if (r.done) return r.value; } }
+
+/** One square of snow with skirts, a row at a time so that it can be spread over several frames. */
+export function* tileGeometry(m: Mountain, x0: number, z0: number, size: number, cell: number): Generator<void, Tile> {
+  const { field, spline } = m;
+  const s: SurfaceSample = { h: 0, hx: 0, hz: 0 };
+  const q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
+  const others = m.others.filter((o) => touches(o, x0 - 25, z0 - 25, size + 50));
+  const nx = Math.max(1, Math.round(Math.min(size, field.maxX - x0) / cell));
+  const nz = Math.max(1, Math.round(Math.min(size, field.maxZ - z0) / cell));
+  const stride = nx + 3; // one skirt vertex on each side
+  const count = stride * (nz + 3);
+  const pos = new Float32Array(count * 3);
+  const nor = new Float32Array(count * 3);
+  const run = new Float32Array(count * 3);
+  const snow = new Float32Array(count * 2);
+  const micro = new Float32Array(count * 4);
+  let k = 0;
+  for (let j = -1; j <= nz + 1; j++) {
+    for (let i = -1; i <= nx + 1; i++, k++) {
+      const skirt = i < 0 || j < 0 || i > nx || j > nz;
+      const x = x0 + Math.min(nx, Math.max(0, i)) * cell;
+      const z = z0 + Math.min(nz, Math.max(0, j)) * cell;
+      field.sample(x, z, s);
+      const inv = 1 / Math.hypot(s.hx, 1, s.hz);
+      pos.set([x, s.h - (skirt ? cell * 0.8 + 1 : 0), z], k * 3);
+      nor.set([-s.hx * inv, inv, -s.hz * inv], k * 3);
+      spline.nearest(x, z, q);
+      let off = spline.beyond(q);
+      const terms = m.reliefTerms(x, z, q);
+      if (m.network) {
+        // Moguls and ungroomed runs keep their own snow whatever the day has done: a note to the shader.
+        terms[1] += 100 * m.snowAt(q.s);
+        // Between two runs distances along them jump, so coarse cells there show no bumps at all.
+        terms[3] *= Math.min(1, Math.max(0, ((q.seam ?? 1000) - cell * 0.7) / cell));
+      }
+      micro.set(terms, k * 4);
+      let { d, tx, tz } = q;
+      if (off > 0) {
+        for (const o of others) {
+          o.nearest(x, z, q);
+          const oo = Math.hypot(q.d, Math.max(0, -q.s, q.s - o.length)) - o.halfWidth;
+          if (oo < off) { off = oo; d = q.d; tx = q.tx; tz = q.tz; }
+        }
+      }
+      if (off > -3) for (const st of m.stationsNear(x, z)) {
+        const by = st.beyond(x, z);
+        if (by < off) { off = by; tx = st.ux; tz = st.uz; d = st.local(x, z).r; }
+      }
+      run.set([d, -tz, tx], k * 3);
+      snow.set([Math.min(1, Math.max(0, (1.5 - off) / 3)), Math.min(1, Math.max(0, off / 6))], k * 2);
+    }
+    yield;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  g.setAttribute('aRun', new THREE.BufferAttribute(run, 3));
+  g.setAttribute('aSnow', new THREE.BufferAttribute(snow, 2));
+  g.setAttribute('aMicro', new THREE.BufferAttribute(micro, 4));
+  const index = new Uint32Array((nx + 2) * (nz + 2) * 6);
+  let n = 0;
+  for (let j = 0; j < nz + 2; j++) {
+    for (let i = 0; i < nx + 2; i++) {
+      const a = j * stride + i;
+      // Diagonal from (i+1, j) to (i, j+1); `latticeHeight` below relies on it.
+      index.set([a, a + stride, a + 1, a + 1, a + stride, a + stride + 1], n);
+      n += 6;
+    }
+  }
+  g.setIndex(new THREE.BufferAttribute(index, 1));
+  return { geometry: g, nx, nz };
+}
+
+/** Height of the finest terrain triangles, bumps left out. */
+export function latticeHeight({ field }: Mountain, x: number, z: number): number {
+  const gx = (x - field.minX) / NEAR;
+  const gz = (z - field.minZ) / NEAR;
+  const ix = Math.floor(gx);
+  const iz = Math.floor(gz);
+  const u = gx - ix;
+  const v = gz - iz;
+  const at = (i: number, j: number) => field.getHeightAt(field.minX + (ix + i) * NEAR, field.minZ + (iz + j) * NEAR);
+  const b = at(1, 0);
+  const c = at(0, 1);
+  if (u + v <= 1) {
+    const a = at(0, 0);
+    return a + (b - a) * u + (c - a) * v;
+  }
+  const d = at(1, 1);
+  return d + (c - d) * (1 - u) + (b - d) * (1 - v);
 }
 
 /** The same tile with every `step`th vertex, edges and skirts kept. */

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { drawQr } from '../ui/qr.ts';
 
 const FONT = '"Barlow Semi Condensed", sans-serif';
 const INK = '#f2f6f8'; const DIM = '#9fb2bf'; const GOOD = '#5fd38d'; const WARN = '#ffb347'; const BACK = 'rgba(12, 20, 28, 0.9)';
@@ -37,7 +38,9 @@ class Surface {
     this.c.font = `${weight} ${size}px ${FONT}`; this.c.textAlign = align; this.c.textBaseline = 'alphabetic'; this.c.fillStyle = fill;
     this.c.fillText(text, x, y, room);
   }
-  dispose(): void { this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.texture.dispose(); }
+  /** Turn the picture on its surface. */
+  protected turnTo(a: number): void { this.texture.center.set(0.5, 0.5); this.texture.rotation = a; }
+  dispose(): void { this.mesh.traverse((o) => { if (o instanceof THREE.Mesh && o !== this.mesh) { o.geometry.dispose(); (o.material as THREE.Material).dispose(); } }); this.mesh.geometry.dispose(); this.mesh.material.dispose(); this.texture.dispose(); }
 }
 
 export interface Readings {
@@ -52,24 +55,46 @@ export interface Readings {
 }
 const natural = (r: Readings) => (r.natural === null ? '—' : `${Math.round(r.natural)}°`);
 
-/** Watch on the left wrist: everything worth a glance, and how well the headset is keeping up. */
+/** Radius of the jacket cuff the watch is strapped round. */
+const CUFF = 0.0655;
+/**
+ * Watch on the left wrist: a slim case curved round the cuff, on a strap. The forearm runs along the mesh's y and
+ * the face looks along its z; the origin lies on the forearm's axis.
+ */
 export class AlpineWatch extends Surface {
-  constructor() { super(new THREE.PlaneGeometry(0.11, 0.088), 640, 512, false); }
+  constructor() {
+    const size = 0.078;
+    const arc = size / CUFF;
+    const bent = (r: number, tall: number, a: number, parts: number, open = true) => new THREE.CylinderGeometry(r, r, tall, parts, 1, open, -a / 2, a);
+    super(bent(CUFF + 0.0092, size, arc, 16), 512, 512, false);
+    const plastic = new THREE.MeshStandardMaterial({ color: '#191d22', roughness: 0.45, metalness: 0.3, side: THREE.DoubleSide });
+    const rubber = new THREE.MeshStandardMaterial({ color: '#23282e', roughness: 0.85, side: THREE.DoubleSide });
+    // Case: an outer skin a little larger than the glass, with walls down to the sleeve.
+    const w = size + 0.01; const a = w / CUFF; const top = CUFF + 0.0086; const low = CUFF - 0.004;
+    const wall = (y: number) => new THREE.RingGeometry(low, top, 16, 1, Math.PI / 2 - a / 2, a).rotateX(-Math.PI / 2).rotateY(Math.PI).translate(0, y, 0);
+    const end = (s: number) => new THREE.PlaneGeometry(top - low, w).rotateY(0).translate((top + low) / 2, 0, 0).rotateY(-Math.PI / 2 + (s * a) / 2);
+    for (const g of [bent(top, w, a, 16), wall(w / 2), wall(-w / 2), end(1), end(-1)]) this.mesh.add(new THREE.Mesh(g, plastic));
+    // Strap all the way round, with a keeper either side of the case.
+    this.mesh.add(new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0015, CUFF + 0.0015, 0.03, 32, 1, true), rubber));
+    this.mesh.add(new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0035, CUFF + 0.0035, 0.036, 32, 1, true, a / 2, 0.35), plastic), new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0035, CUFF + 0.0035, 0.036, 32, 1, true, -a / 2 - 0.35, 0.35), plastic));
+  }
+  /** Which way up the figures stand: 0 along the forearm, +1 or -1 a quarter turned. */
+  set quarter(q: number) { this.turnTo((q * Math.PI) / 2); }
   show(r: Readings, now: number): void {
-    const v = [Math.round(r.speed), Math.round(r.pitch), Math.round(r.elevation), Math.round(Math.abs(r.edge)), natural(r), r.purity === null ? '—' : `${Math.round(r.purity * 100)}%`, r.cue?.text ?? '', Math.round(r.fps), r.ms.toFixed(1)];
+    const v = [Math.round(r.speed), Math.round(Math.abs(r.edge)), natural(r), r.purity === null ? '—' : `${Math.round(r.purity * 100)}%`, Math.round(r.pitch), Math.round(r.fps)];
     this.draw(v.join('|') + r.target, now, () => {
-      this.box(0, 0, 640, 512, 56, BACK);
-      this.write(String(v[0]), 210, 150, 150, INK, 'right', 700); this.write('km/h', 222, 150, 40, DIM);
-      this.write(`${v[1]}°`, 600, 86, 60, INK, 'right'); this.write('slope', 470, 86, 34, DIM, 'right');
-      this.write(`${v[2]} m`, 600, 150, 50, INK, 'right');
-      const cell = (x: number, label: string, value: string, tint = INK) => { this.box(x, 178, 188, 142, 20, 'rgba(255,255,255,0.07)'); this.write(value, x + 94, 254, 68, tint, 'center', 700); this.write(label, x + 94, 300, 32, DIM, 'center'); };
-      cell(28, r.edge < 0 ? 'heel edge' : 'toe edge', `${v[3]}°`);
-      cell(226, 'balances at', String(v[4]));
-      cell(424, 'pure carve', String(v[5]), r.purity !== null && r.purity > 0.7 ? GOOD : INK);
-      if (r.cue) this.write(r.cue.text, 320, 388, 44, r.cue.good ? GOOD : WARN, 'center', 700, 590);
+      this.box(0, 0, 512, 512, 60, '#0a0f14');
+      this.write(String(v[0]), 330, 176, 176, INK, 'right', 700); this.write('km/h', 344, 176, 50, DIM);
+      this.box(40, 212, 432, 3, 1, 'rgba(255,255,255,0.18)');
+      // Edge now against the one that would balance on lean alone.
+      this.write(`${v[1]}°`, 40, 312, 92, INK, 'left', 700); this.write(`/ ${v[2]}`, 190, 312, 62, DIM);
+      this.write(r.edge < 0 ? 'Heel' : 'Toe', 472, 306, 50, DIM, 'right');
+      this.write(String(v[3]), 40, 414, 78, r.purity !== null && r.purity > 0.7 ? GOOD : INK, 'left', 700); this.write('Purity', 40, 462, 40, DIM);
+      this.write(`${v[4]}°`, 472, 414, 78, INK, 'right', 700); this.write('Pitch', 472, 462, 40, DIM, 'right');
+      // One quiet lamp for the frame rate; the number shows only when it falls short.
       const ok = r.fps > r.target * 0.95;
-      this.box(28, 424, 584, 62, 18, 'rgba(255,255,255,0.05)');
-      this.write(`${v[7]} / ${r.target} Hz`, 50, 468, 40, ok ? GOOD : WARN, 'left', 700); this.write(`${v[8]} ms work`, 590, 468, 40, DIM, 'right');
+      this.box(248, 440, 16, 16, 8, ok ? GOOD : WARN);
+      if (!ok) this.write(`${v[5]} Hz`, 256, 426, 36, WARN, 'center');
     });
   }
 }
@@ -89,7 +114,7 @@ export class VisorBar extends Surface {
 }
 
 export interface MenuRow { id: string; label: string; value?: string }
-const ROWS_TOP = 160; const ROW = 66; const MENU_W = 1024; const MENU_H = 1160;
+const QR = 420; const ROWS_TOP = 160; const ROW = 66; const MENU_W = 1024; const MENU_H = 1160;
 
 /** Curved menu in front of the rider, worked with a pointer from either hand. */
 export class VrMenu extends Surface {
@@ -107,7 +132,9 @@ export class VrMenu extends Surface {
     this.mesh.visible = false;
   }
   get open(): boolean { return this.mesh.visible; }
-  show(title: string, lines: string[], rows: MenuRow[]): void { this.title = title; this.lines = lines; this.rows = rows; this.mesh.visible = true; }
+  private code = '';
+  /** `code` is shown as a QR code under the lines. */
+  show(title: string, lines: string[], rows: MenuRow[], code = ''): void { this.title = title; this.lines = lines; this.rows = rows; this.code = code; this.mesh.visible = true; }
   hide(): void { this.mesh.visible = false; this.over = -1; }
 
   /** Which row lies at this place on the picture, or -1. */
@@ -116,14 +143,15 @@ export class VrMenu extends Surface {
     const k = Math.floor(y / ROW);
     return x > 40 && x < MENU_W - 40 && y >= 0 && k < this.rows.length ? k : -1;
   }
-  private get top(): number { return ROWS_TOP + this.lines.length * 46; }
+  private get top(): number { return ROWS_TOP + this.lines.length * 46 + (this.code ? QR + 30 : 0); }
 
   paint(now: number): void {
     if (!this.open) return;
-    this.draw(JSON.stringify([this.title, this.lines, this.rows, this.over]), now, () => {
+    this.draw(JSON.stringify([this.title, this.lines, this.rows, this.over, this.code]), now, () => {
       this.box(0, 0, MENU_W, Math.min(MENU_H, this.top + this.rows.length * ROW + 40), 44, BACK);
       this.write(this.title, 56, 104, 72, INK, 'left', 700, 900);
       this.lines.forEach((l, i) => this.write(l, 56, 164 + i * 46, 36, DIM, 'left', 400, 910));
+      if (this.code) drawQr(this.c, this.code, (MENU_W - QR) / 2, this.top - QR - 20, QR);
       this.rows.forEach((r, i) => {
         const y = this.top + i * ROW;
         if (i === this.over) this.box(40, y + 4, MENU_W - 80, ROW - 8, 18, 'rgba(95, 211, 141, 0.28)');

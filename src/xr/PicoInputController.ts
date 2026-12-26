@@ -1,6 +1,8 @@
 import { FLEX_TRAVEL } from '../physics/CarvingPhysics.ts';
+import { WAIST_BREAK_EDGE_CAP } from '../input/biomechanics.ts';
 import { approach } from '../input/KeyboardController.ts';
 import { OneEuroFilter } from '../input/OneEuroFilter.ts';
+import type { Legs } from '../input/lowerBody.ts';
 import { neutralFrame, type ArmPose, type BodyVector, type InputController, type RiderControlFrame, type Stance } from '../input/types.ts';
 
 /** `body`: stand sideways and lean. `controller`: sticks, triggers and grips. */
@@ -107,6 +109,16 @@ export class PicoInputController implements InputController {
     return this.neutral;
   }
 
+  // --- Hips and knees from a phone ---
+
+  private legs: Legs | null = null;
+  private legsAge = 1;
+  /** 0 without a phone, 1 with one. Fades, so losing it never jerks the board. */
+  private legsShare = 0;
+  /** Null when the phone sees nobody; the headset then carries on alone. */
+  feedLegs(l: Legs | null): void { if (l) { this.legs = l; this.legsAge = 0; } }
+  get waistBreak(): boolean { return this.control === 'body' && this.legsShare > 0.5 && !!this.legs?.waistBreak; }
+
   // --- Samples, once per headset frame ---
 
   feed(s: XrSample): void {
@@ -150,7 +162,17 @@ export class PicoInputController implements InputController {
       const start = this.handsAt ?? (this.handsAt = { x: mid.x - (neck.x - n.neck.x), y: 0, z: mid.z - (neck.z - n.neck.z) });
       angulation = clamp(beyond((right - f.hand.filter(PicoInputController.shift(mid, start, n.yaw).right, s.t)) * side, 0.05) * 70, 0, 12) * Math.min(1, Math.abs(lean) / 5);
     }
+    const { legs, legsShare: share } = this;
+    if (legs && share > 0) {
+      // The phone sees the hips and knees themselves; the headset can only guess at them.
+      const seen = clamp(beyond(legs.angulation * toe * side, 3) * 0.6, 0, 20) * Math.min(1, Math.abs(lean) / 3);
+      angulation += (seen - angulation) * share;
+      // A bow lowers the head as much as a crouch does, but only a crouch bends the knees.
+      want.flex += (clamp(NEUTRAL_FLEX + legs.bend / 75, 0, 1) - want.flex) * 0.65 * share;
+      want.fore = clamp(want.fore + legs.fore * 0.6 * share, -1, 1);
+    }
     want.edge = clamp(beyond(lean, LEAN_DEAD) * LEAN_GAIN + side * angulation, -74, 74) * toe;
+    if (legs?.waistBreak && share > 0.5) want.edge = clamp(want.edge, -WAIST_BREAK_EDGE_CAP, WAIST_BREAK_EDGE_CAP);
 
     // Shoulders against the board: the line between the hands turns with them.
     if (s.left && s.right && n.hands !== null) {
@@ -204,6 +226,8 @@ export class PicoInputController implements InputController {
     const { frame: o, want } = this;
     if (dt <= 0) return o;
     this.silent += dt;
+    this.legsAge += dt;
+    this.legsShare += ((this.legsAge < 0.3 ? 1 : 0) - this.legsShare) * (1 - Math.exp(-dt / 0.15));
     // Tracking lost: come back to the middle instead of freezing in a lean.
     if (this.silent > 0.4) { want.edge *= Math.exp(-dt / 0.5); want.twist *= Math.exp(-dt / 0.3); want.balance = 0; this.rise = 0; for (const a of this.arms) a.weight = 0; }
     const before = o.edgeAngleTarget;
@@ -225,6 +249,7 @@ export class PicoInputController implements InputController {
     o.foreAftWeight += (want.fore - o.foreAftWeight) * (1 - Math.exp(-dt / 0.06));
     o.shoulderTwist += (want.twist - o.shoulderTwist) * (1 - Math.exp(-dt / 0.05));
     o.bank = this.control === 'controller' ? -8 * this.boost : 0;
+    o.hipAngulation = this.control === 'body' && this.legs ? 1 - clamp((this.legs.fold - 10) / 40, 0, 1) * this.legsShare : 1;
     o.look = want.look;
     o.balance = want.balance;
     o.lostBalance = want.down ? 'down' : null;

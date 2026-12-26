@@ -576,7 +576,8 @@ fn Rider.step_one_foot(mut s: Rider, c: Control, phi: f64, toe_side: f64) -> boo
 /// Read the bumps under nose, feet and tail, and to either side.
 fn Rider.feel_bumps(mut s: Rider, w: World) {
     if s.slope == FRESH {
-        s.under = Under {}
+        let reach = s.board.length * 0.42
+        s.under = Under { ice: 0.5 * (w.relief(FRESH, s.x, s.z).ice + w.relief(FRESH, s.x + s.fx * reach, s.z + s.fz * reach).ice) }
         s.climb = 0.0
         s.crud = 0.0
         return

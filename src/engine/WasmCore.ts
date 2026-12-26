@@ -2,6 +2,7 @@ import type { LiftLine } from '../resort/LiftSystem.ts';
 import type { Station } from '../resort/stations.ts';
 import { SNOW_CELLS, type Rect, type SnowSource } from '../snow/SnowField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
+import { PisteNetwork } from '../terrain/PisteNetwork.ts';
 import type { PisteSpline } from '../terrain/PisteSpline.ts';
 import type { SurfaceType } from '../terrain/surface.ts';
 import { AGENT_STRIDE, CONTROL_SIZE, MOST_AGENTS, OPTION_SIZE, OUT_SIZE, SURFACE_NAMES } from './layout.ts';
@@ -125,21 +126,37 @@ export class WasmCore implements SnowSource {
 
 /** The mountain as one list of numbers, in the order `read_world` in terrain.blood takes them. */
 function describe(m: Mountain): Float64Array {
-  const out: number[] = [];
-  const list = (a: ArrayLike<number>) => { out.push(a.length); for (let i = 0; i < a.length; i++) out.push(a[i]); };
-  const piste = (p: PisteSpline) => { out.push(p.length, p.halfWidth, p.links.lead, p.links.tail); [p.xs, p.zs, p.tx, p.tz].forEach(list); };
-  const station = (s: Station) => out.push(s.x, s.z, s.ux, s.uz, s.end === 'top' ? 1 : 0, s.exit);
-  const lift = (l: LiftLine) => {
+  let out = new Float64Array(1 << 16);
+  let n = 0;
+  const room = (more: number) => { if (n + more > out.length) { const next = new Float64Array(Math.max(out.length * 2, n + more)); next.set(out.subarray(0, n)); out = next; } };
+  const put = (...v: number[]) => { room(v.length); for (const x of v) out[n++] = x; };
+  const list = (a: ArrayLike<number>) => { put(a.length); room(a.length); out.set(a, n); n += a.length; };
+  const piste = (p: PisteSpline) => {
+    put(p.length, p.halfWidth, p.links.lead, p.links.tail);
+    [p.xs, p.zs, p.tx, p.tz].forEach(list);
+    if (!(p instanceof PisteNetwork)) { put(0); return; }
+    put(p.pieces.length);
+    for (const q of p.pieces) put(q.lo, q.hi, q.next, q.half, q.level, q.snow, q.link ? 1 : 0);
+    list(p.wide); list(p.owner);
+    put(p.map.x0, p.map.z0, p.map.cell, p.map.w, p.map.h);
+    list(p.map.first); list(p.map.second);
+  };
+  const station = (s: Station) => put(s.x, s.z, s.ux, s.uz, s.end === 'top' ? 1 : 0, s.exit);
+  const lift = (l: LiftLine, i: number) => {
     station(l.base);
     station(l.top);
-    out.push(l.length, l.loop, l.period, l.interval, l.rideTime, l.loadS, l.unloadS, l.loadClock);
+    put(l.length, l.loop, l.period, l.interval, l.rideTime, l.loadS, l.unloadS, l.loadClock);
     [l.px, l.py, l.pz, l.cum, l.clock, l.towers.map((t) => t.s)].forEach(list);
+    put(m.exits[i].next, m.exits[i].s);
   };
   const { grid } = m.field;
-  out.push(grid.width, grid.height, grid.cellSize, grid.originX, grid.originZ, SURFACE_NAMES.indexOf(m.course.surface), m.course.powderWidth);
+  put(grid.width, grid.height, grid.cellSize, grid.originX, grid.originZ, SURFACE_NAMES.indexOf(m.course.surface), m.course.powderWidth);
   piste(m.spline);
-  out.push(m.others.length); m.others.forEach(piste);
-  out.push(m.stations.length); m.stations.forEach(station);
-  out.push(m.route.length); m.route.forEach(lift);
-  return Float64Array.from(out);
+  put(m.others.length); m.others.forEach(piste);
+  put(m.stations.length); m.stations.forEach(station);
+  put(m.route.length); m.route.forEach(lift);
+  const map = m.stationMap;
+  put(map ? 1 : 0);
+  if (map) { put(map.x0, map.z0, 64, map.w, map.h); list(map.start); list(map.list); }
+  return out.slice(0, n);
 }

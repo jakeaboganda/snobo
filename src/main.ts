@@ -31,22 +31,40 @@ import { SnowField, type Rect, type SnowSource } from './snow/SnowField.ts';
 import { CONDITIONS, type SlopeCondition } from './terrain/micro.ts';
 import { COURSES, type Course } from './terrain/courses.ts';
 import { importTerrain } from './terrain/import.ts';
+import { COLOR_OF, RunWatch } from './terrain/junctions.ts';
+import { loadResortDem, storedResorts } from './terrain/ResortDemLoader.ts';
+import { GRADE_OF, parseResortId, resortId, runName } from './resorts/course.ts';
+import type { ResortArea, ResortIndex } from './resorts/types.ts';
+import { nearestLift, startOf, type Start } from './resort/starts.ts';
+import { Explorer } from './ui/Explorer.ts';
+import { TrailMap, type Pick } from './ui/TrailMap.ts';
+import { GRADE_LABEL } from './terrain/courses.ts';
 import { loadBaked } from './terrain/load.ts';
 import { Mountain, type BakedTerrain } from './terrain/Mountain.ts';
-import { CalibrationWizard } from './ui/CalibrationWizard.ts';
+import { CalibrationWizard, PHONE } from './ui/CalibrationWizard.ts';
 import { h } from './ui/dom.ts';
 import { Hud, type Cue, type LiftPanel } from './ui/Hud.ts';
 import { ReplayBar } from './ui/ReplayBar.ts';
-import { askPngScale, renderMenu, renderPause, renderReport, type Settings, type VrSupport } from './ui/screens.ts';
+import { askPngScale, renderMenu, renderPause, renderPhoneLost, renderReport, type ResortChoice, type Settings, type VrSupport } from './ui/screens.ts';
+import { CERTIFICATE_TIP, pairPhone } from './ui/PhonePanel.ts';
+import { LowerBody } from './input/lowerBody.ts';
+import { PhoneLink, phoneAddresses } from './phone/PhoneLink.ts';
+import { PhoneGuard, type PhoneMode } from './phone/protocol.ts';
 import { drawPose } from './ui/WebcamPip.ts';
 import { Haptics } from './xr/haptics.ts';
 import type { Readings } from './xr/panels.ts';
 import { PicoInputController } from './xr/PicoInputController.ts';
-import { change, reportLines, samePlan, settingRows, stanceLines, type Plan } from './xr/screens.ts';
+import { change, featuredRows, reportLines, runRows, samePlan, settingRows, stanceLines, wrapText, type Plan } from './xr/screens.ts';
 import { VR_DEFAULTS, VrSession, vrSupport } from './xr/VrSession.ts';
 
 type Mode = 'menu' | 'countdown' | 'running' | 'paused' | 'report' | 'replay' | 'busy';
-const STORE = 'carving-trainer';
+const STORE = 'snobo';
+// Settings saved before the app was renamed.
+try {
+  const before = localStorage.getItem('carving-trainer');
+  if (before && !localStorage.getItem(STORE)) localStorage.setItem(STORE, before);
+  localStorage.removeItem('carving-trainer');
+} catch { /* storage is blocked: defaults apply */ }
 const query = new URLSearchParams(location.search);
 
 /** `?engine=ts` or `?engine=wasm` picks the simulation for this visit. */
@@ -83,6 +101,7 @@ const FALL_TEXT: Record<FallKind, string> = {
 };
 
 const GRADE_TOAST: Record<UnloadGrade, string> = { clean: 'Clean unload', shaky: 'Off the ramp, but on edge. Flatter next time', stumble: 'Stumbled on the ramp' };
+const NONE: never[] = [];
 /** Simulated ticks per tick while fast-forwarding up the lift. */
 const FAST = 8;
 /** One finished trip down, kept so it can be looked at from the lift. */
@@ -113,10 +132,35 @@ class App {
   private readonly count = h('div.countdown', { hidden: true });
   private readonly bar = new ReplayBar();
   private readonly settings = loadSettings();
+  /** Every resort in the catalog, once it has been read. */
+  private index: ResortIndex | null = null;
+  private readonly areas = new Map<string, ResortArea>();
+  private stored: ReadonlySet<string> = new Set();
+  /** The resort being looked at in the menu. */
+  private resort: ResortChoice | null = null;
+  private loading: AbortController | null = null;
+  private readonly fetchBar = h('i');
+  private readonly fetchText = h('p');
+  private readonly fetching = h('div.fetching', { attrs: { role: 'status' } }, this.fetchText, h('div.bar', {}, this.fetchBar));
+  private readonly explorer = new Explorer({ course: (id) => void this.selectCourse(id), resort: (slug) => void this.selectCourse(resortId(slug)), importFiles: (f) => void this.importFiles(f) });
+  private readonly map = new TrailMap((p) => this.pickStart(p));
+  /** Where the next run on an open mountain begins. */
+  private start: Start = { s: 1, lift: 0 };
+  private watch: RunWatch | null = null;
+  /** Names of the runs ridden since the last lift. */
+  private readonly ridden: string[] = [];
   private readonly courses: Course[] = [...COURSES];
   private readonly imported = new Map<string, BakedTerrain>();
   private readonly keyboard = new KeyboardController();
   private webcam: WebcamController | null = null;
+  /** Kept between runs, so a phone set up once stays set up. */
+  private phone: PhoneLink | null = null;
+  private readonly guard = new PhoneGuard();
+  /** Paused only because the phone went silent. */
+  private phoneLost = false;
+  private readonly legs = new LowerBody();
+  /** The phone's page as shown in the headset, or null when that panel is closed. */
+  private pairing: { address: string; error: boolean } | null = null;
   private calibration: Calibration | null = null;
   private input: InputController = this.keyboard;
 
@@ -178,7 +222,7 @@ class App {
     this.world.rig.rollStrength = this.settings.roll ? 0.42 : 0;
     this.setupGaze();
     this.showMenu();
-    void this.selectCourse(this.settings.course);
+    void this.openCatalog().then(() => this.selectCourse(this.settings.course));
     void vrSupport().then((v) => { this.support = v; this.menu(); });
     // The renderer's own loop, because a headset runs at its own pace. Physics keeps its 120 Hz either way.
     this.last = performance.now();
@@ -187,28 +231,113 @@ class App {
 
   // --- Terrain ---
 
+  private async openCatalog(): Promise<void> {
+    void storedResorts().then((s) => { this.stored = new Set([...this.stored, ...s]); this.menu(); });
+    void fetch(`${import.meta.env.BASE_URL}api/resort-dem`).then((r) => (r.headers.get('content-type')?.includes('json') ? r.json() : null)).then((d: { ready?: string[] } | null) => {
+      if (d?.ready) { this.stored = new Set([...this.stored, ...d.ready]); this.menu(); }
+    }).catch(() => undefined); // a plain file server: only what the browser holds is offline
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}resorts/index.json`);
+      if (res.ok) this.index = (await res.json()) as ResortIndex;
+    } catch (err) { console.warn('No resort catalog', err); }
+    this.menu();
+  }
+
+  private async areaOf(slug: string): Promise<ResortArea> {
+    let a = this.areas.get(slug);
+    if (!a) {
+      const res = await fetch(`${import.meta.env.BASE_URL}resorts/areas/${slug}.json`);
+      if (!res.ok) throw new Error('its trail map is missing');
+      this.areas.set(slug, (a = (await res.json()) as ResortArea));
+    }
+    return a;
+  }
+
+  private progress(text: string, fraction: number): void {
+    this.fetchText.textContent = `${text} ${Math.round(fraction * 100)}%`;
+    this.fetchBar.style.transform = `scaleX(${fraction.toFixed(3)})`;
+    if (this.presenting && this.mode === 'busy') this.vr!.openMenu('One moment', [this.fetchText.textContent], []);
+  }
+
+  /** A tuned slope, imported terrain, or `resort:slug/run`. */
   private async selectCourse(id: string): Promise<void> {
-    const course = this.courses.find((c) => c.id === id) ?? this.courses[0];
+    const asked = parseResortId(id);
+    const entry = asked && this.index?.resorts.find((r) => r.slug === asked.slug);
+    const course = entry ? null : this.courses.find((c) => c.id === id) ?? this.courses[0];
+    this.loading?.abort();
+    this.loading = null;
     const token = ++this.loadToken;
-    this.settings.course = course.id;
+    this.settings.course = course?.id ?? id;
     this.save();
+    this.status = '';
+    if (entry && this.mountain?.area?.slug === entry.slug) {
+      this.pickStart({ run: asked!.run });
+      return;
+    }
     this.mountain = this.sim = this.core = null;
+    this.resort = entry ? { entry, area: this.areas.get(entry.slug) ?? null, pick: { run: asked!.run } } : null;
     this.menu();
     try {
-      const baked = this.imported.get(course.id) ?? (await loadBaked(course.region));
-      await new Promise((r) => setTimeout(r, 30)); // let the menu paint before the heavy work
-      if (token !== this.loadToken) return;
-      const mountain = Mountain.create(course, baked);
+      let mountain: Mountain;
+      if (entry) {
+        const area = await this.areaOf(entry.slug);
+        if (token !== this.loadToken) return;
+        this.resort!.area = area;
+        const { pick } = this.resort!;
+        if (!area.runs.some((r) => r.id === pick.run) && !pick.lift) {
+          // A long run that drops well, rather than a forest road that is only long.
+          pick.run = [...area.runs].filter((r) => !r.neighbour && !r.connector).sort((a, b) => b.topM - b.bottomM - a.topM + a.bottomM)[0]?.id ?? area.runs[0].id;
+        }
+        const abort = (this.loading = new AbortController());
+        this.progress(`Opening ${entry.nameEn}…`, 0);
+        this.menu();
+        const baked = await loadResortDem(entry, (stage, f) => { if (token === this.loadToken) this.progress(stage === 'tiles' ? `Fetching ${entry.nameEn} height tiles…` : `Opening ${entry.nameEn}…`, f); }, abort.signal);
+        if (token !== this.loadToken) return;
+        this.stored = new Set([...this.stored, entry.slug]);
+        this.progress('Shaping the mountain…', 1);
+        await new Promise((ok) => setTimeout(ok, 30)); // let that show before the heavy work
+        if (token !== this.loadToken) return;
+        mountain = Mountain.resort(area, baked, this.resort!.pick.run);
+      } else {
+        const baked = this.imported.get(course!.id) ?? (await loadBaked(course!.region));
+        await new Promise((ok) => setTimeout(ok, 30)); // let the menu paint before the heavy work
+        if (token !== this.loadToken) return;
+        mountain = Mountain.create(course!, baked);
+      }
+      this.loading = null;
       this.world.load(mountain);
       this.mountain = mountain;
+      this.watch = mountain.network && new RunWatch(mountain.network);
+      if (this.resort) this.aim(this.resort.pick);
       await this.prepareEngine();
       if (token !== this.loadToken) return;
       this.hud.setBadge(mountain.procedural ? 'Procedural Fallback — run npm run fetch-dem for GSI 5m LiDAR' : '');
       this.startDemo();
     } catch (err) {
+      if (token !== this.loadToken) return;
+      this.loading = null;
       console.error(err);
-      this.status = `This slope could not be loaded: ${(err as Error).message}`;
+      this.status = `${entry?.nameEn ?? 'This slope'} could not be loaded: ${(err as Error).message}`;
     }
+    this.menu();
+  }
+
+  /** Turn a run or a lift into the place to start from. */
+  private aim(pick: Pick): void {
+    const m = this.mountain!;
+    if (pick.run) m.choose(pick.run);
+    this.start = startOf(m, pick);
+    if (this.resort) this.resort.pick = pick;
+    if (pick.run) this.settings.course = resortId(m.area!.slug, pick.run);
+    this.save();
+  }
+
+  /** Something was clicked on the trail map. */
+  private pickStart(pick: Pick): void {
+    if (!this.resort) return;
+    if (!pick.run && !pick.lift) return;
+    if (this.mountain?.area?.slug === this.resort.entry.slug) { this.aim(pick); if (this.mode === 'menu') this.startDemo(); }
+    else this.resort.pick = pick; // the heights are still coming
     this.menu();
   }
 
@@ -302,12 +431,15 @@ class App {
       ride: (kind) => {
         this.audio.start();
         this.begin = 'corral';
-        if (kind === 'webcam') void this.useWebcam();
+        if (kind === 'webcam') void this.useWebcam('');
+        else if (kind === 'phone') void this.useWebcam(PHONE);
         else if (kind === 'vr') void this.enterVr();
         else { this.input = this.keyboard; this.startRun(); }
       },
       importFiles: (f) => void this.importFiles(f),
-    });
+      pick: (p) => this.pickStart(p),
+    }, this.explorer, this.map, this.resort, this.loading && this.fetching);
+    this.explorer.set(this.index?.resorts ?? NONE, this.courses, this.stored);
   }
 
   private setScreen(mode: Mode): void {
@@ -317,6 +449,7 @@ class App {
     this.overlay.hidden = mode !== 'paused' && mode !== 'report';
     this.hud.root.hidden = mode === 'menu' || mode === 'report' || mode === 'busy';
     this.pip.hidden = this.input.kind !== 'webcam' || this.hud.root.hidden;
+    this.hud.root.classList.toggle('behind', !this.overlay.hidden);
     this.count.hidden = mode !== 'countdown';
     this.bar.root.hidden = mode !== 'replay';
     if (mode === 'replay') this.pip.hidden = true;
@@ -347,7 +480,7 @@ class App {
     // Every run meets different people; the seed is all a replay needs to meet the same ones.
     const seed = Number(query.get('seed')) || 1 + Math.floor(Math.random() * 1e6);
     const riders = Number(query.get('riders')) || DENSITY[this.settings.crowd] || DENSITY.normal;
-    const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: Math.min(MAX_AGENTS, riders), slope: this.settings.slope };
+    const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: Math.min(MAX_AGENTS, riders), slope: this.settings.slope, lift: this.start.lift, start: this.start.s };
     this.sim = this.settings.engine === 'wasm' && this.core ? new WasmSim(this.mountain!, board, this.core, options) : new ResortSim(this.mountain!, board, this.field, options);
     this.snow.source = this.sim.kind === 'wasm' ? this.core! : this.field;
     this.world.setBoard(board);
@@ -357,7 +490,8 @@ class App {
   }
 
   private place(): void {
-    const at = this.mountain!.spline.at(this.mountain!.runStart + 10);
+    const m = this.mountain!;
+    const at = m.spline.at(m.network ? this.start.s : m.runStart + 10);
     const start = { x: at.x, z: at.z, yaw: Math.atan2(at.tx, -at.tz), speed: 4 };
     this.sim!.reset(start.x, start.z, start.yaw, start.speed);
     this.log = new ReplayLog(start, { ...this.sim!.board }, this.sim!.mark());
@@ -369,6 +503,9 @@ class App {
     this.control = neutralFrame();
     Object.assign(this.gaze, { yaw: 0, pitch: -0.12 });
     this.world.resetRun();
+    this.watch?.reset();
+    this.ridden.length = 0;
+    this.nameRun(0);
   }
 
   /** Fresh score sheet for the next trip down. */
@@ -402,8 +539,75 @@ class App {
   /** Straight back to the start of the run, without the lift. */
   private quickReset(): void { this.begin = 'top'; this.startRun(); }
 
+  /** Give up on this way down and go to the nearest lift. */
+  private toLift(): void {
+    const m = this.mountain!;
+    const { x, z } = this.sim!.state;
+    if (!m.network || !m.route.length || this.settings.flow !== 'loop') return;
+    const before = this.start;
+    this.start = { ...before, lift: nearestLift(m, x, z) };
+    this.begin = 'corral';
+    this.startRun();
+    this.start = before;
+    this.say(`At the foot of ${m.route[nearestLift(m, x, z)].lift.name}`, 3);
+  }
+
+  /** Keep the name of the run on show, and remember which were ridden. */
+  private nameRun(dt: number): void {
+    const m = this.mountain!;
+    if (!this.watch || this.mode === 'menu') { this.hud.setRun(null); return; }
+    const { q, loop } = this.sim!;
+    if (loop && !loop.riding) { if (this.watch.current) { this.watch.reset(); this.hud.setRun(null); } return; }
+    if (dt === 0) this.hud.setRun(null);
+    if (!this.watch.update(q.s, m.spline.beyond(q as never), dt || 1)) return;
+    const run = this.watch.current!;
+    const grade = GRADE_LABEL[GRADE_OF[run.difficulty]];
+    this.hud.setRun({ ja: run.nameJa, en: run.nameEn || (run.nameJa ? '' : runName(run)), grade: grade.jp, color: { green: '#1b8a4a', red: '#c4261d', black: '#17191c' }[COLOR_OF[run.difficulty]] });
+    if (!run.connector) this.ridden.push(runName(run));
+    if (this.presenting && dt > 0) this.say([run.nameJa, run.nameEn].filter(Boolean).join(' ') || runName(run), 2.5);
+  }
+
+  // --- A phone as camera ---
+
+  private linkPhone(mode: PhoneMode): PhoneLink {
+    if (this.phone?.refused) this.dropPhone();
+    const link = (this.phone ??= new PhoneLink(mode));
+    link.setMode(mode);
+    return link;
+  }
+  private dropPhone(): void { this.phone?.dispose(); this.phone = null; this.legs.clear(); this.guard.reset(); this.phoneLost = false; }
+
+  /** Whether the rider is being steered by what the phone sees. */
+  private get onPhone(): boolean {
+    return !!this.phone && (this.input.kind === 'webcam' ? !!this.webcam?.tracker.phone : this.input.kind === 'vr' && this.legs.neutral !== null && this.pico.control === 'body');
+  }
+
+  /** Half a second without a frame stops the run; the phone coming back starts it again. */
+  private watchPhone(): void {
+    if (!this.onPhone) { this.guard.reset(); return; }
+    this.guard.update(performance.now(), this.phone!.lastFrame);
+    if (this.guard.lost) { if (this.mode === 'running' || this.mode === 'countdown') this.pauseForPhone(); }
+    else if (this.phoneLost && this.mode === 'paused') this.resume();
+    // Calibrated upright, then turned on its side: distances no longer mean the same.
+    const cam = this.webcam;
+    if (this.mode === 'running' && cam?.calibrated && cam.pose && this.upright !== null && cam.pose.aspect < 1 !== this.upright) void this.calibrate();
+  }
+  private upright: boolean | null = null;
+
+  private pauseForPhone(): void {
+    this.setScreen('paused');
+    this.phoneLost = true;
+    renderPhoneLost(this.overlay, {
+      pair: () => void this.useWebcam(PHONE),
+      keyboard: () => { this.releaseWebcam(); this.resume(); },
+      menu: () => this.showMenu(),
+    });
+    if (this.presenting) this.vr!.openMenu('Tracking Lost', ['Reconnecting Phone...', 'The run carries on by itself once the phone is back.'], [{ id: 'nophone', label: 'Ride without the phone' }, { id: 'exit', label: 'Exit VR' }]);
+  }
+
   private pause(): void {
     if (this.mode !== 'running' && this.mode !== 'countdown') return;
+    this.phoneLost = false;
     this.setScreen('paused');
     renderPause(this.overlay, {
       resume: () => this.resume(),
@@ -416,14 +620,25 @@ class App {
   }
 
   private resume(): void {
+    if (this.onPhone && this.guard.lost) { this.pauseForPhone(); return; }
+    if (this.phoneLost && this.presenting) this.vr!.menu.hide();
+    this.phoneLost = false;
     this.keyboard.reset();
     this.countdown = this.getSet;
     this.setScreen(this.countdown ? 'countdown' : 'running');
   }
 
+  /** What to call a trip down: on an open mountain, the runs it led over. */
+  private get title(): string {
+    const m = this.mountain!;
+    const names = this.ridden.filter((n, i) => n !== this.ridden[i - 1]);
+    if (!m.network || !names.length) return m.course.title;
+    return `${m.area!.nameEn}: ${names.length > 4 ? `${names.slice(0, 3).join(' → ')} and ${names.length - 3} more` : names.join(' → ')}`;
+  }
+
   private lapNow(done: boolean): Lap {
     const mode = DRILLS.find((d) => d.id === this.drill.id)!.title;
-    return { report: this.telemetry.report(this.mountain!.course.title, mode, done, this.drill.score), log: this.log && this.log.ticks > 60 ? this.log : null };
+    return { report: this.telemetry.report(this.title, mode, done, this.drill.score), log: this.log && this.log.ticks > 60 ? this.log : null };
   }
 
   private finish(done: boolean): void {
@@ -531,15 +746,34 @@ class App {
 
   // --- Webcam ---
 
-  private async useWebcam(): Promise<void> {
+  /** `source` is a camera's id, '' for the usual one, or PHONE. */
+  private async useWebcam(source: string): Promise<void> {
+    const wanted = source === PHONE;
+    if (source !== this.source || wanted) {
+      // Another camera stands somewhere else, so what was calibrated for this one is worthless.
+      if (this.webcam) { this.webcam.dispose(); this.webcam = null; this.input = this.keyboard; }
+      if (source !== this.source) this.calibration = null;
+      this.source = source;
+    }
+    const inMenu = this.mode === 'menu';
+    if (wanted) {
+      const link = this.linkPhone('video');
+      this.phoneLost = false;
+      if (!inMenu) this.setScreen('busy');
+      if (!(await pairPhone(this.ui, link))) {
+        this.source = '';
+        this.dropPhone();
+        if (!inMenu) this.fallToKeyboard('Keyboard control');
+        return;
+      }
+    }
     if (!this.webcam) {
       const cam = new WebcamController();
       this.webcam = cam;
-      const inMenu = this.mode === 'menu';
       if (inMenu) { this.status = 'Starting the camera and pose model…'; this.menu(); }
       else { this.setScreen('busy'); }
       try {
-        await cam.tracker.start();
+        await cam.tracker.start(wanted ? { phone: this.phone! } : { deviceId: source });
       } catch (err) {
         cam.dispose();
         if (this.webcam === cam) this.webcam = null;
@@ -558,9 +792,11 @@ class App {
   private async calibrate(): Promise<void> {
     const cam = this.webcam!;
     this.setScreen('busy');
+    this.guard.reset();
     const result = this.calibration && !cam.calibrated ? this.calibration
       : await new CalibrationWizard(this.ui, cam, this.audio, this.settings.stance).run();
     if (this.webcam !== cam) return;
+    if (result && 'source' in result) { await this.useWebcam(result.source); return; }
     if (!result) {
       if (cam.calibrated) { this.startRun(); return; } // keep the previous calibration
       this.releaseWebcam();
@@ -569,11 +805,14 @@ class App {
     }
     cam.calibrate(result);
     this.calibration = result;
+    this.upright = cam.pose ? cam.pose.aspect < 1 : null;
     this.settings.stance = result.stance;
     this.save();
     this.input = cam;
     this.startRun();
   }
+
+  private source = '';
 
   private releaseWebcam(): void {
     this.webcam?.dispose();
@@ -622,9 +861,33 @@ class App {
     }
     this.world.setVr(vr);
     this.input = this.pico;
+    if (this.phone) this.followLegs();
     this.startRun();
     this.askStance(false, null);
   }
+
+  /** Let the phone find the body itself and send only that: the headset has no strength to spare for video. */
+  private followLegs(): void {
+    const link = this.linkPhone('landmarks');
+    link.onPacket = (p) => { this.packets++; this.pico.feedLegs(this.legs.read(p.pose)); };
+  }
+
+  private vrPhone(): void {
+    const { vr } = this;
+    if (!vr) return;
+    if (!this.pairing) {
+      this.followLegs();
+      const mine = { address: 'Looking up this computer…', error: true };
+      this.pairing = mine;
+      phoneAddresses(this.phone!.room).then((a) => { mine.address = a[0]; mine.error = false; }, (e: Error) => { mine.address = e.message; }).then(() => { if (this.pairing === mine) this.vrPhone(); });
+    }
+    const { address, error } = this.pairing;
+    vr.openMenu('Phone camera', [...wrapText(address, 58), ...(error ? [] : [...wrapText(CERTIFICATE_TIP, 58), `Room ${this.phone!.room}. ${this.phone!.status(this.packets * 2)}`])], [
+      { id: 'phonedone', label: this.phone!.live ? 'Set stance with the phone' : 'Back' }, { id: 'phoneoff', label: 'Stop using the phone' },
+    ], error ? '' : address);
+  }
+  private packets = 0;
+  private pairedAt = 0;
 
   /** Back on the flat screen, with the run waiting where it was. */
   private leftVr(): void {
@@ -636,6 +899,9 @@ class App {
     if (mode === 'running' || mode === 'countdown') this.pause();
     else if (mode === 'busy') { this.setScreen('running'); this.pause(); }
     this.vr!.menu.hide();
+    this.pairing = null;
+    this.legs.clear();
+    if (this.phone) this.phone.onPacket = null;
   }
 
   private askStance(resume: boolean, note: string | null): void {
@@ -663,6 +929,7 @@ class App {
     stance.left = settings.vr.control === 'body' ? 5 : 1;
     this.pico.control = settings.vr.control;
     this.pico.begin(settings.stance);
+    if (this.phone?.live) this.legs.begin();
   }
 
   private takeStance(dt: number): void {
@@ -680,6 +947,11 @@ class App {
     const turned = neutral.stance !== this.settings.stance;
     this.settings.stance = neutral.stance;
     this.save();
+    if (this.phone?.live) {
+      const seen = this.legs.settle(neutral.stance);
+      this.phone.chime(seen ? 'done' : 'fail');
+      this.say(seen ? 'Phone tracks your hips and knees' : 'The phone cannot see you. Riding with the headset alone', 4);
+    } else this.legs.clear();
     if (stance.resume && !turned) this.resume(); else this.startRun();
   }
 
@@ -695,9 +967,10 @@ class App {
     const same = samePlan(plan, { course: settings.course, slope: settings.slope, crowd: settings.traffic ? settings.crowd : 'off' });
     this.vr!.openMenu('Paused', [], [
       same ? { id: 'resume', label: 'Resume' } : { id: 'go', label: 'Start with these' },
-      ...settingRows(plan, this.courses, settings.vr),
+      { id: 'resorts', label: 'Featured Resorts & Runs', value: this.resort?.entry.nameEn ?? '' },
+      ...settingRows(plan, this.courses, settings.vr, !this.phone ? 'Off' : this.phone.live ? 'Connected' : 'Waiting…'),
       ...(this.log && this.log.ticks > 60 ? [{ id: 'finish', label: 'Report and replay' }] : []),
-      { id: 'restart', label: 'Restart from the top' }, { id: 'recalibrate', label: 'Set stance again' }, { id: 'exit', label: 'Exit VR' },
+      { id: 'restart', label: 'Restart from the top' }, ...(this.mountain!.network && this.settings.flow === 'loop' ? [{ id: 'tolift', label: 'To the nearest lift' }] : []), { id: 'recalibrate', label: 'Set stance again' }, { id: 'exit', label: 'Exit VR' },
     ]);
   }
 
@@ -730,6 +1003,14 @@ class App {
       return;
     }
     if (this.mode === 'paused' && change(id, this.plan, this.courses, settings.vr)) { this.pico.control = settings.vr.control; this.save(); this.vrPauseRows(); return; }
+    if (id === 'resorts' || id.startsWith('page:')) { this.vrResorts(id === 'resorts' ? 0 : Number(id.slice(5))); return; }
+    if (id.startsWith('resort:')) { void this.vrRuns(id.slice(7), 0); return; }
+    if (id.startsWith('runs:')) { const [slug, page] = id.slice(5).split('|'); void this.vrRuns(slug, Number(page)); return; }
+    if (id.startsWith('run:')) { this.plan.course = id.slice(4); void this.vrGo(); return; }
+    if (id === 'paused') { this.vrPauseRows(); return; }
+    if (id === 'phone') { this.vrPhone(); return; }
+    if (id === 'phoneoff') { this.pairing = null; this.dropPhone(); this.vrPauseRows(); return; }
+    if (id === 'phonedone') { this.pairing = null; if (this.phone?.live) this.askStance(true, null); else this.vrPauseRows(); return; }
     const p = this.player;
     if (this.mode === 'replay' && p) {
       if (id === 'play') this.toggleReplay();
@@ -742,12 +1023,25 @@ class App {
     }
     vr.menu.hide();
     if (id === 'resume') this.resume();
+    else if (id === 'nophone') { this.dropPhone(); this.resume(); }
     else if (id === 'go') void this.vrGo();
     else if (id === 'restart') this.quickReset();
+    else if (id === 'tolift') this.toLift();
     else if (id === 'recalibrate') this.askStance(true, null);
     else if (id === 'finish') this.finish(false);
     else if (id === 'again') this.startRun();
     else if (id === 'replay' && this.shown?.log) this.startReplay(this.shown.log, this.carryOn);
+  }
+
+  /** The pinned resorts, a page at a time. */
+  private vrResorts(page: number): void {
+    this.vr!.openMenu('Featured Resorts', [], featuredRows(this.index?.resorts ?? [], page, this.stored));
+  }
+  private async vrRuns(slug: string, page: number): Promise<void> {
+    const entry = this.index!.resorts.find((r) => r.slug === slug)!;
+    try {
+      this.vr!.openMenu(entry.nameEn, [`${entry.nameJa}, ${entry.verticalDropM} m drop`], runRows(await this.areaOf(slug), page));
+    } catch (err) { this.vr!.openMenu(entry.nameEn, wrapText(`Could not be opened: ${(err as Error).message}`, 58), [{ id: 'resorts', label: 'Back' }]); }
   }
 
   /** Start again on another slope, other snow or with other company. */
@@ -762,6 +1056,12 @@ class App {
       this.vr!.openMenu('One moment', ['Shaping the terrain…'], []);
       await this.selectCourse(plan.course);
       this.vr!.menu.hide();
+      if (!this.mountain) {
+        // No connection, perhaps: stay in the headset and go back to the slope that works.
+        const said = this.status;
+        await this.selectCourse(this.courses[0].id);
+        this.say(said, 6);
+      }
       if (!this.mountain) { this.vr!.exit(); this.showMenu(); return; }
     }
     if (!this.presenting) { this.showMenu(); return; }
@@ -776,7 +1076,7 @@ class App {
     if (b === 'reset') { if (riding || this.mode === 'paused') { vr.menu.hide(); this.quickReset(); } }
     else if (b === 'skip') this.fastForward();
     else if (riding) this.pause();
-    else if (this.mode === 'paused') { vr.menu.hide(); this.resume(); }
+    else if (this.mode === 'paused') { this.pairing = null; vr.menu.hide(); this.resume(); }
     else if (this.mode === 'replay') { if (vr.menu.open) vr.menu.hide(); else this.vrReplayRows(); }
   }
 
@@ -828,6 +1128,7 @@ class App {
     if (e.repeat) return;
     switch (e.code) {
       case 'KeyR': this.quickReset(); break;
+      case 'KeyL': this.toLift(); break;
       case 'KeyT': this.lapReport(); break;
       case 'Enter': case 'NumpadEnter': this.skipLift(); break;
       case 'KeyV': this.say(CAMERA_LABEL[this.world.rig.cycle()]); break;
@@ -840,7 +1141,7 @@ class App {
         break;
       case 'KeyC':
         if (this.input.kind === 'webcam') { this.releaseWebcam(); this.setScreen('running'); this.say('Keyboard control'); }
-        else { this.begin = 'top'; void this.useWebcam(); }
+        else { this.begin = 'top'; void this.useWebcam(this.source); }
         break;
     }
   }
@@ -879,7 +1180,7 @@ class App {
     this.control.skip = this.skip;
     this.skip = false;
     sim.step(this.control);
-    this.waistBreak = this.webcam?.analysis?.waistBreak ?? false;
+    this.waistBreak = this.webcam?.analysis?.waistBreak ?? (this.input === this.pico && this.pico.waistBreak);
     this.log?.record(this.control, s, this.waistBreak);
     this.trackStep();
     this.happenings();
@@ -887,7 +1188,7 @@ class App {
 
     if (this.mode === 'menu') {
       sim.clear();
-      if (q.s > this.lastMetre || s.time > 400 || Math.abs(q.d) > this.mountain!.spline.widthAt(q.s) + 20) this.startDemo();
+      if (this.atEnd() || s.time > 400 || Math.abs(q.d) > this.mountain!.spline.widthAt(q.s) + 20) this.startDemo();
       return;
     }
     for (const m of sim.meetings) if ('outcome' in m && m.outcome !== 'fall') this.log?.contact(m.cause);
@@ -900,7 +1201,10 @@ class App {
       return;
     }
     const heading = (Math.atan2(q.tx * s.fz - q.tz * s.fx, q.tx * s.fx + q.tz * s.fz) * 180) / Math.PI;
-    this.drill.update({ state: s, control: this.control, events: sim.events, s: q.s, d: q.d, heading, dt: PHYSICS_DT });
+    this.nameRun(PHYSICS_DT);
+    const m = this.mountain!;
+    // A gate course is only on the run that was chosen.
+    if (!m.network || this.drill.id !== 'rhythm' || (q.s >= m.runStart && q.s <= m.runEnd)) this.drill.update({ state: s, control: this.control, events: sim.events, s: q.s, d: q.d, heading, dt: PHYSICS_DT });
     if (this.drill.cue) this.audio.tone(this.drill.cue);
     this.telemetry.record(s, this.control, sim.events, this.waistBreak, PHYSICS_DT);
     this.audio.events(sim.events, s);
@@ -912,12 +1216,28 @@ class App {
     this.bankedFor = this.control.bank > 16 && Math.abs(s.edgeAngle) > 15 ? this.bankedFor + PHYSICS_DT : 0;
     this.eyesDownFor = (this.control.body?.headPitch ?? 0) < -28 ? this.eyesDownFor + PHYSICS_DT : 0;
     this.stoppedFor = s.speed < 0.4 && !s.fall ? this.stoppedFor + PHYSICS_DT : 0;
-    if (!loop && q.s > this.lastMetre) this.finish(true);
+    if (!loop && this.atEnd()) this.finish(true);
     else if (!this.mountain!.field.contains(s.x, s.z, 25)) this.finish(false);
   }
 
   /** Where a run without lifts ends. */
   private get lastMetre(): number { return Math.min(this.mountain!.runEnd, this.mountain!.spline.length - 25); }
+
+  /** Whether a run without lifts is over. On an open mountain any run may lead on to another. */
+  private atEnd(): boolean {
+    const { q } = this.sim!;
+    const net = this.mountain!.network;
+    if (!net) return q.s > this.lastMetre;
+    const p = net.pieceAt(q.s);
+    return p.next < 0 && q.s > p.s1 - 25 && Math.abs(q.d) < p.half + 15;
+  }
+  /** How far down the run, 0 to 1. */
+  private get along(): number {
+    const { q } = this.sim!;
+    const m = this.mountain!;
+    const p = m.network?.pieceAt(q.s);
+    return p ? (q.s - p.s0) / (p.s1 - p.s0) : (q.s - m.runStart) / (this.lastMetre - m.runStart);
+  }
 
   /** Bookkeeping as the rider goes round the resort. */
   private loopMoments(): void {
@@ -934,6 +1254,8 @@ class App {
         this.say(GRADE_TOAST[grade], 2.5);
       } else if (e === 'arrive') {
         this.lap = this.lapNow(true);
+        this.ridden.length = 0;
+        this.nameRun(PHYSICS_DT);
         this.newLap();
         this.sim!.forgetBefore(this.log!);
         this.log = new ReplayLog(this.log!.start, { ...sim.board }, sim.save());
@@ -986,6 +1308,7 @@ class App {
     if (this.waistBreak) return { text: s.edgeAngle <= 0 ? "Don't break at the waist — drop hips" : 'Stand taller. Drive from the knees', tone: 'warn' };
     if (Math.abs(c.shoulderTwist) > 20) return { text: 'Counter-Rotating', tone: 'warn' };
     if (posture && this.bankedFor > 0.35) return { text: 'Level your shoulders. Tip from the hips and knees', tone: 'warn' };
+    if (this.stoppedFor > 7 && this.mountain!.network && this.sim!.loop) return { text: this.presenting ? 'Stuck? Pick a lift in the menu' : 'Stuck? Press L for the nearest lift', tone: 'warn' };
     if (this.stoppedFor > 1.5) return { text: 'Flatten the board to start sliding', tone: 'warn' };
     if (this.goodCue && s.time < this.goodCue.until) return { text: this.goodCue.text, tone: this.goodCue.text.startsWith('Great') ? 'good' : 'warn' };
     if (s.surface === 'off_piste_trees') return { text: 'Off piste. Carve back to the poles', tone: 'warn' };
@@ -1015,6 +1338,9 @@ class App {
       return;
     }
     this.world.adapt(ms);
+    this.watchPhone();
+    // Keep the connection line current while the rider pairs.
+    if (this.pairing && vr && now - this.pairedAt > 500) { this.pairedAt = now; this.vrPhone(); this.packets = 0; }
 
     if (this.mode === 'countdown') {
       const before = Math.floor(this.countdown);
@@ -1077,7 +1403,7 @@ class App {
     if (vr) {
       if (this.mode === 'running') vr.buzz(this.haptics.next(v, real));
       vr.meter.ms += (performance.now() - began - vr.meter.ms) * 0.05;
-    } else if (!this.hud.root.hidden) this.hud.update(v, this.drill, this.cue(), (sim.q.s - this.mountain.runStart) / (this.lastMetre - this.mountain.runStart), dt, this.liftPanel());
+    } else if (!this.hud.root.hidden) this.hud.update(v, this.drill, this.mode === 'running' || this.mode === 'replay' ? this.cue() : null, this.along, dt, this.liftPanel());
     if (!this.pip.hidden && this.webcam) drawPose(this.pip, this.webcam, true);
   };
 

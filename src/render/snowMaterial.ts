@@ -8,25 +8,28 @@ import { SNOW_GRID_GLSL, type SnowGridUniforms } from './snowGrid.ts';
  * direction x, lateral direction z) and `aSnow` carries (groomed, powder) weights. Around the rider the
  * live snow grid adds grooves, scraped swaths, ploughed snow and the icy patches the solver feels.
  */
-export interface ShadeUniforms { uShade: { value: THREE.Texture }; uShadeBox: { value: THREE.Vector4 } }
+export interface ShadeUniforms { uShade: { value: THREE.Texture }; uShadeBox: { value: THREE.Vector4 }; /** Past this distance from the camera the map no longer applies. */ uShadeFar: { value: number } }
 
 /** With `patch`, for the finely meshed square around the rider; without, for the terrain it replaces there. */
 export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms, bumps: ReliefUniforms, patch: boolean): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0 });
-  return atmospheric(mat, patch ? 'snow-patch-2' : 'snow-v7', (shader) => {
+  return atmospheric(mat, patch ? 'snow-patch-6' : 'snow-v11', (shader) => {
     Object.assign(shader.uniforms, shade, grid, bumps);
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
         ${patch ? RELIEF_GLSL : 'attribute vec3 aRun; attribute vec2 aSnow; attribute vec4 aMicro; varying vec4 vMicro;'}
-        varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN;`)
+        varying float vKind; varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN; varying float vDown;`)
       .replace('#include <beginnormal_vertex>', patch ? `${PATCH_VERTEX}\nvec3 objectNormal = patchNormal;` : '#include <beginnormal_vertex>')
       .replace('#include <begin_vertex>', patch ? `vec3 transformed = patchAt;
-        vRun = patchRun; vSnow = patchSnow; vWorld = patchAt; vWorldN = patchNormal;` : `#include <begin_vertex>
-        vRun = aRun; vSnow = aSnow; vMicro = aMicro; vWorld = position; vWorldN = normal;`);
+        vRun = patchRun; vSnow = patchSnow; vWorld = patchAt; vWorldN = patchNormal; vDown = patchSlope.w; vKind = patchSlope.z;` : `#include <begin_vertex>
+        vRun = aRun; vSnow = aSnow; vMicro = aMicro; vWorld = position; vWorldN = normal; vDown = aMicro.x;
+        vKind = floor((aMicro.y + 1.0) * 0.01); vMicro.y -= 100.0 * vKind;`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
-        varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN;
-        uniform sampler2D uShade; uniform vec4 uShadeBox;
+        varying vec3 vRun; varying vec2 vSnow; varying vec3 vWorld; varying vec3 vWorldN; varying float vDown; varying float vKind;
+        uniform sampler2D uShade; uniform vec4 uShadeBox; uniform float uShadeFar, uSlope;
+        // Condition of the snow right here: 0 fresh, 1 chop, 2 moguls, 3 storm, below 0 for untouched powder.
+        float slopeNow = 0.0;
         ${NOISE}
         ${WOODS}
         ${SNOW_GRID_GLSL}
@@ -53,6 +56,7 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
         // What riding has done here: loose snow, compaction, trench depth, scrape.
         float gridNear = gridFade(vWorld.xz);
         vec4 ridden = gridNear > 0.0 ? snowAt(vWorld.xz) * gridNear : vec4(0.0);
+        slopeNow = vKind < 0.5 ? uSlope : vKind < 1.5 ? 2.0 : uSlope < 0.5 ? -1.0 : 3.0;
         // The bumps, piles and ice the solver rides on: from the map near the rider, worked out again far away.
         ${patch ? `{
           measure();
@@ -85,7 +89,7 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
           measure();
           float farPx = footprint;
           bumps = vec3(0.0); bumpSlope = vec2(0.0);
-          if (uSlope > 0.5 && vMicro.w > 0.0) {
+          if (slopeNow > 0.5 && vMicro.w > 0.0) {
             bumps = farRelief(vWorld.xz, vRun.x, vMicro);
             float seen = 1.0 - smoothstep(0.5, 2.2, farPx);
             if (seen > 0.0) {
@@ -94,11 +98,13 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
               bumpSlope = (vec2(farRelief(vWorld.xz + vec2(e, 0.0), vRun.x, vMicro).x, farRelief(vWorld.xz + vec2(0.0, e), vRun.x, vMicro).x) - bumps.x) / e * seen;
             }
             bumps.x *= seen;
-          }
+          } else if (slopeNow > -0.5 && slopeNow < 0.5) bumps.z = uIce * freshIce(vRun.x, vMicro);
         }`}
-        float tracked = clamp(bumps.y * 2.4 + bumps.x * 3.0 + step(0.5, uSlope) * (0.25 + 0.6 * vnoise(vWorld.xz * 0.6)), 0.0, 1.0);
+        float tracked = clamp(bumps.y * 2.4 + bumps.x * 3.0 + step(0.5, slopeNow) * (0.25 + 0.6 * vnoise(vWorld.xz * 0.6)), 0.0, 1.0);
         float worn = clamp(max(ridden.y * 1.6 + ridden.w * 1.5, tracked), 0.0, 1.0);
-        float ice = clamp(max(groomed * uIce * icePatch(vWorld.xz) * 1.4, bumps.z * 1.25), 0.0, 1.0);
+        // The very number the solver takes grip away for.
+        float ice = clamp(bumps.z, 0.0, 1.0);
+        float polished = smoothstep(0.1, 0.65, ice);
         // The groomer's comb wanders a little and crumbles in places.
         float lat = vRun.x + 0.05 * (vnoise(vWorld.xz * 0.7) - 0.5);
         float px = max(acrossRun, 1e-5);
@@ -129,10 +135,10 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
         // Pushed-up snow is brighter on top and greyer where it has been trodden.
         snow *= 1.0 + 0.05 * bumps.y - 0.05 * tracked * vnoise(vWorld.xz * 3.1);
         // Troughs between moguls and hollows in the crud lie in cold blue half shade.
-        float trough = uSlope > 1.5 ? clamp(max(bumpHollow * 1.3, bumps.z * (uSlope < 2.5 ? 0.8 : 0.3)), 0.0, 1.0) : 0.0;
+        float trough = slopeNow > 1.5 ? clamp(max(bumpHollow * 1.3, bumps.z * 0.15), 0.0, 1.0) : 0.0;
         snow *= mix(vec3(1.0), vec3(0.66, 0.79, 0.95), trough * 0.8);
-        // Hard, polished patches read as grey-blue glass before the board reaches them.
-        snow = mix(snow, vec3(0.34, 0.49, 0.63) * (0.85 + 0.3 * vnoise(vWorld.xz * vec2(1.3, 5.0))), smoothstep(0.1, 0.8, ice) * 0.8);
+        // Ice is hardly darker than snow, only a breath of pale glacier blue (#dce8f2): it is the shine that gives it away.
+        snow *= mix(vec3(1.0), vec3(0.906, 0.936, 0.963), polished);
         // Skids leave a pale scraped field, a locked edge a deep blue pencil line, ploughed snow a bright lip.
         snow = mix(snow, vec3(0.56, 0.65, 0.76) * (0.9 + 0.25 * vnoise(vWorld.xz * 26.0)), smoothstep(0.02, 0.5, ridden.w) * 0.85);
         float groove = smoothstep(0.0085, 0.0165, ridden.z) * (1.0 - smoothstep(0.05, 0.35, ridden.w));
@@ -151,7 +157,7 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
         ice *= 1.0 - veil;
         diffuseColor.rgb *= snow;`)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
-        roughnessFactor = mix(mix(0.8, 0.9, tracked), 0.17, clamp(smoothstep(0.1, 0.75, ice) + ridden.w * 0.3, 0.0, 1.0));`)
+        roughnessFactor = mix(mix(0.84, 0.92, tracked), mix(0.20, 0.12, ice), clamp(polished + ridden.w * 0.5, 0.0, 1.0));`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
         {
           vec3 latDir = normalize((viewMatrix * vec4(vRun.y, 0.0, vRun.z, 0.0)).xyz + vec3(1e-5));
@@ -189,12 +195,20 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
             vec2 slope = vec2(relief(vWorld.xz + vec2(CELL, 0.0)) - relief(vWorld.xz - vec2(CELL, 0.0)), relief(vWorld.xz + vec2(0.0, CELL)) - relief(vWorld.xz - vec2(0.0, CELL))) / (2.0 * CELL);
             cut = (viewMatrix * vec4(-slope.x, 0.0, -slope.y, 0.0)).xyz * 2.1 * gridNear;
           }
-          normal = normalize(normal + latDir * (bump * groomed * (1.0 - worn) * (1.0 - 0.7 * ice) + berm) + lump * (1.0 - groomed) + (viewMatrix * vec4(-bumpSlope.x, 0.0, -bumpSlope.y, 0.0)).xyz + clods + grain * (1.0 - ice) + cut);
+          // Edges leave fine scratches down the run in the ice, and broader scrapes that still show further off.
+          vec3 scratch = vec3(0.0);
+          float scratchFade = polished * (1.0 - smoothstep(0.012, 0.07, acrossRun)), scrapeFade = polished * (1.0 - smoothstep(0.1, 0.6, acrossRun));
+          if (scrapeFade > 0.0) {
+            vec2 sp = vec2(vRun.x + 0.15 * (vnoise(vec2(vDown * 0.35, vRun.x * 0.8)) - 0.5), vDown);
+            scratch = latDir * ((vnoise(sp * vec2(5.5, 0.35)) - 0.5) * 0.075 * scrapeFade + (vnoise(sp * vec2(46.0, 0.9)) - 0.5) * 0.17 * scratchFade);
+          }
+          normal = normalize(normal + scratch + latDir * (bump * groomed * (1.0 - worn) * (1.0 - 0.7 * ice) + berm) + lump * (1.0 - groomed) + (viewMatrix * vec4(-bumpSlope.x, 0.0, -bumpSlope.y, 0.0)).xyz + clods * (1.0 - polished) + grain * (1.0 - ice) + cut);
         }`)
       .replace('#include <aomap_fragment>', `#include <aomap_fragment>
         {
           // Where trees are drawn as pictures, their shade comes from the baked map.
-          float away = smoothstep(54.0, 72.0, distance(vWorld.xz, uTreeCenter.xz));
+          float fromTrees = distance(vWorld.xz, uTreeCenter.xz);
+          float away = smoothstep(54.0, 72.0, fromTrees) * (1.0 - smoothstep(uShadeFar * 0.85, uShadeFar, fromTrees));
           float shade = max(texture2D(uShade, (vWorld.xz - uShadeBox.xy) * uShadeBox.zw).r * away, bumpShade * 0.9);
           reflectedLight.directDiffuse *= 1.0 - shade;
           reflectedLight.directSpecular *= 1.0 - shade;
@@ -206,6 +220,22 @@ export function createSnowMaterial(shade: ShadeUniforms, grid: SnowGridUniforms,
           // Shadowed snow is lit by blue sky alone.
           float lit = clamp(dot(reflectedLight.directDiffuse, vec3(0.6)), 0.0, 1.0);
           reflectedLight.indirectDiffuse *= mix(vec3(1.0), mix(vec3(0.74, 0.87, 1.06), vec3(1.0), smoothstep(0.0, 0.30, lit)), uClear);
+          // Ice hands back sky and sun where snow scatters them. What it reflects no longer comes out as white, so
+          // seen at a low angle, far ahead, it shines cool against the matt snow, and blazes toward the sun.
+          float shine = clamp(polished + 0.5 * ridden.w, 0.0, 1.0);
+          if (shine > 0.01) {
+            vec3 face = normalize((vec4(normal, 0.0) * viewMatrix).xyz), eye = normalize(cameraPosition - vWorld);
+            float nv = clamp(dot(face, eye), 0.0, 1.0);
+            float graze = pow(1.0 - nv, 3.0);
+            float mirror = min(0.92, 0.07 + 0.55 * pow(1.0 - nv, 2.2) + 0.32 * graze) * shine;
+            vec3 back = reflect(-eye, face); back.y = max(back.y, 0.04);
+            vec3 above = uClear > 0.5 ? scattered(normalize(back), uSunDir) : fogColor;
+            reflectedLight.directDiffuse *= 1.0 - mirror;
+            reflectedLight.indirectDiffuse *= 1.0 - mirror;
+            reflectedLight.indirectSpecular = mix(reflectedLight.indirectSpecular, above * mirror, shine);
+            float nh = clamp(dot(face, normalize(eye + uSunDir)), 0.0, 1.0), lobe = nh * nh * (0.05 - 1.0) + 1.0;
+            reflectedLight.directSpecular += directLight.color * (0.05 / (3.14159 * lobe * lobe)) * (0.04 + 0.6 * mirror + 0.35 * graze * shine) * clamp(dot(face, uSunDir), 0.0, 1.0) * (1.0 - shade) * uClear;
+          }
           // Sun glints off single crystals: each cell catches the light only from its own narrow angle.
           float cellPx = footprint * 40.0 * (1.0 + 1.5 * uLite);
           vec2 cell = floor(vWorld.xz * 40.0);

@@ -3,7 +3,7 @@
 //! random number.
 namespace carve
 
-@derive(Copy) pub struct Options { loops: bool = false, top: bool = false, riders: u64 = 0, seed: i64 = 1, slope: i32 = 0, board: Board = Board {} }
+@derive(Copy) pub struct Options { loops: bool = false, top: bool = false, riders: u64 = 0, seed: i64 = 1, slope: i32 = 0, board: Board = Board {}, lift: u64 = 0, start: f64 = 1.0 }
 
 /// Everything that changes from tick to tick, except the snow.
 pub struct Moving { rider: Rider, trip: Loop, crowd: Traffic, player: Subject, along: Along, meetings: Vec<Meeting> }
@@ -48,7 +48,8 @@ pub fn Sim.start(mut m: Sim, mut data: [f32], opt: Options, x: f64, z: f64, yaw:
     m.snow.reset(mut data)
     m.now.rider.place(m.world, x, z, yaw, speed, STRAPPED)
     if m.opt.loops {
-        if m.opt.top { m.now.trip.drop_in(m.world, mut m.now.rider) }
+        if m.opt.lift < m.world.route.len() { m.now.trip.leg = m.opt.lift }
+        if m.opt.top { m.now.trip.drop_in(m.world, mut m.now.rider, m.opt.start) }
         else { m.now.trip.enter_corral(m.world, mut m.now.rider) }
     }
     m.now.track(m.world, m.opt.loops)
@@ -66,7 +67,7 @@ fn Moving.track(mut n: Moving, w: World, loops: bool) {
     n.player = Subject {
         s: q.s, d: q.d, x: n.rider.x, z: n.rider.z,
         vs: n.rider.vx * q.tx + n.rider.vz * q.tz, vd: -n.rider.vx * q.tz + n.rider.vz * q.tx,
-        on_snow: !loops || n.trip.phase == RIDING,
+        on_snow: !loops || n.trip.phase == RIDING, vx: n.rider.vx, vz: n.rider.vz, tx: q.tx, tz: q.tz,
     }
 }
 
@@ -82,8 +83,13 @@ pub fn Moving.step(mut n: Moving, w: World, opt: Options, mut field: Snow, mut d
         n.crowd.meet(w, mut n.rider, n.player, mut n.meetings)
         n.crowd.mark(mut field, mut data)
     }
-    if opt.loops && n.trip.phase == RIDING && n.rider.fall.kind < 0 && n.along.s > w.piste.length - 38.0 && (n.along.d.abs() < 16.0 || n.rider.speed < 1.0) {
-        n.trip.arrive(w, mut n.rider)
+    if w.piste.open() {
+        if opt.loops && n.rider.fall.kind < 0 {
+            let lift = n.trip.reached(w, n.rider.x, n.rider.z, n.rider.speed)
+            if lift >= 0 { n.trip.arrive(w, mut n.rider, lift.to_u64()) }
+        }
+    } else if opt.loops && n.trip.phase == RIDING && n.rider.fall.kind < 0 && n.along.s > w.piste.length - 38.0 && (n.along.d.abs() < 16.0 || n.rider.speed < 1.0) {
+        n.trip.arrive(w, mut n.rider, 0)
     }
 }
 

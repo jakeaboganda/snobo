@@ -53,6 +53,7 @@ export class Hud {
   private readonly drillPrompt = h('strong');
   private readonly drillDetail = h('span');
   private readonly progress = h('i');
+  private readonly run = h('div.run-badge', { hidden: true, attrs: { role: 'status' } });
   private readonly toast = h('div.toast');
   private readonly badge = h('div.badge');
   private readonly bottom: HTMLElement;
@@ -99,7 +100,7 @@ export class Hud {
     const cell = (label: string, value: HTMLElement, title: string) => h('div', { title }, value, h('span', {}, label));
     this.drill.append(this.drillPrompt, this.drillDetail);
     this.root.append(
-      h('div.top-left', {}, h('div.readout', {}, this.slope, this.snow), this.badge),
+      h('div.top-left', {}, h('div.readout', {}, this.slope, this.snow), this.run, this.badge),
       h('div.run-progress', { attrs: { 'aria-hidden': 'true' } }, this.progress),
       this.drill, this.cue, this.toast, this.lift,
       this.bottom = h('div.bottom', {},
@@ -120,6 +121,16 @@ export class Hud {
   }
 
   private show(el: HTMLElement, on: boolean): void { if (el.hidden === on) el.hidden = !on; }
+
+  /** Which run this is, on a mountain with many. */
+  setRun(run: { ja: string; en: string; grade: string; color: string } | null): void {
+    this.run.hidden = !run;
+    if (!run) return;
+    this.run.replaceChildren(h('i', { style: `background:${run.color}`, title: run.grade }, run.grade), h('span', {}, h('b', {}, run.en || run.ja), run.en && run.ja ? h('small', {}, run.ja) : null));
+    this.run.classList.remove('new');
+    void this.run.offsetWidth; // starts the animation again
+    this.run.classList.add('new');
+  }
 
   setBadge(text: string): void {
     this.badge.textContent = text;

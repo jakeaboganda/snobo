@@ -7,10 +7,15 @@ export interface PisteQuery {
   /** Unit downhill tangent (horizontal plane). */
   tx: number;
   tz: number;
+  /** Only in a network of runs: metres by which the next nearest run is further from its edge. */
+  seam?: number;
 }
 
+/** Sampled centreline, two metres apart. */
+export interface Track { xs: Float32Array; zs: Float32Array; tx: Float32Array; tz: Float32Array; length: number; count: number }
+
 const sq = (v: number) => v * v;
-const LINK_WIDTH = 7;
+export const LINK_WIDTH = 7;
 
 /** Catmull-Rom centreline resampled to an even arc-length polyline for fast projection queries. */
 export class PisteSpline {
@@ -23,7 +28,11 @@ export class PisteSpline {
   readonly count: number;
 
   /** `links` are the lengths at each end that narrow down to a path joining the run to its lifts. */
-  constructor(points: { x: number; z: number }[], readonly halfWidth: number, readonly links = { lead: 0, tail: 0 }) {
+  constructor(points: { x: number; z: number }[], readonly halfWidth: number, readonly links = { lead: 0, tail: 0 }, ready?: Track) {
+    if (ready) {
+      ({ xs: this.xs, zs: this.zs, tx: this.tx, tz: this.tz, length: this.length, count: this.count } = ready);
+      return;
+    }
     if (points.length < 2) throw new Error('A piste needs at least two points');
     const first = points[0];
     const last = points[points.length - 1];
@@ -82,6 +91,9 @@ export class PisteSpline {
     const t = Math.min(1, Math.max(0, near));
     return LINK_WIDTH + (this.halfWidth - LINK_WIDTH) * t * t * (3 - 2 * t);
   }
+
+  /** Metres past the groomed edge for a place found with `nearest`, or negative on the run. Past either end counts too, after some grace. */
+  beyond(q: PisteQuery): number { return hyp(q.d, Math.max(0, -q.s - 30, q.s - this.length - 60)) - this.widthAt(q.s); }
 
   /** Position, tangent and optional lateral offset at distance `s`. */
   at(s: number, lateral = 0): { x: number; z: number; tx: number; tz: number } {

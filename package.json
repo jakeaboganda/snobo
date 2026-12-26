@@ -1,5 +1,5 @@
 {
-  "name": "snobo-carving-trainer",
+  "name": "snobo",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -17,6 +17,8 @@
     "test:wasm": "cd sim-core && export PATH=\"$HOME/.blood/bin:$PATH\" && blood test --release --engine native --skip-tag vm && blood test --tag vm --engine vm --seeds 0:200",
     "bench:sim": "tsx scripts/bench-sim.ts",
     "fetch-dem": "tsx scripts/fetch-gsi-dem.ts",
+    "sync-resorts": "tsx scripts/resorts/sync-openskidata.ts",
+    "bake-resorts": "tsx scripts/resorts/bake-resorts.ts",
     "fetch-pistes": "tsx scripts/fetch-osm-pistes.ts",
     "setup-pose": "tsx scripts/setup-pose.ts",
     "predev": "tsx scripts/setup-pose.ts"
@@ -26,17 +28,20 @@
     "@mediapipe/tasks-vision": "^1.5.0",
     "fast-png": "^8.0.0",
     "geotiff": "^3.0.5",
-    "three": "^0.188.0"
+    "three": "^0.188.0",
+    "uqr": "^0.1.3"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/three": "^0.188.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-basic-ssl": "^2.3.0",
     "iwer": "^2.10.0",
     "playwright-core": "^1.66.1",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "ws": "^8.23.4"
   }
 }

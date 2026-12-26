@@ -3,8 +3,9 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { RiderControlFrame, Stance } from '../input/types.ts';
 import { RISE_TIME, type Binding, type RiderState } from '../physics/CarvingPhysics.ts';
+import { athletic, bend, elbowPole, withinReach } from './armIk.ts';
 import { fuse } from './bake.ts';
-import { B, BONES, bootShape, clothe, fabricBump, gloveShape, headShapes, outfit, panels, REST_INVERSE } from './body.ts';
+import { B, BONES, bindingShape, bootShape, clothe, fabricBump, gloveShape, headShapes, outfit, panels, REST_INVERSE } from './body.ts';
 import { J, JOINTS, Ragdoll, Spring } from './bodyPhysics.ts';
 
 const V = THREE.Vector3;
@@ -19,6 +20,11 @@ const UP = new V(0, 1, 0);
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const smooth = (t: number) => { const k = clamp(t, 0, 1); return k * k * (3 - 2 * k); };
 
+/** Where a real hand is, in the world. `turn` is the controller's grip: -z ahead, +y up. */
+export interface HandAt { at: V3; turn: THREE.Quaternion }
+/** Glove axes in the grip's: fingers ahead and the palm facing inward. */
+const GRIP = { left: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new V(1, 0, 0), new V(0, 0, -1), new V(0, 1, 0))), right: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new V(-1, 0, 0), new V(0, 0, -1), new V(0, -1, 0))) };
+
 /**
  * Rider drawn from thirteen joints. While riding, the joints are posed from the control frame through
  * springs, so hips absorb, the spine bends and the arms trail and counterbalance. In a fall the same
@@ -28,7 +34,9 @@ export class Avatar {
   readonly root = new THREE.Group();
   private readonly board: THREE.Mesh;
   private readonly boots: THREE.Mesh[] = [];
+  private readonly bindings: THREE.Mesh[] = [];
   private readonly hands: THREE.Mesh[] = [];
+  private readonly cuffs: THREE.Mesh[] = [];
   private readonly chest = new THREE.Group();
   private readonly head = new THREE.Group();
   /** Bones carry their world matrices directly; the joints below decide where each one goes. */
@@ -88,7 +96,7 @@ export class Avatar {
   constructor() {
     const fabric = fabricBump();
     for (const m of [this.mat.jacket, this.mat.pants, this.mat.pack]) { m.bumpMap = fabric; m.bumpScale = 1.3; }
-    this.mat.jacket.onBeforeCompile = panels;
+    this.mat.jacket.onBeforeCompile = (sh) => panels(sh);
     this.lined.bumpMap = fabric; this.lined.bumpScale = 1.3;
     this.board = new THREE.Mesh(boardGeometry(), this.mat.board);
     this.root.add(this.board);
@@ -102,25 +110,27 @@ export class Avatar {
     };
     this.jacket = wear(clothes.jacket, this.mat.jacket);
     // Lined, so that looking down the open collar shows cloth and not the trousers.
-    this.lined.onBeforeCompile = panels;
+    this.lined.onBeforeCompile = (sh) => panels(sh, true);
+    this.lined.customProgramCacheKey = () => 'own-sleeves';
     this.torso = wear(clothes.torso, this.lined);
     this.torso.visible = false;
     wear(clothes.pants, this.mat.pants);
-    // Binding: baseplate, highback behind the heel, ankle and toe straps. Boots point along +x.
-    const dark = '#15181d'; const accent = '#14766f'; const metal = '#9aa3ad';
-    const band = (x: number, y: number, r: number, w: number) => ({ geometry: new THREE.CylinderGeometry(r, r, w, 16, 1, true, -Math.PI / 2, Math.PI).rotateX(-Math.PI / 2).rotateY(Math.PI / 2).translate(x, y, 0), color: dark });
-    const buckle = (x: number, y: number) => ({ geometry: new RoundedBoxGeometry(0.05, 0.026, 0.016, 2, 0.005).translate(x, y, 0.066), color: metal });
-    const bootGeo = fuse([{ geometry: bootShape() }, { geometry: new RoundedBoxGeometry(0.25, 0.022, 0.125, 2, 0.01).translate(0.02, 0.004, 0), color: dark },
-      { geometry: new THREE.CylinderGeometry(0.098, 0.094, 0.2, 20, 1, true, Math.PI * 1.2, Math.PI * 0.6).translate(-0.026, 0.13, 0), color: accent },
-      band(0.02, 0.07, 0.068, 0.045), band(0.115, 0.045, 0.058, 0.032), buckle(0.02, 0.075), buckle(0.115, 0.045)]);
+    const dark = '#15181d'; const accent = '#14766f';
+    const bootGeo = bootShape();
+    // Bindings belong to the board: they stay on it when a boot comes out.
+    const bindingGeo = bindingShape();
     const gloveGeo = gloveShape();
     this.mat.boot.side = THREE.DoubleSide;
     for (let i = 0; i < 2; i++) {
       const boot = new THREE.Mesh(bootGeo, this.mat.boot);
       this.boots.push(boot);
-      const hand = new THREE.Mesh(gloveGeo, this.mat.glove);
+      const hand = new THREE.Mesh(gloveGeo.hand, this.mat.glove);
+      const cuff = new THREE.Mesh(gloveGeo.cuff, this.mat.glove);
+      this.cuffs.push(cuff);
       this.hands.push(hand);
-      this.root.add(boot, hand);
+      const binding = new THREE.Mesh(bindingGeo, this.mat.boot);
+      this.bindings.push(binding);
+      this.root.add(boot, hand, cuff, binding);
     }
     this.mat.accent.side = this.mat.dark.side = THREE.DoubleSide;
     // A pack and its straps make shoulder twist easy to read from behind.
@@ -137,17 +147,6 @@ export class Avatar {
       o.castShadow = o !== this.torso;
       o.frustumCulled = false;
     });
-  }
-
-  /** Middle joint of a two-bone chain bending toward `pole`. */
-  private static bend(a: V3, b: V3, l1: number, l2: number, pole: V3): V3 {
-    const d = b.clone().sub(a);
-    const dist = clamp(d.length(), 0.05, (l1 + l2) * 0.998);
-    d.normalize();
-    const along = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist);
-    const side = Math.sqrt(Math.max(0, l1 * l1 - along * along));
-    const p = pole.clone().addScaledVector(d, -pole.dot(d)).normalize();
-    return a.clone().addScaledVector(d, along).addScaledVector(p, side);
   }
 
   /** Rotation whose local y follows `up` and local z follows `across` as closely as possible. */
@@ -257,7 +256,7 @@ export class Avatar {
           for (const k of [J.shoulder0, J.shoulder1, J.head]) j[k].addScaledVector(d, k === J.head ? 0.45 : 0.5);
           if (j[h].distanceTo(sh) > (UPPER_ARM + FOREARM) * 0.97) j[h].copy(sh).addScaledVector(j[h].clone().sub(sh).normalize(), (UPPER_ARM + FOREARM) * 0.97);
         }
-        j[i ? J.elbow1 : J.elbow0].copy(Avatar.bend(sh, j[h], UPPER_ARM, FOREARM, nose.clone().multiplyScalar(i ? -1 : 1).addScaledVector(up, 0.3)));
+        j[i ? J.elbow1 : J.elbow0].copy(bend(sh, j[h], UPPER_ARM, FOREARM, nose.clone().multiplyScalar(i ? -1 : 1).addScaledVector(up, 0.3)));
       });
       toes = toes.lerp(new V().copy(right).multiplyScalar(toe), set).normalize();
       if (set >= 1) this.boardAt = null;
@@ -265,7 +264,7 @@ export class Avatar {
     const pole = nose.clone().multiplyScalar(0.7).addScaledVector(right, toe * 0.8).addScaledVector(up, 0.2);
     const reach = (THIGH + SHIN) * 0.985;
     if (j[J.ankle1].distanceTo(j[J.hip1]) > reach) j[J.ankle1].copy(j[J.hip1]).addScaledVector(j[J.ankle1].clone().sub(j[J.hip1]).normalize(), reach);
-    j[J.knee1].copy(Avatar.bend(j[J.ankle1], j[J.hip1], SHIN, THIGH, pole));
+    j[J.knee1].copy(bend(j[J.ankle1], j[J.hip1], SHIN, THIGH, pole));
     this.rearQ.copy(Avatar.boot(toes, up));
   }
 
@@ -281,7 +280,7 @@ export class Avatar {
     const look = this.s.headYaw.x * 0.9;
     j[J.hip0].copy(at(lead * 0.1, 0.13, 0.02)); j[J.hip1].copy(at(-lead * 0.1, 0.13, 0.02));
     j[J.ankle0].copy(at(lead * 0.13, -0.3, 0.5 + sway)); j[J.ankle1].copy(at(-lead * 0.13, -0.31, 0.47 - sway));
-    j[J.knee0].copy(Avatar.bend(j[J.ankle0], j[J.hip0], SHIN, THIGH, f)); j[J.knee1].copy(Avatar.bend(j[J.ankle1], j[J.hip1], SHIN, THIGH, f));
+    j[J.knee0].copy(bend(j[J.ankle0], j[J.hip0], SHIN, THIGH, f)); j[J.knee1].copy(bend(j[J.ankle1], j[J.hip1], SHIN, THIGH, f));
     j[J.shoulder0].copy(at(lead * 0.19, 0.62, 0.02)); j[J.shoulder1].copy(at(-lead * 0.19, 0.62, 0.02));
     j[J.head].copy(at(0, 0.88, 0.06));
     const bar = smooth(s.act);
@@ -289,7 +288,7 @@ export class Avatar {
       const side = i ? -lead : lead;
       j[h].copy(at(side * (0.24 + 0.1 * (1 - bar)), 0.4 - 0.18 * (1 - bar), 0.5 * bar + 0.22 * (1 - bar)));
       const sh = j[i ? J.shoulder1 : J.shoulder0];
-      j[i ? J.elbow1 : J.elbow0].copy(Avatar.bend(sh, j[h], UPPER_ARM, FOREARM, r.clone().multiplyScalar(side).addScaledVector(UP, -0.8)));
+      j[i ? J.elbow1 : J.elbow0].copy(bend(sh, j[h], UPPER_ARM, FOREARM, r.clone().multiplyScalar(side).addScaledVector(UP, -0.8)));
     });
     const nose = f.clone().multiplyScalar(0.82).addScaledVector(r, lead * 0.5).addScaledVector(UP, 0.12).normalize();
     const deck = UP.clone().addScaledVector(nose, -UP.dot(nose)).normalize();
@@ -382,7 +381,7 @@ export class Avatar {
     }
     const hips = [0.1, -0.1].map((o) => pelvis.clone().addScaledVector(across, o));
     // Knees push over the toes, drive into the new edge, and splay with a duck stance.
-    const knees = ankles.map((a, i) => Avatar.bend(a, hips[i], SHIN, THIGH,
+    const knees = ankles.map((a, i) => bend(a, hips[i], SHIN, THIGH,
       dirOf(toe * Math.cos(roll), 0.22 - Math.sin(roll) * toe * 0.5, (i ? -0.42 : 0.5) + 0.25 * clamp(s.foreAft, -1, 1))));
 
     // Spine: angulates back over the board, folds toward the toes, and leads into the turn.
@@ -432,14 +431,16 @@ export class Avatar {
         const v = new V().addScaledVector(armToe, real.v[o]).addScaledVector(chestUp, real.v[o + 1]).addScaledVector(armNose, real.v[o + 2]);
         return v.normalize().multiplyScalar(len);
       };
-      const realElbow = sh.clone().add(reach(0, UPPER_ARM));
-      const realHand = realElbow.clone().add(reach(3, FOREARM));
+      // A camera sees arms as straighter and higher than they are. Only a rider fighting for balance flings them out.
+      const [upper, fore] = athletic(reach(0, 1), reach(3, 1), outward, chestUp, chestOut, 1 - panic);
+      const realElbow = sh.clone().addScaledVector(upper, UPPER_ARM);
+      const realHand = realElbow.clone().addScaledVector(fore, FOREARM);
       hand.lerp(realHand, real.weight);
       const clearance = hand.clone().sub(at(0, 0, 0)).dot(normal);
       if (clearance < 0.07) hand.addScaledVector(normal, 0.07 - clearance);
       hands.push(hand);
       const pole = realElbow.sub(sh).multiplyScalar(real.weight * 4);
-      return Avatar.bend(sh, hand, UPPER_ARM, FOREARM, pole.addScaledVector(outward, 0.5 * (1 - real.weight)).addScaledVector(normal, -0.8 * (1 - real.weight)).addScaledVector(chestOut, -0.45 * (1 - real.weight)));
+      return bend(sh, hand, UPPER_ARM, FOREARM, pole.addScaledVector(outward, 0.5 * (1 - real.weight)).addScaledVector(normal, -0.8 * (1 - real.weight)).addScaledVector(chestOut, -0.45 * (1 - real.weight)));
     });
 
     // Eyes lead: the head turns toward where the turn is going and stays level with the horizon.
@@ -452,7 +453,51 @@ export class Avatar {
     return { joints: [...ankles, ...knees, ...hips, ...shoulders, headPos, ...elbows, ...hands], board, head };
   }
 
+  /**
+   * Take the arms to the wearer's own hands: lead then trail, null to leave an arm to its own balance.
+   */
+  holdHands(hands: readonly [HandAt | null, HandAt | null], dt: number): void {
+    const j = this.joints;
+    const free = !this.falling && this.binding !== 'ratchet';
+    const collar = j[J.shoulder0].clone().add(j[J.shoulder1]).multiplyScalar(0.5);
+    const up = collar.clone().sub(j[J.hip0].clone().add(j[J.hip1]).multiplyScalar(0.5)).normalize();
+    const across = j[J.shoulder0].clone().sub(j[J.shoulder1]).normalize();
+    let any = false;
+    hands.forEach((h, i) => {
+      const g = this.held[i];
+      g.weight = clamp(g.weight + (h && free ? dt : -dt) / 0.25, 0, 1);
+      if (h) { g.at.copy(h.at); g.turn.copy(h.turn).multiply(i === (this.toe > 0 ? 0 : 1) ? GRIP.left : GRIP.right); g.right = i !== (this.toe > 0 ? 0 : 1); }
+      if (g.weight === 0) return;
+      any = true;
+      const k = smooth(g.weight);
+      const sh = j[J.shoulder0 + i];
+      // The sleeve ends a little behind the palm.
+      const wrist = g.at.clone().addScaledVector(new V(0, 1, 0).applyQuaternion(g.turn), -0.03);
+      const reach = withinReach(sh, wrist, UPPER_ARM + FOREARM);
+      const hand = j[J.hand0 + i].lerp(reach, k);
+      const outward = across.clone().multiplyScalar(i ? -1 : 1);
+      const pole = elbowPole(up, outward, this.facing);
+      const before = j[J.elbow0 + i].clone().sub(sh).normalize();
+      j[J.elbow0 + i].copy(bend(sh, hand, UPPER_ARM, FOREARM, before.lerp(pole, k)));
+    });
+    if (any) this.draw(this.toe);
+  }
+  /** The left forearm where a watch is strapped: on the jacket cuff just behind the glove. `out` is the thumb's side of a held hand, uppermost otherwise. */
+  wrist(): { at: V3; along: V3; out: V3 } {
+    const i = this.toe > 0 ? 0 : 1;
+    const hand = this.joints[J.hand0 + i];
+    const along = hand.clone().sub(this.joints[J.elbow0 + i]).normalize();
+    const out = UP.clone().lerp(new V(0, 0, 1).applyQuaternion(this.held[i].turn), smooth(this.held[i].weight));
+    out.addScaledVector(along, -out.dot(along)).normalize();
+    return { at: hand.clone().addScaledVector(along, -0.142), along, out };
+  }
+  private readonly held = [0, 1].map(() => ({ weight: 0, at: new V(), turn: new THREE.Quaternion(), right: false }));
+  private toe = 1;
+  /** Which way the chest faces. */
+  readonly facing = new V(1, 0, 0);
+
   private draw(toe: number): void {
+    this.toe = toe;
     const j = this.joints;
     const boardUp = UP.clone().applyQuaternion(this.boardQ);
     const mid = this.boardAt ?? j[J.ankle0].clone().add(j[J.ankle1]).multiplyScalar(0.5);
@@ -461,6 +506,8 @@ export class Avatar {
     for (let i = 0; i < 2; i++) {
       this.boots[i].position.copy(j[i]).addScaledVector(boardUp, -0.18);
       this.boots[i].quaternion.copy(this.boardQ).multiply(new THREE.Quaternion().setFromAxisAngle(UP, (toe > 0 ? 0 : Math.PI) + (i ? -1 : 1) * toe * 0.26));
+      this.bindings[i].quaternion.copy(this.boots[i].quaternion);
+      this.bindings[i].position.copy(this.board.position).addScaledVector(boardUp, 0.02).addScaledVector(new V(0, 0, 1).applyQuaternion(this.boardQ), i ? STANCE_HALF : -STANCE_HALF);
       if (i && this.boardAt) this.boots[i].quaternion.copy(this.rearQ);
     }
     const pelvis = j[J.hip0].clone().add(j[J.hip1]).multiplyScalar(0.5);
@@ -469,9 +516,17 @@ export class Avatar {
     const pair = (k: number): [V3, V3] => [j[k], j[k + 1]];
     const toes = this.boots.map((b) => new V(1, 0, 0).applyQuaternion(b.quaternion)) as [V3, V3];
     const { facing, chest } = clothe({ ankle: pair(J.ankle0), knee: pair(J.knee0), hip: pair(J.hip0), shoulder: pair(J.shoulder0), elbow: pair(J.elbow0), hand: pair(J.hand0) }, toes, toe, this.matrices);
+    this.facing.copy(facing);
     for (let i = 0; i < 2; i++) {
       this.hands[i].position.copy(j[J.hand0 + i]);
       this.hands[i].quaternion.setFromRotationMatrix(new THREE.Matrix4().extractRotation(this.matrices[B.fore + (toe > 0 ? i : 1 - i)]));
+      this.cuffs[i].position.copy(this.hands[i].position);
+      this.cuffs[i].quaternion.copy(this.hands[i].quaternion);
+      const g = this.held[i];
+      this.hands[i].quaternion.slerp(g.turn, smooth(g.weight));
+      // One glove is cut for both; a right hand is its mirror image.
+      this.hands[i].scale.z = g.right && g.weight > 0.5 ? -1 : 1;
+      if (g.weight > 0) this.hands[i].position.addScaledVector(new V(0, 1, 0).applyQuaternion(g.turn), 0.03 * smooth(g.weight));
     }
     this.chest.position.copy(pelvis).addScaledVector(spine, 0.76).addScaledVector(facing, -0.012);
     this.chest.quaternion.copy(chest);
@@ -495,7 +550,10 @@ export class Avatar {
     this.origin.set(1e9, 0, 0);
   }
 
-  /** Hide only the head and what touches it. The rest of the body stays, and so does the whole shadow. */
+  /** What `firstPersonHidden` names: helmet, goggles, face, neck gaiter and strap, the jacket with its collar and hood, and the pack with its straps. */
+  private get firstPersonHidden(): THREE.Object3D[] { return [this.head, this.jacket, this.chest]; }
+
+  /** Hide the head and what touches it. The rest of the body stays, and so does the whole shadow. */
   setFirstPerson(on: boolean): void {
     if (on === this.firstPerson) return;
     this.firstPerson = on;
@@ -504,8 +562,7 @@ export class Avatar {
       if (!(o instanceof THREE.Mesh)) return;
       if (on) { this.worn.set(o, o.material); o.material = this.unseen; } else o.material = this.worn.get(o) ?? o.material;
     };
-    this.head.traverse(hide);
-    hide(this.jacket);
+    for (const o of this.firstPersonHidden) o.traverse(hide);
   }
 
   setEnvironment(map: THREE.Texture): void {

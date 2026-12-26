@@ -23,6 +23,9 @@ export interface SimOptions {
   riders?: number;
   /** What the day has done to the snow; left out, it is freshly groomed. */
   slope?: SlopeCondition;
+  /** On an open mountain: the lift to begin at, and the distance coordinate to drop in at. */
+  lift?: number;
+  start?: number;
 }
 
 /**
@@ -38,15 +41,16 @@ export class ResortSim implements SimEngine {
   readonly collisions = new CollisionResolver();
   /** Position along the run. */
   readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 1 };
-  readonly player: Subject = { s: 0, d: 0, x: 0, z: 0, vs: 0, vd: 0, onSnow: true };
+  readonly player: Subject = { s: 0, d: 0, x: 0, z: 0, vs: 0, vd: 0, onSnow: true, vx: 0, vz: 0, tx: 0, tz: 1 };
 
   constructor(readonly mountain: Mountain, board: BoardParams, readonly field: SnowField | null, readonly options: SimOptions) {
     this.physics = new CarvingPhysics(mountain, board, field);
     const { spline } = mountain;
     this.loop = options.flow === 'loop' && mountain.route.length
-      ? new ResortLoop(mountain.route, spline, (x, z) => mountain.field.getHeightAt(x, z), options.seed) : null;
+      ? new ResortLoop(mountain.route, spline, (x, z) => mountain.field.getHeightAt(x, z), options.seed, mountain.exits, !!mountain.network) : null;
+    const net = mountain.network;
     this.traffic = options.traffic ? new Traffic({
-      spline, sample: (x, z, out) => mountain.sample(x, z, out), relief: (x, z, s, d, out) => mountain.reliefOn(x, z, s, d, out),
+      spline, net, pitch: net?.meanOf(mountain.pitches), sample: (x, z, out) => mountain.sample(x, z, out), relief: (x, z, s, d, out) => mountain.reliefOn(x, z, s, d, out),
       from: mountain.route.length ? 75 : 4, to: spline.length - (mountain.route.length ? 24 : 4),
     }, options.riders) : null;
   }
@@ -61,7 +65,7 @@ export class ResortSim implements SimEngine {
   reset(x: number, z: number, yaw: number, speed: number): void {
     this.mountain.condition = this.options.slope ?? 'fresh';
     this.physics.reset(x, z, yaw, speed);
-    this.loop?.reset(this.physics, this.options.begin === 'top' ? 'RIDING' : 'BASE_CORRAL_SKATE');
+    this.loop?.reset(this.physics, this.options.begin === 'top' ? 'RIDING' : 'BASE_CORRAL_SKATE', this.options.lift ?? 0, this.options.start ?? 1);
     this.collisions.meetings.length = 0;
     this.track();
     this.traffic?.reset(this.options.seed, this.player);
@@ -80,7 +84,11 @@ export class ResortSim implements SimEngine {
       this.collisions.step(physics, traffic, this.player);
       if (field) traffic.mark(field);
     }
-    if (loop?.riding && !physics.state.fall && this.q.s > this.mountain.spline.length - 38 && (Math.abs(this.q.d) < 16 || physics.state.speed < 1)) loop.arrive(physics);
+    if (loop?.open) {
+      const s = physics.state;
+      const lift = s.fall ? -1 : loop.reached(s.x, s.z, s.speed);
+      if (lift >= 0) loop.arrive(physics, lift);
+    } else if (loop?.riding && !physics.state.fall && this.q.s > this.mountain.spline.length - 38 && (Math.abs(this.q.d) < 16 || physics.state.speed < 1)) loop.arrive(physics);
   }
 
   private track(): void {
@@ -88,6 +96,7 @@ export class ResortSim implements SimEngine {
     const q = this.mountain.spline.nearest(s.x, s.z, this.q);
     const p = this.player;
     p.s = q.s; p.d = q.d; p.x = s.x; p.z = s.z;
+    p.vx = s.vx; p.vz = s.vz; p.tx = q.tx; p.tz = q.tz;
     p.vs = s.vx * q.tx + s.vz * q.tz;
     p.vd = -s.vx * q.tz + s.vz * q.tx;
     p.onSnow = !this.loop || this.loop.riding;

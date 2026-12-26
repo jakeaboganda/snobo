@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { SNOW_CELL, SNOW_CELLS, SNOW_SPAN, type SnowSource } from '../snow/SnowField.ts';
-import { ICE_GLSL } from '../snow/noise.ts';
 
 /** Distance from the rider over which the live snow grid hands over to the long-lived track ribbon, metres. */
 export const GRID_FADE = [18.5, 22.5] as const;
@@ -55,7 +54,6 @@ export class SnowGrid {
 
 export const SNOW_GRID_GLSL = `
   uniform sampler2D uSnow; uniform vec2 uSnowCenter; uniform float uIce;
-  ${ICE_GLSL}
   // loose, compaction, trench, scrape
   // Four offset lookups round off the cell pattern, so a diagonal groove has a clean edge.
   vec4 snowAt(vec2 p){ vec2 q = p * ${(1 / SNOW_SPAN).toFixed(8)}; const float o = ${(0.5 / SNOW_CELLS).toFixed(8)};

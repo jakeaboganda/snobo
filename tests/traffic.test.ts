@@ -13,7 +13,7 @@ const DT = 1 / 120;
 const m = Mountain.create(COURSES[0], null);
 const hill = { spline: m.spline, from: 75, to: m.spline.length - 24, sample: m.sample.bind(m), relief: (_x: number, _z: number, _s: number, _d: number, out: Relief) => { out.h = out.crud = out.ice = 0; return out; } };
 const roughHill = (kind: SlopeCondition) => ({ ...hill, relief: (x: number, z: number, s: number, d: number, out: Relief) => relief(kind, x, z, s, d, 24, 17, 1, out) });
-const subject = (s: number, d = 0, vs = 0, onSnow = true): Subject => { const p = m.spline.at(s, d); return { s, d, x: p.x, z: p.z, vs, vd: 0, onSnow }; };
+const subject = (s: number, d = 0, vs = 0, onSnow = true): Subject => { const p = m.spline.at(s, d); return { s, d, x: p.x, z: p.z, vs, vd: 0, onSnow, vx: p.tx * vs, vz: p.tz * vs, tx: p.tx, tz: p.tz }; };
 function crowd(seed = 3, at = subject(900)): Traffic { const t = new Traffic(hill); t.reset(seed, at); return t; }
 /** Keep one rider and put them somewhere exact. */
 function alone(kind: RiderKind, set: Partial<Agent>, more: [RiderKind, Partial<Agent>][] = []): { t: Traffic; a: Agent[] } {
@@ -167,7 +167,7 @@ describe('collisions', () => {
     for (let i = 0; i < 240; i++) {
       if (!p.state.fall) { p.state.vx = g.tx * speed; p.state.vz = g.tz * speed; p.state.speed = speed; p.state.x += p.state.vx * DT; p.state.z += p.state.vz * DT; } else p.step(neutralFrame());
       const q = t.project(p.state.x, p.state.z);
-      c.step(p, t, { s: q.s, d: q.d, x: p.state.x, z: p.state.z, vs: speed, vd: 0, onSnow: true });
+      c.step(p, t, { s: q.s, d: q.d, x: p.state.x, z: p.state.z, vs: speed, vd: 0, onSnow: true, vx: 0, vz: 0, tx: 0, tz: 1 });
       for (const e of c.meetings) { seen.push(e.type); if ('cause' in e) cause = e.cause; }
     }
     return { seen, cause, p, g, t };

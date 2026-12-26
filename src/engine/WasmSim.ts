@@ -119,7 +119,7 @@ export class WasmSim implements SimEngine {
 
   reset(x: number, z: number, yaw: number, speed: number): void {
     const { board: b, options: o } = this;
-    this.core.options.set([this.loop ? 1 : 0, o.begin === 'top' ? 1 : 0, this.riders, o.seed, b.sidecutRadius, b.effectiveEdgeLength, b.camberStiffness, b.stance === 'regular' ? 1 : 0, x, z, yaw, speed, SLOPE_NAMES.indexOf(o.slope ?? 'fresh')]);
+    this.core.options.set([this.loop ? 1 : 0, o.begin === 'top' ? 1 : 0, this.riders, o.seed, b.sidecutRadius, b.effectiveEdgeLength, b.camberStiffness, b.stance === 'regular' ? 1 : 0, x, z, yaw, speed, SLOPE_NAMES.indexOf(o.slope ?? 'fresh'), o.lift ?? 0, o.start ?? 1]);
     this.mountain.condition = o.slope ?? 'fresh';
     this.core.start();
     this.clear();

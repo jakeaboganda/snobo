@@ -5,6 +5,8 @@ const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 const follow = (tau: number, dt: number) => 1 - Math.exp(-dt / tau);
 
+/** Eyes sit this far in front of the spine, metres. */
+const AHEAD = 0.13;
 /** The most the horizon may bank in first person, as a share of the true lean. */
 export const MAX_BANK = 0.4;
 
@@ -30,6 +32,9 @@ export class FirstPersonRig {
   private fresh = true;
 
   cut(): void { this.fresh = true; }
+
+  /** Which way the chest faces: leaning over to look at the board moves the eyes that way. */
+  readonly front = new THREE.Vector3();
 
   /** `neck` is where the avatar's head sits, `base` the height of the board. `keep` holds yaw and tilt still, as in a fall. */
   update(s: RiderState, neck: THREE.Vector3, base: number, dt: number, keep = false): void {
@@ -68,7 +73,8 @@ export class FirstPersonRig {
     // Eyes sit in front of the neck and swing forward and down with it when the rider looks at the board.
     const down = Math.max(0, -pitch);
     camera.position.copy(this.eye);
-    camera.position.x += Math.sin(yaw) * (0.1 + 0.12 * Math.sin(down));
-    camera.position.z -= Math.cos(yaw) * (0.1 + 0.12 * Math.sin(down));
+    const bow = 0.14 * Math.sin(down);
+    camera.position.x += Math.sin(yaw) * AHEAD + this.front.x * bow;
+    camera.position.z += -Math.cos(yaw) * AHEAD + this.front.z * bow;
   }
 }

@@ -22,7 +22,7 @@ export const OUTCOME_NAMES = ['absorbed', 'washout', 'fall'] as const;
 
 /** Input frame: twelve numbers and a set of flags. */
 export const CONTROL_SIZE = 13;
-export const OPTION_SIZE = 13;
+export const OPTION_SIZE = 15;
 
 /** The report `report` in abi.blood writes after every call. */
 export const STATE_KEYS = [

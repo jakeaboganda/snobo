@@ -29,6 +29,24 @@ export const noRelief = (): Relief => ({ h: 0, crud: 0, ice: 0 });
 const TAU = 6.283185307179586;
 const smooth = (a: number, b: number, v: number) => { const t = Math.min(1, Math.max(0, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
 
+/** Overnight grooming buries most of the ice again. */
+export const GROOMED = -0.13;
+/** 1 on the run, fading out over the first metres beside it. */
+export const onRun = (d: number, width: number) => 1 - smooth(width + 2, width + 9, Math.abs(d));
+
+/**
+ * How far the snow is scraped to ice, 0..1. Edges wear it away in long streaks down the run, about four times
+ * as long as they are wide and never quite straight; more where it is steep, and most on the outside of
+ * the turns, where everybody brakes. `wear` shifts all of it: a groomed slope has seen little so far.
+ */
+export function iceStreak(s: number, d: number, width: number, pitch: number, wear = 0): number {
+  const u = (d + 6 * (vnoise(s * 0.019 + 7, d * 0.07 + 3) - 0.5)) * 0.21;
+  const v = (s + 14 * (vnoise(s * 0.033 + 51, d * 0.09 + 17) - 0.5)) * 0.05;
+  const n = vnoise(u, v) * 0.55 + vnoise(u * 2.3 + 40, v * 2.3) * 0.3 + vnoise(u * 3.9, v * 3.9 + 9) * 0.15;
+  const brake = smooth(0.2, 0.7, (d / width) * sin((s * TAU) / 46 - 0.5));
+  return smooth(0.52, 0.82, n + wear + 0.13 * smooth(15, 24, pitch) + 0.07 * brake);
+}
+
 /**
  * The bumps the elevation model is too coarse to hold. A pure function of place, so the solver, the riders
  * and the drawn snow all read the same surface. `s` and `d` are the position along and across the run,
@@ -39,16 +57,14 @@ export function relief(kind: SlopeCondition, x: number, z: number, s: number, d:
   out.h = out.crud = out.ice = 0;
   const { chop, mogul, storm, ice: iced } = SPEC[kind];
   if (kind === 'fresh') return out;
-  const on = keep * (1 - smooth(width + 2, width + 9, Math.abs(d)));
+  const on = keep * onRun(d, width);
   if (on <= 0) return out;
   // Nobody skids or bumps up a slope they are gliding along: flat stretches stay close to groomed.
   const steep = smooth(5, 13, pitch);
   const broad = vnoise(x * 0.37 + 17, z * 0.37 + 5);
   // Everyone turns in the same places: a band that swings from side to side down the run.
   const band = 1 - smooth(0.15 * width, 0.7 * width, Math.abs(d - 0.5 * width * sin((s * TAU) / 46)));
-  // Steep pitches and the ends of turns are scraped down to the base.
-  const bare = vnoise(x * 0.07, z * 0.07) * 0.65 + vnoise(x * 0.23 + 40, z * 0.23) * 0.35;
-  let ice = iced * smooth(0.6, 0.72, bare + 0.12 * smooth(15, 24, pitch) + 0.05 * band);
+  let ice = iced * iceStreak(s, d, width, pitch);
   const pile = smooth(0.42, 0.8, vnoise(x * 0.85, z * 0.85) * 0.6 + broad * 0.4);
   const busy = (0.4 + 0.6 * band) * (0.3 + 0.7 * steep);
   let h = chop * (busy * (0.12 + 0.23 * broad) * pile + 0.02 * vnoise(x * 2.1 + 9, z * 2.1));

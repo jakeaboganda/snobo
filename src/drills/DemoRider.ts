@@ -2,7 +2,7 @@ import type { RiderControlFrame } from '../input/types.ts';
 import { neutralFrame } from '../input/types.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 import type { AgentView } from '../traffic/riders.ts';
-import type { PisteSpline } from '../terrain/PisteSpline.ts';
+import type { PisteQuery, PisteSpline } from '../terrain/PisteSpline.ts';
 
 /** Scripted rider linking C-turns down the piste. Runs behind the menu and in the headless ride tests. */
 export class DemoRider {
@@ -19,7 +19,7 @@ export class DemoRider {
   update(s: RiderState, dt: number): RiderControlFrame {
     const f = this.frame;
     if (s.binding !== 'strapped') return this.lift(s, dt);
-    const q = this.spline.nearest(s.x, s.z, { s: 0, d: 0, tx: 0, tz: 0 });
+    const q = this.spline.nearest(s.x, s.z, { s: 0, d: 0, tx: 0, tz: 0 } as PisteQuery);
     // Heading relative to the run direction, positive = pointing right of it.
     const rel = Math.atan2(q.tx * s.fz - q.tz * s.fx, q.tx * s.fx + q.tz * s.fz);
     this.hold += dt;
@@ -30,7 +30,7 @@ export class DemoRider {
     const fast = Math.min(1, Math.max(0, (s.speed - 7.5) / 4));
     const slow = Math.min(1, Math.max(0, (8 - s.speed) / 4, s.speed < 11 ? (11 - s.pitch) / 6 : 0));
     // Judge the boundary from where the rider will be once the next turn has taken hold.
-    const soon = q.d + s.speed * 0.6 * Math.sin(rel);
+    const soon = q.d + s.speed * (0.6 + 0.35 * s.ice) * Math.sin(rel); // ice lets go later
     const place = Math.max(-0.7, Math.min(1.2, (soon * this.side) / width));
     const limit = (1.2 + 0.5 * fast - (0.85 - 0.25 * fast) * place) * (1 - 0.7 * slow);
     // Carrying on uphill without speed to spare only ends in a standstill.
@@ -41,7 +41,7 @@ export class DemoRider {
       this.flex = 0.16;
     }
     // Only toward a side with room to finish the turn: missing someone is no help if it ends in the trees.
-    const away = this.threat(s, q.s, q.d);
+    const away = this.threat(s, q);
     if (away && !this.gather && away !== this.side && this.hold > 0.35 && Math.abs(q.d + away * 13) < width) {
       this.side = away;
       this.hold = 0;
@@ -89,14 +89,15 @@ export class DemoRider {
   }
 
   /** Which way to turn from the first person this line would meet, or 0. */
-  private threat(s: RiderState, at: number, d: number): number {
+  private threat(s: RiderState, q: PisteQuery): number {
     let first = 2.4;
     let away = 0;
     for (const o of this.others) {
-      const ds = o.s - at;
-      if (ds < 0 || ds > 45) continue;
       const dx = o.x - s.x;
       const dz = o.z - s.z;
+      // Where runs meet, distances along them mean nothing to each other.
+      const ds = q.seam === undefined ? o.s - q.s : dx * q.tx + dz * q.tz;
+      if (ds < 0 || ds > 45) continue;
       const rx = s.vx - o.vx;
       const rz = s.vz - o.vz;
       const v2 = rx * rx + rz * rz;
@@ -104,7 +105,7 @@ export class DemoRider {
       if (t < 0 || t > first) continue;
       if (Math.hypot(dx - rx * t, dz - rz * t) > 3) continue;
       first = t;
-      away = o.d >= d ? -1 : 1;
+      away = (q.seam === undefined ? o.d - q.d : dz * q.tx - dx * q.tz) >= 0 ? -1 : 1;
     }
     return away;
   }

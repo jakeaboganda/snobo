@@ -1,4 +1,5 @@
 import osm from './data/osm.json';
+import { BLUEBIRD } from './lighting.ts';
 import type { SurfaceType } from './surface.ts';
 
 export type Grade = 'beginner' | 'intermediate' | 'advanced';
@@ -36,11 +37,6 @@ export interface Course {
 const runs = osm.runs as Record<string, number[][]>;
 export const OSM_ATTRIBUTION = osm.attribution;
 export const REGION_FEATURES = osm.regions as unknown as Record<string, { pistes: [number, number][][]; lifts: { name: string; type: string; points: [number, number][] }[] } | undefined>;
-
-const BLUEBIRD: Lighting = {
-  skyTop: '#2f74c4', skyHorizon: '#cfe3f3', fog: '#c9dcec', fogDensity: 0.00011,
-  sunColor: '#fff1da', sunIntensity: 3.1, ambient: 1.05, sunAzimuth: 135, sunElevation: 27, snowfall: 0,
-};
 
 export const COURSES: Course[] = [
   {

@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
+import { Idle } from '../render/armIk.ts';
+import type { HandAt } from '../render/Avatar.ts';
+import type { Stance } from '../input/types.ts';
 import type { FirstPersonRig } from '../render/FirstPersonRig.ts';
 import type { Pulse } from './haptics.ts';
 import { neckOf, type P, type PicoInputController, type XrHand, type XrSample } from './PicoInputController.ts';
@@ -46,6 +49,9 @@ export function vignetteFor(s: Pick<RiderState, 'speed' | 'yawRate' | 'fall'>, s
  * A visit through a headset. The floor the wearer stands on (`rig`) is moved and turned about the vertical
  * only; it is never tilted, whatever the slope, the turn or a fall does.
  */
+/** How far the watch sits round the wrist toward the eyes. */
+const WATCH_TILT = (20 * Math.PI) / 180;
+
 export class VrSession {
   readonly rig = new THREE.Group();
   readonly watch = new AlpineWatch();
@@ -88,9 +94,6 @@ export class VrSession {
     this.rays = { left: beam(), right: beam() };
     this.dot = new THREE.Mesh(new THREE.SphereGeometry(0.011, 12, 8), new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false, fog: false, depthTest: false }));
     this.dot.renderOrder = 22; this.dot.visible = false;
-    // Lying on the back of the wrist, readable when the forearm is raised.
-    this.watch.mesh.position.set(-0.012, 0.045, 0.085); this.watch.mesh.rotation.set(-Math.PI / 2 + 0.35, 0, 0);
-    this.grips.left.add(this.watch.mesh);
     this.shade = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 24), new THREE.ShaderMaterial({
       side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false, uniforms: { uDark: { value: 0 } },
       vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
@@ -98,7 +101,7 @@ export class VrSession {
       fragmentShader: 'uniform float uDark; varying vec3 vP; void main(){ float a = degrees(acos(clamp(-normalize(vP).z, -1.0, 1.0))); float r = mix(62.0, 24.0, uDark); gl_FragColor = vec4(0.0, 0.0, 0.0, smoothstep(r, r + 16.0, a) * min(1.0, uDark * 2.5)); }',
     }));
     this.shade.renderOrder = 18; this.shade.frustumCulled = false; this.shade.visible = false;
-    this.rig.add(this.grips.left, this.grips.right, this.rays.left, this.rays.right, this.dot, this.menu.mesh);
+    this.rig.add(this.watch.mesh, this.grips.left, this.grips.right, this.rays.left, this.rays.right, this.dot, this.menu.mesh);
     this.visor.mesh.visible = false;
   }
 
@@ -261,11 +264,44 @@ export class VrSession {
     this.shade.visible = this.dark > 0.02;
   }
 
+  private readonly idle = { left: new Idle(), right: new Idle() };
+
+  /** Lead and trail hand in the world. Null when not tracked or lying on a table. */
+  hands(stance: Stance, dt: number): [HandAt | null, HandAt | null] {
+    const one = (which: 'left' | 'right'): HandAt | null => {
+      const h = this.last?.[which];
+      if (!h || this.idle[which].step(h.pos, dt)) return null;
+      const g = this.grips[which];
+      return { at: this.rig.localToWorld(new THREE.Vector3(h.pos.x, h.pos.y, h.pos.z)), turn: this.rig.getWorldQuaternion(new THREE.Quaternion()).multiply(g.quaternion) };
+    };
+    return stance === 'regular' ? [one('left'), one('right')] : [one('right'), one('left')];
+  }
+
+  /**
+   * Strap the watch to the drawn cuff. It sits up to 20 degrees round toward the wearer's eyes, and its figures turn
+   * a quarter to stay upright when the forearm lies across the body.
+   */
+  wear(w: { at: THREE.Vector3; along: THREE.Vector3; out: THREE.Vector3 }): void {
+    const turn = this.rig.getWorldQuaternion(new THREE.Quaternion());
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(turn);
+    const lying = w.along.dot(right);
+    this.across = Math.abs(lying) > (this.across ? 0.6 : 0.8) ? Math.sign(lying) : 0;
+    const eye = this.rig.localToWorld(this.camera.position.clone()).sub(w.at);
+    eye.addScaledVector(w.along, -eye.dot(w.along)).normalize();
+    const round = Math.atan2(w.out.clone().cross(eye).dot(w.along), w.out.dot(eye));
+    const out = w.out.clone().applyAxisAngle(w.along, Math.max(-WATCH_TILT, Math.min(WATCH_TILT, round)));
+    const m = this.watch.mesh;
+    m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(w.along.clone().cross(out), w.along, out)).premultiply(turn.invert());
+    m.position.copy(this.rig.worldToLocal(w.at.clone()));
+    this.watch.quarter = this.across;
+  }
+  private across = 0;
+
   // --- Panels ---
 
   readouts(r: Readings, now: number, notice: string | null): void {
     r.fps = this.meter.fps; r.ms = this.meter.ms; r.target = this.meter.target;
-    if (this.grips.left.visible) this.watch.show(r, now);
+    this.watch.show(r, now);
     // Notices are shown even to those who ride without the bar.
     const on = !this.menu.open && (this.settings.visor || notice !== null);
     this.visor.mesh.visible = on;

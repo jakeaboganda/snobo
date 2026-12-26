@@ -5,16 +5,20 @@ const BONES = [[LM.lShoulder, LM.rShoulder], [LM.lHip, LM.rHip], [LM.lShoulder, 
 
 /** Mirrored camera view with the tracked skeleton and hip-over-ankle plumb line. */
 export function drawPose(canvas: HTMLCanvasElement, cam: WebcamController, showStats: boolean): void {
-  const { video } = cam.tracker;
-  if (!video.videoWidth) return;
+  const { picture, phone } = cam.tracker;
+  // A phone that sends only landmarks has no picture to show, just the figure.
+  const plain = phone?.mode === 'landmarks';
+  const [vw, vh] = plain ? [cam.pose?.aspect ?? phone.orientation?.width ?? 4, cam.pose ? 1 : phone.orientation?.height ?? 3]
+    : picture instanceof HTMLVideoElement ? [picture.videoWidth, picture.videoHeight] : [picture.width, picture.height];
+  if (!vw || !vh) return;
   const w = canvas.width;
-  const ht = Math.round((w * video.videoHeight) / video.videoWidth);
+  const ht = Math.round((w * vh) / vw);
   if (canvas.height !== ht) canvas.height = ht;
   const g = canvas.getContext('2d')!;
   g.save();
   g.translate(w, 0);
   g.scale(-1, 1);
-  g.drawImage(video, 0, 0, w, ht);
+  if (plain) { g.fillStyle = '#2a4258'; g.fillRect(0, 0, w, ht); } else g.drawImage(picture, 0, 0, w, ht);
   g.fillStyle = 'rgba(11, 24, 38, 0.28)';
   g.fillRect(0, 0, w, ht);
   const p = cam.pose?.image;

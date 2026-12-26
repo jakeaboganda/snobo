@@ -1,4 +1,4 @@
-// Compares the two builds of the simulation. Usage: npm run bench:sim [-- ticks riders condition]
+// Compares the two builds of the simulation. Usage: npm run bench:sim [-- ticks riders condition resort]
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import type { SimEngine } from '../src/engine/SimEngine.ts';
@@ -10,14 +10,22 @@ import { DemoRider } from '../src/drills/DemoRider.ts';
 import { ResortSim, type SimOptions } from '../src/resort/ResortSim.ts';
 import { SnowField } from '../src/snow/SnowField.ts';
 import type { SlopeCondition } from '../src/terrain/micro.ts';
+import { openResort } from '../tests/resorts/open.ts';
 import { coreFor, MODULE, mountainOf } from '../tests/engines.ts';
 
 const ticks = Number(process.argv[2]) || 10_000;
 const riders = Number(process.argv[3]) || 250;
 const slope = (process.argv[4] ?? 'chop') as SlopeCondition;
-const m = mountainOf('joshi-hotel-main');
+const slug = process.argv[5];
+const m = slug ? (await openResort(slug))! : mountainOf('joshi-hotel-main');
+if (m.network) {
+  // The longest run, which has the most of the mountain around it.
+  m.choose([...m.network.pieces].filter((p) => p.run).sort((a, b) => b.s1 - b.s0 - a.s1 + a.s0)[0].id);
+}
 const options: SimOptions = { flow: 'quick', traffic: true, seed: 5, riders, slope };
+const made = performance.now();
 const core = coreFor(m);
+const build = performance.now() - made;
 const engines: SimEngine[] = [new ResortSim(m, { ...DEFAULT_BOARD }, new SnowField(), options), new WasmSim(m, { ...DEFAULT_BOARD }, core, options)];
 const at = m.spline.at(m.runStart + 10);
 const yaw = Math.atan2(at.tx, -at.tz);
@@ -48,7 +56,7 @@ function ride(sim: SimEngine): Result {
   return { mean, p50: took[ticks >> 1], p99: took[Math.floor(ticks * 0.99)], max: took[ticks - 1], frame99: frames[Math.floor(frames.length * 0.99)] };
 }
 
-console.log(`${ticks} ticks at 120 Hz, ${riders} riders, live snow, ${slope}, ${m.course.title}. Best of 3 after a warm-up, in ms.\n`);
+console.log(`${ticks} ticks at 120 Hz, ${riders} riders, live snow, ${slope}, ${m.course.title}${m.network ? ` (${m.network.pieces.length} runs and paths, ${m.route.length} lifts; core built in ${build.toFixed(0)} ms)` : ''}. Best of 3 after a warm-up, in ms.\n`);
 const best = new Map<string, Result>();
 for (const e of engines) ride(e);
 for (let round = 0; round < 3; round++) for (const e of engines) { const r = ride(e); if (!best.has(e.kind) || r.mean < best.get(e.kind)!.mean) best.set(e.kind, r); }

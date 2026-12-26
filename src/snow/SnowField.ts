@@ -2,7 +2,6 @@ import { hyp } from '../math/exact.ts';
 import type { BoardParams } from '../physics/boards.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 import { SURFACES, type SurfaceType } from '../terrain/surface.ts';
-import { icePatch } from './noise.ts';
 
 /** Cells per side (a power of two) and their size in metres. */
 export const SNOW_CELLS = 1024;
@@ -74,7 +73,7 @@ export class SnowField implements SnowSource {
     this.last = s.last && { ...s.last };
   }
 
-  /** Average state of the snow the board is about to meet, moving along (dx, dz). Natural ice included. */
+  /** Average state of the snow the board is about to meet, moving along (dx, dz). */
   sample(x: number, z: number, dx: number, dz: number, surface: SurfaceType): SnowSample {
     const { out, data } = this;
     out.loose = out.compaction = out.trench = 0;
@@ -92,7 +91,7 @@ export class SnowField implements SnowSource {
         scrape += data[k * 4 + 3] / 5;
       }
     }
-    out.ice = clamp01(SURFACES[surface].ice * icePatch(x, z) + scrape * (1 - SURFACES[surface].depth));
+    out.ice = clamp01(scrape * (1 - SURFACES[surface].depth));
     return out;
   }
 

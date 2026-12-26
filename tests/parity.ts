@@ -48,10 +48,11 @@ export function start(sim: SimEngine, m: Mountain): { x: number; z: number; yaw:
 const happened = (s: SimEngine) => JSON.stringify([s.events, s.moments, s.meetings.map((m) => ({ ...m, x: 0, z: 0, speed: 0 })), s.state.failure, s.state.surface, s.state.binding, s.state.washing, s.state.fall && [s.state.fall.kind, s.state.fall.cause, s.state.fall.phase, s.state.fall.side], s.loop && [s.loop.data.phase, s.loop.data.grades, s.loop.data.leg, s.loop.data.runs, s.loop.data.chair, s.loop.mayLoad()]]);
 
 /** Ride both engines side by side with the same input and compare every number, bit for bit. */
-export function compare(id: string, flow: SimOptions['flow'], seed: number, riders: number, seconds: number, slope: SlopeCondition): void {
-  const m = mountainOf(id);
+export function compare(id: string | Mountain, flow: SimOptions['flow'], seed: number, riders: number, seconds: number, slope: SlopeCondition, more: Partial<SimOptions> = {}): { ts: ResortSim; phases: Set<string>; legs: Set<number>; runs: Set<string> } {
+  const m = typeof id === 'string' ? mountainOf(id) : id;
+  const seen = { phases: new Set<string>(), legs: new Set<number>(), runs: new Set<string>() };
   const board = boardParams((['freestyle', 'carve', 'race'] as const)[seed % 3], seed % 2 ? 'goofy' : 'regular');
-  const options: SimOptions = { flow, traffic: true, seed, begin: 'corral', riders, slope };
+  const options: SimOptions = { flow, traffic: true, seed, begin: 'corral', riders, slope, ...more };
   const field = new SnowField();
   const core = coreFor(m);
   const ts = new ResortSim(m, board, field, options);
@@ -65,6 +66,8 @@ export function compare(id: string, flow: SimOptions['flow'], seed: number, ride
     ts.step(c);
     wasm.step(c);
     const a = happened(ts);
+    if (ts.loop) { seen.phases.add(ts.loop.data.phase); seen.legs.add(ts.loop.data.leg); }
+    if (m.network) seen.runs.add(m.network.pieceAt(ts.q.s).id);
     if (a !== happened(wasm)) expect(happened(wasm), `tick ${i}`).toBe(a);
     for (const k of [...STATE_KEYS, ...EXTRA_KEYS]) same(ts.state[k], wasm.state[k], k, i);
     if (i % 20 === 0) {
@@ -83,4 +86,5 @@ export function compare(id: string, flow: SimOptions['flow'], seed: number, ride
   let different = 0;
   for (let i = 0; i < field.data.length; i++) if (field.data[i] !== core.data[i]) different++;
   expect(different).toBe(0);
+  return { ts, ...seen };
 }

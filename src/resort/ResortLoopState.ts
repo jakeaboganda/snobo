@@ -2,6 +2,7 @@ import { atan2, cos, hyp, sin } from '../math/exact.ts';
 import type { RiderControlFrame } from '../input/types.ts';
 import { ONE_FOOT_EDGE, PHYSICS_DT, type Binding, type CarvingPhysics } from '../physics/CarvingPhysics.ts';
 import { LANE_LENGTH, LANE_START, laneR, laneTurn, leaving } from './LiftCrowd.ts';
+import type { Exit } from '../terrain/plan.ts';
 import { HANGER, PLAYER_SEAT, SEATS, type CablePoint, type LiftLine } from './LiftSystem.ts';
 import { LOAD_A, UNLOAD_A } from './stations.ts';
 
@@ -65,7 +66,9 @@ export class ResortLoop {
   readonly events: LoopEvent[] = [];
   private readonly grip: CablePoint = { x: 0, y: 0, z: 0, tx: 0, ty: 0, tz: 0 };
 
-  constructor(readonly route: LiftLine[], private readonly spline: { at(s: number): { x: number; z: number; tx: number; tz: number }; readonly length: number }, private readonly height: (x: number, z: number) => number, readonly seed: number) {
+  constructor(readonly route: LiftLine[], private readonly spline: { at(s: number): { x: number; z: number; tx: number; tz: number }; readonly length: number }, private readonly height: (x: number, z: number) => number, readonly seed: number,
+    /** Where each lift lets people off. */ private readonly exits: readonly Exit[],
+    /** On an open mountain any lift can be taken, from wherever it starts. */ readonly open = false) {
     this.data = ResortLoop.fresh();
   }
 
@@ -83,12 +86,13 @@ export class ResortLoop {
   /** 0..1 up the current lift. */
   get climbed(): number { return clamp((this.data.time - this.data.chair * this.line.interval) / this.line.rideTime, 0, 1); }
 
-  reset(physics: CarvingPhysics, phase: 'BASE_CORRAL_SKATE' | 'RIDING'): void {
+  reset(physics: CarvingPhysics, phase: 'BASE_CORRAL_SKATE' | 'RIDING', leg = 0, s = 1): void {
     this.events.length = 0;
     this.data = ResortLoop.fresh();
     // Somewhere in the middle of the lift's day, different for every seed.
     this.data.time = 600 + (Math.abs(this.seed) % 97) * 1.7;
-    if (phase === 'RIDING') this.dropIn(physics);
+    this.data.leg = leg;
+    if (phase === 'RIDING') this.dropIn(physics, s);
     else this.enterCorral(physics);
   }
 
@@ -103,9 +107,9 @@ export class ResortLoop {
   }
 
   /** Coming off the hill into the corral area. */
-  arrive(physics: CarvingPhysics): void {
+  arrive(physics: CarvingPhysics, leg = 0): void {
     const d = this.data;
-    d.leg = 0;
+    d.leg = leg;
     d.runs++;
     d.grades = [];
     this.go('BASE_CORRAL_SKATE');
@@ -113,6 +117,19 @@ export class ResortLoop {
     const p = base.at(LANE_START, laneR(LANE_START));
     this.glideTo(physics, p, base.yaw, 0.6, 'skate', 'corral');
     this.events.push('arrive');
+  }
+
+  /** The lift whose corral a rider has come to on an open mountain, or -1. Passing by at speed does not count. */
+  reached(x: number, z: number, speed: number): number {
+    if (!this.open || this.data.phase !== 'RIDING' || this.data.t < 5) return -1;
+    let best = -1;
+    let near = speed < 0.8 ? 60 : speed < 3 ? 30 : speed < 7 ? 15 : 0;
+    for (let i = 0; i < this.route.length; i++) {
+      const p = this.route[i].base.at(-10, 6.5);
+      const d = hyp(p.x - x, p.z - z);
+      if (d < near) { near = d; best = i; }
+    }
+    return best;
   }
 
   step(c: RiderControlFrame, physics: CarvingPhysics, dt = PHYSICS_DT): void {
@@ -133,7 +150,7 @@ export class ResortLoop {
   private glideTo(physics: CarvingPhysics, p: { x: number; z: number }, yaw: number, speed: number, binding: Binding, then: Glide['then']): void {
     const s = physics.state;
     const dist = hyp(p.x - s.x, p.z - s.z);
-    const time = clamp((2 * dist) / (s.speed + speed + 1.2), 1.2, 5);
+    const time = clamp((2 * dist) / (s.speed + speed + 1.2), 1.2, this.open ? 5 + dist * 0.1 : 5);
     const k = Math.min(1, (1.3 * dist) / Math.max(0.1, s.speed * time));
     const turn = atan2(sin(yaw - s.yaw), cos(yaw - s.yaw));
     this.data.glide = {
@@ -156,7 +173,7 @@ export class ResortLoop {
     if (g.then === 'corral') this.enterCorral(physics);
     else if (g.then === 'strap') this.go('STRAP_IN');
     else {
-      this.data.leg++;
+      this.data.leg = this.exits[this.data.leg].next;
       this.events.push('transfer');
       this.enterCorral(physics);
     }
@@ -290,9 +307,10 @@ export class ResortLoop {
     if (!s.fall && (a > 10 || Math.abs(r) > 14 || a < -14 || d.t > 45)) {
       d.grades.push(u.falls > 0 ? 'stumble' : u.maxEdge > ONE_FOOT_EDGE * 0.75 ? 'shaky' : 'clean');
       this.events.push('unloaded');
-      if (d.leg < this.route.length - 1) this.glideTo(physics, top.at(19, 5), top.yaw, 1.5, 'one-foot', 'transfer');
+      const exit = this.exits[d.leg];
+      if (exit.next >= 0) this.glideTo(physics, top.at(19, 5), top.yaw, 1.5, 'one-foot', 'transfer');
       else {
-        const p = this.spline.at(1);
+        const p = this.spline.at(exit.s);
         this.glideTo(physics, p, atan2(p.tx, -p.tz), 0, 'one-foot', 'strap');
       }
     }
@@ -303,11 +321,11 @@ export class ResortLoop {
     const s = physics.state;
     for (const t of CLICKS) if (d.t >= t && d.t - dt < t) this.events.push('click');
     physics.carry(s.x, s.z, s.yaw, 0, 0, 0, 'ratchet', Math.min(1, d.t / STRAP_TIME), dt);
-    if (d.t >= STRAP_TIME) this.dropIn(physics);
+    if (d.t >= STRAP_TIME) this.dropIn(physics, this.exits[d.leg].s);
   }
 
-  private dropIn(physics: CarvingPhysics): void {
-    const p = this.spline.at(1);
+  private dropIn(physics: CarvingPhysics, s: number): void {
+    const p = this.spline.at(s);
     this.data.glide = null;
     this.go('RIDING');
     physics.place(p.x, p.z, atan2(p.tx, -p.tz), 2.4);

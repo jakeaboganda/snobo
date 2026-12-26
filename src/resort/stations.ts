@@ -1,7 +1,7 @@
 import { atan2, hyp } from '../math/exact.ts';
 import type { HeightGrid } from '../terrain/DemTerrainField.ts';
 
-export interface Lift { name: string; type: string; points: { x: number; z: number }[] }
+export interface Lift { /** Catalog id, for lifts that come from it. */ id?: string; name: string; type: string; points: { x: number; z: number }[] }
 interface Point { x: number; z: number }
 
 /** Half the distance between the uphill and downhill cables, metres. */
@@ -36,6 +36,15 @@ export class Station {
     const { a, r } = this.local(x, z);
     const p = this.pad;
     return a > p.a0 - margin && a < p.a1 + margin && r > p.r0 - margin && r < p.r1 + margin;
+  }
+  /** Metres beyond the platform's edge, below 0 on it. Corners are rounded, so its groomed snow runs out softly. For drawing only. */
+  beyond(x: number, z: number): number {
+    const { a, r } = this.local(x, z);
+    const p = this.pad;
+    const round = 4;
+    const da = Math.abs(a - (p.a0 + p.a1) / 2) - (p.a1 - p.a0) / 2 - 2 + round;
+    const dr = Math.abs(r - (p.r0 + p.r1) / 2) - (p.r1 - p.r0) / 2 - 2 + round;
+    return Math.hypot(Math.max(0, da), Math.max(0, dr)) + Math.min(0, Math.max(da, dr)) - round;
   }
   /** Where riders strap in, clear of the ramp. */
   get bench(): Point { return this.at(14, (this.exit || 1) * 10); }

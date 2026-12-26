@@ -1,4 +1,4 @@
-import { cos, hyp } from '../math/exact.ts';
+import { hyp } from '../math/exact.ts';
 import type { Agent } from '../traffic/riders.ts';
 import type { Subject, Traffic } from '../traffic/Traffic.ts';
 import type { CarvingPhysics } from './CarvingPhysics.ts';
@@ -52,29 +52,30 @@ export class CollisionResolver {
       const dz = a.z - p.z;
       const dist = hyp(dx, dz);
       const { pass } = a;
-      const ahead = Math.sign(a.s - player.s);
+      const at = traffic.relation(a, player);
+      const ahead = Math.sign(at.ahead);
       if (dist > 14) { pass.side = ahead; pass.near = 99; pass.close = pass.hit = false; continue; }
       pass.near = Math.min(pass.near, dist);
       const rel = hyp(p.vx - a.vx, p.vz - a.vz);
-      if (dist < CONTACT && !pass.hit) { pass.hit = true; this.collide(physics, traffic, a, player, ahead); continue; }
+      if (dist < CONTACT && !pass.hit) { pass.hit = true; this.collide(physics, traffic, a, player, ahead, at.speed); continue; }
       // Coming apart again after getting within arm's reach at speed.
       if (!pass.close && !pass.hit && !p.fall && pass.near < CLOSE_CALL && dist > pass.near + 0.12 && rel > 2.5 && p.speed > 5) {
         pass.close = true;
-        traffic.startle(a, player.d);
+        traffic.startle(a, at.right);
         this.meetings.push({ type: 'close', agent: a.id, x: a.x, z: a.z });
       }
-      if (pass.side === 1 && ahead < 0 && a.s < player.s - 1.5) {
+      if (pass.side === 1 && ahead < 0 && at.ahead < -1.5) {
         pass.side = -1;
         if (!pass.hit && !pass.close && !p.fall && a.act !== 'tumble') this.meetings.push({ type: 'pass', agent: a.id, x: a.x, z: a.z });
       } else if (pass.side === 0) pass.side = ahead;
     }
   }
 
-  private collide(physics: CarvingPhysics, traffic: Traffic, a: Agent, player: Subject, ahead: number): void {
+  private collide(physics: CarvingPhysics, traffic: Traffic, a: Agent, player: Subject, ahead: number, along: number): void {
     const p = physics.state;
     const hit = impact({ x: p.x, z: p.z, vx: p.vx, vz: p.vz, mass: PLAYER_MASS }, a);
     // Whoever was uphill had the view, and the duty to use it.
-    const struck = ahead < 0 && cos(a.rel) * a.speed > player.vs;
+    const struck = ahead < 0 && along > player.vs;
     const fault: FailureCause = a.act === 'parked' ? 'sitter' : struck ? 'struck' : 'uphill';
     const hard = hit.tier === 2;
     const cause = hard || fault === 'sitter' ? fault : 'bump';

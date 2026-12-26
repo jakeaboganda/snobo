@@ -5,14 +5,18 @@ import { GSI_ATTRIBUTION } from '../geo/gsi.ts';
 import { BOARDS, type BoardId } from '../physics/boards.ts';
 import { FAILURE_TEXT, type FailureCause } from '../physics/failures.ts';
 import type { Stance } from '../input/types.ts';
-import { GRADE_LABEL, OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts';
+import { OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts';
 import { CONDITIONS, type SlopeCondition } from '../terrain/micro.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { PngScale } from '../terrain/import.ts';
 import type { Density } from '../traffic/Traffic.ts';
 import type { EngineKind } from '../engine/SimEngine.ts';
 import type { VrSettings } from '../xr/VrSession.ts';
+import { CATALOG_ATTRIBUTION, type ResortArea, type ResortIndexEntry, type RunRecord } from '../resorts/types.ts';
+import { COLOR_OF } from '../terrain/junctions.ts';
 import { h } from './dom.ts';
+import type { Explorer } from './Explorer.ts';
+import { liftLabel, MAP_COLOR, runLabel, type Pick, type TrailMap } from './TrailMap.ts';
 
 export interface Settings {
   course: string;
@@ -37,13 +41,16 @@ export type VrSupport = 'ready' | 'insecure' | 'none' | 'asking';
 
 export interface MenuActions {
   change(s: Partial<Settings>): void;
-  ride(mode: 'keyboard' | 'webcam' | 'vr'): void;
+  ride(mode: 'keyboard' | 'webcam' | 'phone' | 'vr'): void;
   importFiles(files: File[]): void;
+  pick(p: Pick): void;
 }
+/** The resort being looked at, whose heights may still be on their way. */
+export interface ResortChoice { entry: ResortIndexEntry; area: ResortArea | null; pick: Pick }
 
 const KEYS: [string, string][] = [
   ['A / D', 'Heel / toe edge'], ['W / S', 'Weight to nose / tail'], ['Space', 'Retract knees to unweight'], ['Shift', 'Crouch, release to pop'],
-  ['Q / E', 'Twist shoulders'], ['V', 'Camera'], ['C', 'Keyboard or webcam'], ['R', 'Back to the top'], ['Tab', 'Fast-forward the lift'], ['Enter', 'Skip to the unload ramp'], ['T', 'Last run report'], ['H', 'Hide HUD'], ['G', 'Horizon roll'], ['M', 'Mute'], ['Esc', 'Pause'],
+  ['Q / E', 'Twist shoulders'], ['V', 'Camera'], ['C', 'Keyboard or webcam'], ['R', 'Back to the top'], ['L', 'To the nearest lift (whole resorts)'], ['Tab', 'Fast-forward the lift'], ['Enter', 'Skip to the unload ramp'], ['T', 'Last run report'], ['H', 'Hide HUD'], ['G', 'Horizon roll'], ['M', 'Mute'], ['Esc', 'Pause'],
 ];
 
 function radios<T extends string>(name: string, options: [T, string][], value: T, on: (v: T) => void): HTMLElement {
@@ -78,25 +85,53 @@ function profile(m: Mountain): HTMLElement {
   return wrap;
 }
 
-export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, vr: VrSupport, act: MenuActions): void {
+/** Height along a run as the catalog has it, for before the terrain itself is here. */
+function sketch(r: RunRecord): HTMLElement {
+  const hi = Math.max(...r.profileM);
+  const lo = Math.min(...r.profileM);
+  const n = r.profileM.length - 1;
+  const d = r.profileM.map((y, i) => `${((i / n) * 300).toFixed(1)} ${(8 + ((hi - y) / (hi - lo || 1)) * 62).toFixed(1)}`).join('L');
+  const wrap = h('div.profile');
+  wrap.innerHTML = `<svg viewBox="0 0 300 76" preserveAspectRatio="none" aria-hidden="true"><path class="p-fill" d="M0 76L${d}L300 76Z"/><path class="p-line" d="M${d}"/></svg>`;
+  wrap.append(h('dl.facts', {}, ...([['Length', `${(r.lengthM / 1000).toFixed(2)} km`], ['Vertical', `${Math.round(r.topM - r.bottomM)} m`], ['Steepest', `${Math.round(r.maxPitchDeg)}°`], ['Width', `${Math.round(r.estimatedWidthM)} m`]] as const)
+    .map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))));
+  return wrap;
+}
+
+function resortDetail(c: ResortChoice, m: Mountain | null, map: TrailMap, act: MenuActions): HTMLElement[] {
+  const { entry: e, area, pick } = c;
+  const head = [h('p.jp', {}, `${e.nameJa}, ${e.prefecture}`), h('h2', {}, e.nameEn),
+    h('p.focus', {}, `${e.runCount} runs and ${e.liftCount} lifts, ${e.totalPisteKm.toFixed(0)} km in all, from ${e.maxElevM} m down to ${e.minElevM} m.`)];
+  if (!area) return [...head, h('div.profile.loading', {}, 'Opening the trail map…')];
+  map.show(area);
+  map.select(pick);
+  if (m?.area === area) map.relief(m);
+  const run = area.runs.find((r) => r.id === pick.run);
+  const lift = area.lifts.find((l) => l.id === pick.lift);
+  const runs = area.runs.filter((r) => !r.connector && (r.nameEn || r.nameJa) && !r.neighbour).sort((a, b) => b.lengthM - a.lengthM);
+  const lifts = area.lifts.filter((l) => l.liftType !== 'drag_lift').sort((a, b) => b.topM - a.topM);
+  const select = h('select', { onchange: (ev) => { const [k, id] = (ev.target as HTMLSelectElement).value.split('|'); act.pick(k === 'run' ? { run: id } : { lift: id }); }, attrs: { 'aria-label': 'Start' } },
+    h('optgroup', { label: 'Runs, longest first' }, ...(run && !runs.includes(run) ? [run, ...runs] : runs).map((r) => h('option', { value: `run|${r.id}`, selected: r === run }, `${runLabel(r)}, ${(r.lengthM / 1000).toFixed(1)} km`))),
+    h('optgroup', { label: 'Lifts, highest first' }, ...lifts.map((l) => h('option', { value: `lift|${l.id}`, selected: l === lift }, liftLabel(l)))));
+  select.dataset.key = 'start';
+  return [...head, map.root,
+    h('div.start', {}, run ? h('i.dot', { style: `background:${MAP_COLOR[COLOR_OF[run.difficulty]]}` }) : null, h('label', {}, h('span', {}, 'Start at'), select)),
+    run ? sketch(run) : h('p.focus', {}, lift ? 'Ride up this lift, or drop in from its top.' : 'Choose a run or a lift on the map.')];
+}
+
+/** The slope list stays in place; everything beside it is drawn afresh. */
+export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, vr: VrSupport, act: MenuActions, explorer: Explorer, map: TrailMap, resort: ResortChoice | null, progress: HTMLElement | null): void {
   const course = courses.find((c) => c.id === s.course) ?? courses[0];
   const board = BOARDS.find((b) => b.id === s.board) ?? BOARDS[1];
-  const picker = h('input', { type: 'file', multiple: true, accept: '.f32,.json,.tif,.tiff,.png', hidden: true, onchange: () => { if (picker.files?.length) act.importFiles([...picker.files]); picker.value = ''; } });
   const focusKey = (document.activeElement as HTMLElement | null)?.dataset.key;
-  root.replaceChildren(
-    h('header.menu-head', {}, h('h1', {}, 'Carving Trainer'), h('p', {}, 'Real Japanese slopes, steered only by your edges.')),
-    h('nav.courses', { attrs: { 'aria-label': 'Slopes' } }, ...courses.map((c) => {
-      const b = h('button.course', { type: 'button', onclick: () => act.change({ course: c.id }), attrs: { 'aria-pressed': String(c.id === course.id) } },
-        h('span.grade', { style: `background:${GRADE_LABEL[c.grade].color}`, title: GRADE_LABEL[c.grade].en }, GRADE_LABEL[c.grade].jp),
-        h('span.course-name', {}, h('b', {}, c.title), h('small', {}, c.resort)));
-      b.dataset.key = c.id;
-      return b;
-    }), h('button.import', { type: 'button', onclick: () => picker.click() }, 'Import terrain…', h('small', {}, 'Drop .f32 + .meta.json, GeoTIFF or 16-bit PNG')), picker),
+  if (explorer.root.parentElement !== root) root.replaceChildren(h('header.menu-head', {}, h('h1', {}, 'Snobo ', h('span', { lang: 'ja' }, 'スノボー')), h('p', {}, 'Real Japanese slopes, steered only by your edges.')), explorer.root);
+  explorer.select(resort?.entry.slug ?? course.id);
+  while (root.children.length > 2) root.lastElementChild!.remove();
+  root.append(
     h('section.detail', {},
-      h('p.jp', {}, course.titleJp),
-      h('h2', {}, course.title),
-      h('p.focus', {}, course.focus),
-      m ? profile(m) : h('div.profile.loading', {}, 'Shaping the terrain…'),
+      ...(resort ? resortDetail(resort, m, map, act) : [h('p.jp', {}, course.titleJp), h('h2', {}, course.title), h('p.focus', {}, course.focus), m ? profile(m) : h('div.profile.loading', {}, 'Shaping the terrain…')]),
+      progress,
+      resort && status ? h('p.status', { attrs: { role: 'alert' } }, status) : null,
       m?.procedural ? h('p.notice', {}, 'Procedural Fallback — run npm run fetch-dem for GSI 5m LiDAR') : null,
       h('div.modes', { attrs: { role: 'radiogroup', 'aria-label': 'Training mode' } }, ...DRILLS.map((d) =>
         h('button', { type: 'button', onclick: () => act.change({ drill: d.id }), attrs: { role: 'radio', 'aria-checked': String(d.id === s.drill) } }, h('b', {}, d.title), h('small', {}, d.summary)))),
@@ -113,13 +148,14 @@ radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (
       h('div.go', {},
         h('button.primary', { type: 'button', disabled: !m, onclick: () => act.ride('keyboard') }, 'Ride with keyboard'),
         h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam'),
+        h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('phone') }, 'Use phone camera (LAN)'),
         vr === 'ready' ? h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('vr') }, 'Enter VR (Pico 4 / WebXR)') : null),
       vr === 'insecure' || vr === 'none' ? h('p.board-note', {}, 'No headset here. For VR, run npm run dev:vr on this PC and open the address it prints in the headset\'s browser.') : null,
-      h('p.status', { attrs: { role: 'status' } }, status)),
+      h('p.status', { attrs: { role: 'status' } }, resort ? '' : status)),
     h('footer.credits', {},
       h('div.engine', {}, h('span', {}, 'Simulation'), radios('Simulation', [['wasm', 'Blood (WebAssembly)'], ['ts', 'TypeScript']], s.engine, (v) => act.change({ engine: v }))),
       h('dl.keys', {}, ...KEYS.map(([k, v]) => h('div', {}, h('dt', {}, k), h('dd', {}, v)))),
-      h('p', {}, `${GSI_ATTRIBUTION}. Pistes and lifts ${OSM_ATTRIBUTION}. Webcam video never leaves this computer.`)),
+      h('p', {}, `${GSI_ATTRIBUTION}. Pistes and lifts ${OSM_ATTRIBUTION}. ${CATALOG_ATTRIBUTION}. Webcam and phone video never leaves your own network.`)),
   );
   if (focusKey) root.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
 }
@@ -130,6 +166,15 @@ export function renderPause(root: HTMLElement, act: { resume(): void; restart():
     h('button.secondary', { onclick: act.restart }, 'Quick reset to the top'),
     act.recalibrate ? h('button.secondary', { onclick: act.recalibrate }, 'Recalibrate webcam') : null,
     h('button.secondary', { onclick: act.finish }, 'End run and see report'),
+    h('button.quiet', { onclick: act.menu }, 'Choose another slope'))));
+  root.querySelector('button')!.focus();
+}
+
+/** The run waits here until the phone's pictures come again; nothing needs pressing. */
+export function renderPhoneLost(root: HTMLElement, act: { pair(): void; keyboard(): void; menu(): void }): void {
+  root.replaceChildren(h('div.panel', { attrs: { role: 'alert' } }, h('h2', {}, 'Tracking Lost — Reconnecting Phone...'), h('p', {}, 'The run is paused and carries on by itself once the phone is back.'), h('div.actions', {},
+    h('button.primary', { onclick: act.pair }, 'Show the QR code'),
+    h('button.secondary', { onclick: act.keyboard }, 'Use the keyboard'),
     h('button.quiet', { onclick: act.menu }, 'Choose another slope'))));
   root.querySelector('button')!.focus();
 }

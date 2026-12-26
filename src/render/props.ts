@@ -4,30 +4,13 @@ import type { Gate } from '../drills/drills.ts';
 import { GRADE_LABEL } from '../terrain/courses.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import { atmospheric } from './atmosphere.ts';
+import { OpenForest } from './OpenForest.ts';
+import { OpenProps } from './OpenProps.ts';
+import { random } from './random.ts';
+import { box, FONT, tint } from './shapes.ts';
+import { kindAt, kindsOf } from './trees.ts';
 import { bake, moves } from './bake.ts';
-import { Forest, type TreeSpot } from './Forest.ts';
-
-export function random(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-export function tint(g: THREE.BufferGeometry, color: string | ((x: number, y: number, z: number) => THREE.Color)): THREE.BufferGeometry {
-  const flat = g.index ? g.toNonIndexed() : g;
-  flat.deleteAttribute('uv');
-  const p = flat.getAttribute('position');
-  const out = new Float32Array(p.count * 3);
-  const fixed = typeof color === 'string' ? new THREE.Color(color) : null;
-  for (let i = 0; i < p.count; i++) (fixed ?? (color as (x: number, y: number, z: number) => THREE.Color)(p.getX(i), p.getY(i), p.getZ(i))).toArray(out, i * 3);
-  flat.setAttribute('color', new THREE.BufferAttribute(out, 3));
-  return flat;
-}
-export const box = (w: number, h: number, d: number, x: number, y: number, z: number, color: string) => tint(new THREE.BoxGeometry(w, h, d).translate(x, y, z), color);
+import { bakeTreeShade, Forest, type ShadeMap, type TreeSpot } from './Forest.ts';
 
 /** A bilingual trail board. */
 export function signTexture(jp: string, en: string, bg: string): THREE.CanvasTexture {
@@ -43,7 +26,7 @@ export function signTexture(jp: string, en: string, bg: string): THREE.CanvasTex
   g.textAlign = 'center';
   g.textBaseline = 'middle';
   const fit = (text: string, size: number, weight: number, y: number) => {
-    do g.font = `${weight} ${size}px "Barlow Semi Condensed", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", sans-serif`;
+    do g.font = `${weight} ${size}px ${FONT}`;
     while (g.measureText(text).width > 450 && (size -= 4) > 16);
     g.fillText(text, 256, y);
   };
@@ -55,39 +38,75 @@ export function signTexture(jp: string, en: string, bg: string): THREE.CanvasTex
   return tex;
 }
 
+/** A bamboo pole with red and yellow stripes. */
+function poleGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < 7; i++) {
+    parts.push(tint(new THREE.CylinderGeometry(0.035, 0.035, 0.36, 6, 1, true).translate(0, 0.18 + i * 0.36, 0), i % 2 ? '#e8462f' : '#f3d36a'));
+    parts.push(tint(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 6).translate(0, 0.36 + i * 0.36, 0), '#7f6a35'));
+  }
+  return mergeGeometries(parts);
+}
+
+type Carrier = 'chair' | 'cabin' | 'drag';
+
 export class Props {
   readonly group = new THREE.Group();
-  private readonly moving: { gondola: boolean; count: number; path: { at: (s: number) => THREE.Vector3; length: number }; spacing: number; speed: number; drop: number }[] = [];
+  private readonly moving: { kind: Carrier; count: number; path: { at: (s: number) => THREE.Vector3; length: number }; spacing: number; speed: number; drop: number }[] = [];
   readonly forest: Forest;
   /** Chairs and cabins of all those lifts, one mesh for each kind. */
-  private readonly carriers: { mesh: THREE.InstancedMesh; gondola: boolean }[] = [];
+  private readonly carriers: { mesh: THREE.InstancedMesh; kind: Carrier }[] = [];
   private gateMeshes: THREE.Group[] = [];
   private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
   private readonly disposables: { dispose(): void }[] = [this.solid];
   private readonly tmp = new THREE.Matrix4();
 
-  constructor(private readonly m: Mountain, renderer: THREE.WebGLRenderer) {
-    this.forest = new Forest(this.trees(), m.course.lighting.snowfall ? 1100 : 2000, renderer);
+  /** Forest, poles and signs of a whole resort, which come and go with the viewer. */
+  private readonly woods: OpenForest | null = null;
+  private readonly open: OpenProps | null = null;
+  /** Shadows of the trees. */
+  readonly shade: ShadeMap;
+
+  constructor(private readonly m: Mountain, private readonly renderer: THREE.WebGLRenderer, sun: THREE.Vector3) {
+    if (m.network) {
+      const hotel = this.hotelSpot();
+      this.woods = new OpenForest(m, sun, renderer, hotel && { ...hotel, r: 62 });
+      this.forest = this.woods.forest;
+      this.shade = this.woods.shade;
+      const pole = poleGeometry();
+      this.disposables.push(pole);
+      this.open = new OpenProps(m, this.solid, pole);
+    } else {
+      const spots = this.trees();
+      this.forest = new Forest(kindsOf(m.biome), spots.length, m.course.lighting.snowfall ? 1100 : 2000, renderer);
+      this.forest.plant('all', spots);
+      this.forest.commit();
+      this.shade = bakeTreeShade(spots, m.field, sun);
+      this.poles();
+      this.signs();
+    }
     this.group.add(this.forest.group);
-    this.poles();
-    this.signs();
     // The lifts the player rides are drawn by LiftScenery.
     for (const l of m.lifts) if (!m.route.some((r) => r.lift === l)) this.lift(l.type, l.points);
-    for (const gondola of [false, true]) {
-      const count = this.moving.reduce((n, l) => n + (l.gondola === gondola ? l.count : 0), 0);
+    for (const kind of ['chair', 'cabin', 'drag'] as const) {
+      const count = this.moving.reduce((n, l) => n + (l.kind === kind ? l.count : 0), 0);
       if (!count) continue;
-      const geo = gondola
+      const geo = kind === 'cabin'
         ? mergeGeometries([box(1.9, 1.9, 2.3, 0, -3.4, 0, '#c8352b'), box(1.94, 0.85, 1.9, 0, -3.1, 0, '#23303d'), box(1.5, 0.85, 2.34, 0, -3.1, 0, '#23303d'), box(1.98, 0.16, 2.4, 0, -2.38, 0, '#f2f5f8'), box(0.09, 2.4, 0.09, 0, -1.2, 0, '#444d57')])
+        : kind === 'drag' ? mergeGeometries([box(0.05, 2.5, 0.05, 0, -1.25, 0, '#59656f'), box(0.9, 0.07, 0.07, 0, -2.5, 0, '#2d3a48')])
         : mergeGeometries([box(2.3, 0.1, 0.55, 0, -2.9, 0, '#2d3a48'), box(2.3, 0.6, 0.08, 0, -2.55, -0.28, '#2d3a48'), box(0.07, 2.7, 0.07, 0, -1.3, -0.28, '#59656f')]);
       this.disposables.push(geo);
       const mesh = moves(new THREE.InstancedMesh(geo, this.solid, count));
       mesh.frustumCulled = false;
       this.group.add(mesh);
-      this.carriers.push({ mesh, gondola });
+      this.carriers.push({ mesh, kind });
     }
     if (m.course.region === 'akakura-kanko' && m.projection) this.hotel();
     this.disposables.push(...bake(this.group, this.solid));
+    if (this.open) this.group.add(this.open.group);
   }
+
+  set lite(on: boolean) { if (this.woods) this.woods.lite = on; else this.forest.lite = on; }
 
   private h(x: number, z: number): number { return this.m.field.getHeightAt(x, z); }
 
@@ -117,7 +136,7 @@ export class Props {
       const y = this.h(x, z);
       if (y > 1720) return; // above the treeline
       const width = 0.6 + rnd() * 0.75;
-      spots.push({ x, y: y - 0.25, z, turn: rnd() * 6.28, width, height: width * (0.9 + rnd() * 0.35), birch: rnd() < 0.3, tone: rnd() });
+      spots.push({ x, y: y - 0.25, z, turn: rnd() * 6.28, width, height: width * (0.9 + rnd() * 0.35), kind: kindAt(m.biome, y, m.offPisteDistance(x, z) - m.course.powderWidth, rnd), tone: rnd() });
     };
     // Dense forest beside the run, thinning with distance.
     const step = 5;
@@ -150,12 +169,7 @@ export class Props {
   /** Striped bamboo boundary poles down both sides. */
   private poles(): void {
     const { spline } = this.m;
-    const parts: THREE.BufferGeometry[] = [];
-    for (let i = 0; i < 7; i++) {
-      parts.push(tint(new THREE.CylinderGeometry(0.035, 0.035, 0.36, 6, 1, true).translate(0, 0.18 + i * 0.36, 0), i % 2 ? '#e8462f' : '#f3d36a'));
-      parts.push(tint(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 6).translate(0, 0.36 + i * 0.36, 0), '#7f6a35'));
-    }
-    const geo = mergeGeometries(parts);
+    const geo = poleGeometry();
     this.disposables.push(geo);
     const n = Math.floor(spline.length / 14);
     const mesh = moves(new THREE.InstancedMesh(geo, this.solid, n * 2));
@@ -216,15 +230,16 @@ export class Props {
 
   private lift(type: string, line: { x: number; z: number }[]): void {
     const { m } = this;
-    const gondola = type === 'gondola';
-    const height = gondola ? 14 : 9;
+    const gondola = type === 'gondola' || type === 'ropeway';
+    const drag = type === 'drag_lift';
+    const height = gondola ? 14 : drag ? 5 : 9;
     // Drop crowded survey points so towers stay plausibly spaced.
     const pts = line.filter((p, i) => {
       if (i === 0 || i === line.length - 1) return true;
       const prev = line[i - 1];
       return Math.hypot(p.x - prev.x, p.z - prev.z) > 28;
     });
-    const tops = pts.map((p, i) => new THREE.Vector3(p.x, this.h(p.x, p.z) + (i === 0 || i === pts.length - 1 ? 5 : height), p.z));
+    const tops = pts.map((p, i) => new THREE.Vector3(p.x, this.h(p.x, p.z) + (i === 0 || i === pts.length - 1 ? (drag ? 4 : 5) : height), p.z));
     // Lift the cable where convex terrain would push it into the snow.
     const samples: THREE.Vector3[] = [];
     for (let i = 1; i < tops.length; i++) {
@@ -234,7 +249,7 @@ export class Props {
       for (let k = i === 1 ? 0 : 1; k <= n; k++) {
         const t = k / n;
         const p = a.clone().lerp(b, t);
-        p.y = Math.max(p.y - 4 * t * (1 - t) * a.distanceTo(b) * 0.018, this.h(p.x, p.z) + 4.5);
+        p.y = Math.max(p.y - 4 * t * (1 - t) * a.distanceTo(b) * 0.018, this.h(p.x, p.z) + (drag ? 3.6 : 4.5));
         samples.push(p);
       }
     }
@@ -244,7 +259,7 @@ export class Props {
     if (length < 60) return;
     const dir = tops[tops.length - 1].clone().sub(tops[0]).setY(0).normalize();
     const right = new THREE.Vector3(-dir.z, 0, dir.x);
-    const gauge = gondola ? 2.6 : 2.1;
+    const gauge = gondola ? 2.6 : drag ? 1.2 : 2.1;
 
     const lineMat = new THREE.LineBasicMaterial({ color: '#66727f' });
     this.disposables.push(lineMat);
@@ -263,6 +278,7 @@ export class Props {
     const q = { s: 0, d: 0, tx: 0, tz: 0 };
     const stand = tops.filter((t) => {
       m.spline.nearest(t.x, t.z, q);
+      if (m.network) return m.spline.beyond(q) > -1.5;
       return !(Math.abs(q.d) < halfWidth - 2 && q.s > 2 && q.s < runLength - 2); // never plant steel mid-run
     });
     const towers = new THREE.InstancedMesh(towerGeo, this.solid, stand.length);
@@ -276,7 +292,7 @@ export class Props {
     towers.castShadow = arms.castShadow = true;
     this.group.add(towers, arms);
 
-    const spacing = gondola ? 95 : 32;
+    const spacing = gondola ? 95 : drag ? 24 : 32;
     const perSide = Math.floor(length / spacing);
     if (!perSide) return;
     let cursor = 1;
@@ -290,7 +306,7 @@ export class Props {
       const t = (u - cum[cursor - 1]) / (cum[cursor] - cum[cursor - 1] || 1);
       return samples[cursor - 1].clone().lerp(samples[cursor], t).addScaledVector(right, back ? -gauge : gauge);
     };
-    this.moving.push({ gondola, count: perSide * 2, path: { at, length: length * 2 }, spacing: (length * 2) / (perSide * 2), speed: gondola ? 5 : 3.2, drop: yaw });
+    this.moving.push({ kind: gondola ? 'cabin' : drag ? 'drag' : 'chair', count: perSide * 2, path: { at, length: length * 2 }, spacing: (length * 2) / (perSide * 2), speed: gondola ? 5 : drag ? 2.6 : 3.2, drop: yaw });
   }
 
   /** The red-roofed hotel, a simplified original massing at its surveyed position beside Hotel Main. */
@@ -359,20 +375,22 @@ export class Props {
   }
 
   update(time: number, camera: THREE.Vector3): void {
-    for (const { mesh, gondola } of this.carriers) {
+    for (const { mesh, kind } of this.carriers) {
       let k = 0;
       for (const l of this.moving) {
-        if (l.gondola !== gondola) continue;
+        if (l.kind !== kind) continue;
         for (let i = 0; i < l.count; i++) mesh.setMatrixAt(k++, this.tmp.makeRotationY(l.drop).setPosition(l.path.at((i * l.spacing + time * l.speed) % l.path.length)));
       }
       mesh.instanceMatrix.needsUpdate = true;
     }
-    this.forest.update(camera);
+    if (this.woods) this.woods.update(this.renderer, camera); else this.forest.update(camera);
+    this.open?.update(camera);
   }
 
   dispose(): void {
     this.setGates([]);
-    this.forest.dispose();
+    if (this.woods) this.woods.dispose(); else this.forest.dispose();
+    this.open?.dispose();
     this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
     for (const d of this.disposables) d.dispose();
   }

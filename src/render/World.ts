@@ -12,13 +12,13 @@ import { CameraRig } from './CameraRig.ts';
 import { Sun } from './cascades.ts';
 import { Crowd } from './Crowd.ts';
 import { LiftScenery, type LiftView } from './LiftScenery.ts';
-import { bakeTreeShade } from './Forest.ts';
+import { OpenTerrain } from './OpenTerrain.ts';
 import { createSnowfall, Spray } from './particles.ts';
 import { Pipeline } from './Pipeline.ts';
 import { Props } from './props.ts';
 import { SnowGrid } from './snowGrid.ts';
 import { SnowTrack } from './SnowTrack.ts';
-import { createBackdrop, TerrainMesh } from './TerrainMesh.ts';
+import { createBackdrop, TerrainMesh, type Ground } from './TerrainMesh.ts';
 import type { VrSession } from '../xr/VrSession.ts';
 
 const RAD = Math.PI / 180;
@@ -40,7 +40,7 @@ export class World {
   props: Props | null = null;
   private lifts: LiftScenery | null = null;
   private readonly crowd = new Crowd();
-  private terrain: TerrainMesh | null = null;
+  private terrain: Ground | null = null;
   private track: SnowTrack | null = null;
   private readonly spray = new Spray();
   /** Snow thrown up by everyone else. */
@@ -126,7 +126,8 @@ export class World {
   private thin(): void {
     const on = !!this.vr;
     if (this.terrain) this.terrain.lite = on;
-    if (this.props) this.props.forest.lite = on;
+    if (this.props) this.props.lite = on;
+    if (this.lifts) this.lifts.lite = on;
     this.backdrop?.geometry.userData.lite(on);
   }
 
@@ -179,7 +180,7 @@ export class World {
     this.sky.material.uniforms.uOvercast.value = l.snowfall ? 1 : 0;
     shared.uClear.value = l.snowfall ? 0 : 1;
     shared.uHaze.value.set(l.snowfall ? l.fog : l.sunColor);
-    shared.uHazeBase.value = m.field.getHeightAt(m.spline.xs[m.spline.count - 1], m.spline.zs[m.spline.count - 1]);
+    shared.uHazeBase.value = m.network ? Math.min(...m.network.pieces.map((p) => m.field.getHeightAt(m.spline.xs[p.hi], m.spline.zs[p.hi]))) : m.field.getHeightAt(m.spline.xs[m.spline.count - 1], m.spline.zs[m.spline.count - 1]);
     this.sun.set(l.sunColor, l.sunIntensity * (l.snowfall ? 0.92 : 1.3));
     this.hemi.intensity = l.ambient * (l.snowfall ? 0.5 : 0.2);
     // Under cloud the light is neutral; under clear sky it is blue from above.
@@ -190,16 +191,17 @@ export class World {
     this.sunDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
     this.snowfall.visible = l.snowfall > 0;
 
-    this.terrain = new TerrainMesh(m, this.grid.uniforms, this.renderer);
+    this.terrain = new (m.network ? OpenTerrain : TerrainMesh)(m, this.grid.uniforms, this.renderer);
     this.grid.uniforms.uIce.value = SURFACES[m.course.surface].ice;
     this.backdrop = createBackdrop(m);
-    this.props = new Props(m, this.renderer);
+    this.props = new Props(m, this.renderer, this.sunDir);
     this.lifts = new LiftScenery(m);
     this.track = new SnowTrack((x, z) => this.terrain!.renderedHeight(x, z), this.fog, this.grid.uniforms);
     this.scene.add(this.terrain.group, this.backdrop, this.props.group, this.lifts.group, this.track.mesh);
     if (this.vr) this.thin();
-    this.terrain.setShade(bakeTreeShade(this.props.forest.spots, m.field, this.sunDir));
-    this.courseId = m.course.id;
+    this.terrain.setShade(this.props.shade);
+    // The sky is the same over all runs of a resort.
+    this.courseId = m.area?.slug ?? m.course.id;
     this.reflectSky(this.courseId);
     this.pipeline.compile(this.scene, this.rig.camera);
   }
@@ -266,11 +268,15 @@ export class World {
     const first = !!vr || (this.rig.mode === 'first' && !s.fall);
     if (vr) {
       if (s.fall) this.eye.copy(this.pos).y += 1.15;
+      // Eyes are in front of the spine, over the toes, not inside the coat.
+      else this.eye.addScaledVector(this.avatar.facing, 0.06);
       this.rig.eyes.update(s, this.eye, this.pos.y, dt, !!s.fall);
       vr.place(this.rig.eyes, s, dt);
+      this.avatar.holdHands(vr.hands(stance, dt), dt);
+      vr.wear(this.avatar.wrist());
       const eye = this.renderer.xr.getCamera().cameras[0];
       this.grains(eye?.viewport ? (eye.viewport.w * eye.projectionMatrix.elements[5]) / 2 : 900);
-    } else this.rig.update(s, this.pos, this.eye, height, dt, first);
+    } else { this.rig.eyes.front.copy(this.avatar.facing); this.avatar.holdHands([null, null], dt); this.rig.update(s, this.pos, this.eye, height, dt, first); }
     this.rig.camera.getWorldPosition(this.seen);
     this.avatar.setFirstPerson(first);
     this.spray.update(s, dt, SURFACES[s.surface].depth);

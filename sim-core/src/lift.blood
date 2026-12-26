@@ -19,6 +19,8 @@ pub struct Lift {
     base: Station, top: Station, length: f64, circuit: f64, period: f64, interval: f64, ride_time: f64,
     load_s: f64, unload_s: f64, load_clock: f64,
     px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>, cum: Vec<f64>, clock: Vec<f64>, towers: Vec<f64>,
+    /// Another lift that starts right at the top, or -1, and where riders set off down the hill.
+    next: f64, out_s: f64,
 }
 
 pub fn read_lift(mut r: Reader, data: [f64]) -> Lift {
@@ -38,7 +40,9 @@ pub fn read_lift(mut r: Reader, data: [f64]) -> Lift {
     let cum = r.list(data)
     let clock = r.list(data)
     let towers = r.list(data)
-    Lift { base, top, length, circuit, period, interval, ride_time, load_s, unload_s, load_clock, px, py, pz, cum, clock, towers }
+    let next = r.next(data)
+    let out_s = r.next(data)
+    Lift { base, top, length, circuit, period, interval, ride_time, load_s, unload_s, load_clock, px, py, pz, cum, clock, towers, next, out_s }
 }
 
 @overflow(wrap)
@@ -212,18 +216,31 @@ pub fn Loop.enter_corral(mut d: Loop, w: World, mut p: Rider) {
 }
 
 /// Coming off the hill into the corral area.
-pub fn Loop.arrive(mut d: Loop, w: World, mut p: Rider) {
-    d.leg = 0
+pub fn Loop.arrive(mut d: Loop, w: World, mut p: Rider, leg: u64) {
+    d.leg = leg
     d.runs += 1
     d.grades.clear()
     d.go(CORRAL)
-    let base = w.route[0].base
-    d.glide_to(p, base.at(LANE_START, lane_r(LANE_START)), base.yaw(), 0.6, SKATE, TO_CORRAL)
+    let base = w.route[leg].base
+    d.glide_to(w, p, base.at(LANE_START, lane_r(LANE_START)), base.yaw(), 0.6, SKATE, TO_CORRAL)
     d.events.push(LV_ARRIVE)
 }
 
-pub fn Loop.drop_in(mut d: Loop, w: World, mut p: Rider) {
-    let at = w.piste.at(1.0, 0.0)
+/// The lift whose corral a rider has come to on an open mountain, or -1. Passing by at speed does not count.
+pub fn Loop.reached(d: Loop, w: World, x: f64, z: f64, speed: f64) -> i64 {
+    if !w.piste.open() || d.phase != RIDING || d.t < 5.0 { return -1 }
+    let best: i64 = -1
+    let near: f64 = if speed < 0.8 { 60.0 } else if speed < 3.0 { 30.0 } else if speed < 7.0 { 15.0 } else { 0.0 }
+    for i in 0..w.route.len() {
+        let p = w.route[i].base.at(-10.0, 6.5)
+        let far = hyp(p.x - x, p.z - z)
+        if far < near { near = far; best = i.to_i64() }
+    }
+    best
+}
+
+pub fn Loop.drop_in(mut d: Loop, w: World, mut p: Rider, s: f64) {
+    let at = w.piste.at(s, 0.0)
     d.glide = Glide {}
     d.go(RIDING)
     p.place(w, at.x, at.z, atan2(at.tx, -at.tz), 2.4, STRAPPED)
@@ -242,9 +259,9 @@ pub fn Loop.step(mut d: Loop, w: World, mut p: Rider, mut field: Snow, mut data:
 }
 
 /// Coast smoothly from here to somewhere, arriving with a heading and a speed.
-fn Loop.glide_to(mut d: Loop, s: Rider, to: Point, yaw: f64, speed: f64, binding: i32, then: i32) {
+fn Loop.glide_to(mut d: Loop, w: World, s: Rider, to: Point, yaw: f64, speed: f64, binding: i32, then: i32) {
     let dist = hyp(to.x - s.x, to.z - s.z)
-    let time = clamp((2.0 * dist) / (s.speed + speed + 1.2), 1.2, 5.0)
+    let time = clamp((2.0 * dist) / (s.speed + speed + 1.2), 1.2, if w.piste.open() { 5.0 + dist * 0.1 } else { 5.0 })
     let k = fmin(1.0, (1.3 * dist) / fmax(0.1, s.speed * time))
     d.glide = Glide {
         on: true, x0: s.x, z0: s.z, x1: to.x, z1: to.z, mx0: s.vx * time * k, mz0: s.vz * time * k,
@@ -274,7 +291,7 @@ fn Loop.step_glide(mut d: Loop, w: World, mut p: Rider) {
     if g.then == TO_CORRAL { d.enter_corral(w, mut p) }
     else if g.then == TO_STRAP { d.go(STRAPPING) }
     else {
-        d.leg += 1
+        d.leg = w.route[d.leg].next.to_u64()
         d.events.push(LV_TRANSFER)
         d.enter_corral(w, mut p)
     }
@@ -413,10 +430,10 @@ fn Loop.unload(mut d: Loop, w: World, mut p: Rider, mut field: Snow, mut data: [
     if p.fall.kind < 0 && (at.a > 10.0 || at.r.abs() > 14.0 || at.a < -14.0 || d.t > 45.0) {
         d.grades.push(if d.falls > 0 { 2 } else if d.max_edge > ONE_FOOT_EDGE * 0.75 { 1 } else { 0 })
         d.events.push(LV_UNLOADED)
-        if d.leg + 1 < w.route.len() { d.glide_to(p, top.at(19.0, 5.0), top.yaw(), 1.5, ONE_FOOT, TO_TRANSFER) }
+        if line.next >= 0.0 { d.glide_to(w, p, top.at(19.0, 5.0), top.yaw(), 1.5, ONE_FOOT, TO_TRANSFER) }
         else {
-            let to = w.piste.at(1.0, 0.0)
-            d.glide_to(p, Point { x: to.x, z: to.z }, atan2(to.tx, -to.tz), 0.0, ONE_FOOT, TO_STRAP)
+            let to = w.piste.at(line.out_s, 0.0)
+            d.glide_to(w, p, Point { x: to.x, z: to.z }, atan2(to.tx, -to.tz), 0.0, ONE_FOOT, TO_STRAP)
         }
     }
 }
@@ -425,5 +442,5 @@ fn Loop.strap(mut d: Loop, w: World, mut p: Rider) {
     let clicks: [f64; 4] = [0.7, 1.05, 1.4, 1.75]
     for i in 0u64..4 { if d.t >= clicks[i] && d.t - DT < clicks[i] { d.events.push(LV_CLICK) } }
     p.carry(w, p.x, p.z, p.yaw, 0.0, 0.0, 0.0, RATCHET, fmin(1.0, d.t / STRAP_TIME))
-    if d.t >= STRAP_TIME { d.drop_in(w, mut p) }
+    if d.t >= STRAP_TIME { d.drop_in(w, mut p, w.route[d.leg].out_s) }
 }

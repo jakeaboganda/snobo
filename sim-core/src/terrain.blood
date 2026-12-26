@@ -18,6 +18,14 @@ pub fn Reader.list(mut r: Reader, data: [f64]) -> Vec<f64> {
     out
 }
 
+pub fn Reader.whole(mut r: Reader, data: [f64]) -> Vec<i32> {
+    let n = r.count(data)
+    let out: Vec<i32> = []
+    out.reserve(n)
+    for _i in 0..n { out.push(r.next(data).to_i32()) }
+    out
+}
+
 @derive(Copy) pub struct Slope { h: f64 = 0.0, hx: f64 = 0.0, hz: f64 = 0.0 }
 
 pub struct Heights { coef: Vec<f32>, w: i64, h: i64, cell: f64, min_x: f64, min_z: f64 }
@@ -107,13 +115,21 @@ pub fn Heights.sample(f: Heights, x: f64, z: f64) -> Slope {
 }
 
 /// Place on the run: metres down it, metres right of the centre, and which way it goes there.
-@derive(Copy) pub struct Along { s: f64 = 0.0, d: f64 = 0.0, tx: f64 = 0.0, tz: f64 = 1.0 }
+@derive(Copy) pub struct Along { s: f64 = 0.0, d: f64 = 0.0, tx: f64 = 0.0, tz: f64 = 1.0, seam: f64 = 1000.0 }
 @derive(Copy) pub struct Spot { x: f64, z: f64, tx: f64, tz: f64 }
 
 const STEP: f64 = 2.0
 const LINK_WIDTH: f64 = 7.0
 
-pub struct Piste { xs: Vec<f64>, zs: Vec<f64>, tx: Vec<f64>, tz: Vec<f64>, count: u64, length: f64, half: f64, lead: f64, tail: f64 }
+/// One run of an open mountain: its stretch of samples, where riders carry on (-1: nowhere), half width,
+/// difficulty 0..5, snow (0 groomed, 1 moguls, 2 never groomed), and whether it only joins others.
+@derive(Copy) pub struct Piece { lo: u64, hi: u64, s0: f64, s1: f64, next: f64, half: f64, level: u64, snow: i32, link: bool }
+
+/// One run, or all runs of a mountain end to end when `pieces` is not empty. Ports of PisteSpline.ts and PisteNetwork.ts.
+pub struct Piste {
+    xs: Vec<f64>, zs: Vec<f64>, tx: Vec<f64>, tz: Vec<f64>, count: u64, length: f64, half: f64, lead: f64, tail: f64,
+    pieces: Vec<Piece>, wide: Vec<f64>, owner: Vec<i32>, mx: f64, mz: f64, cell: f64, mw: i64, mh: i64, first: Vec<i32>, second: Vec<i32>,
+}
 
 pub fn read_piste(mut r: Reader, data: [f64]) -> Piste {
     let length = r.next(data)
@@ -125,10 +141,125 @@ pub fn read_piste(mut r: Reader, data: [f64]) -> Piste {
     let tx = r.list(data)
     let tz = r.list(data)
     let count = xs.len()
-    Piste { xs, zs, tx, tz, count, length, half, lead, tail }
+    let pieces: Vec<Piece> = []
+    let n = r.count(data)
+    for _i in 0..n {
+        let lo = r.count(data)
+        let hi = r.count(data)
+        let next = r.next(data)
+        let wide_half = r.next(data)
+        let level = r.count(data)
+        let snow = r.next(data).to_i32()
+        let link = r.next(data) == 1.0
+        pieces.push(Piece { lo, hi, s0: lo.to_f64() * STEP, s1: hi.to_f64() * STEP, next, half: wide_half, level, snow, link })
+    }
+    let wide: Vec<f64> = []
+    let owner: Vec<i32> = []
+    let first: Vec<i32> = []
+    let second: Vec<i32> = []
+    let mx: f64 = 0.0
+    let mz: f64 = 0.0
+    let cell: f64 = 1.0
+    let mw: i64 = 0
+    let mh: i64 = 0
+    if n > 0 {
+        wide = r.list(data)
+        owner = r.whole(data)
+        mx = r.next(data)
+        mz = r.next(data)
+        cell = r.next(data)
+        mw = r.next(data).to_i64()
+        mh = r.next(data).to_i64()
+        first = r.whole(data)
+        second = r.whole(data)
+    }
+    Piste { xs, zs, tx, tz, count, length, half, lead, tail, pieces, wide, owner, mx, mz, cell, mw, mh, first, second }
+}
+
+/// Which cell of a row a distance falls in, kept inside it.
+fn slot(v: f64, n: i64) -> i64 { fmin((n - 1).to_f64(), fmax(0.0, v.floor())).to_i64() }
+
+pub fn Piste.open(p: Piste) -> bool { p.pieces.len() > 0 }
+pub fn Piste.piece_at(p: Piste, s: f64) -> Piece {
+    let o = p.owner[slot(s / STEP, p.count.to_i64()).to_u64()]
+    p.pieces[if o > 0 { o.to_u64() } else { 0 }]
+}
+
+@derive(Copy) struct Found { i: u64, q: f64 }
+
+/// Closest sample to a point near sample `i`, on the same piece.
+fn Piste.refine(p: Piste, i: i32, x: f64, z: f64) -> Found {
+    let at = i.to_u64()
+    let e = p.pieces[p.owner[at].to_u64()]
+    let lo = if at >= e.lo + 12 { at - 12 } else { e.lo }
+    let hi = if at + 12 <= e.hi { at + 12 } else { e.hi }
+    let out = Found { i: lo, q: INF }
+    for k in lo..hi + 1 {
+        let a = p.xs[k] - x
+        let b = p.zs[k] - z
+        let q = a * a + b * b
+        if q < out.q { out = Found { i: k, q } }
+    }
+    out
+}
+
+fn Piste.project(p: Piste, i: u64, x: f64, z: f64) -> Along {
+    let e = p.pieces[p.owner[i].to_u64()]
+    let ax = x - p.xs[i]
+    let az = z - p.zs[i]
+    let along = ax * p.tx[i] + az * p.tz[i]
+    let past: f64 = 0.0
+    if i == e.lo && along < 0.0 { past = -along; along = 0.0 } else if i == e.hi && along > 0.0 { past = along; along = 0.0 }
+    along = fmin(STEP, fmax(-STEP, along))
+    let nb = if along >= 0.0 { if i < e.hi { i + 1 } else { e.hi } } else if i > e.lo { i - 1 } else { e.lo }
+    let t = fmin(1.0, along.abs() / STEP)
+    let tx = p.tx[i] + (p.tx[nb] - p.tx[i]) * t
+    let tz = p.tz[i] + (p.tz[nb] - p.tz[i]) * t
+    let l = hyp(tx, tz)
+    if l == 0.0 { l = 1.0 }
+    tx = tx / l
+    tz = tz / l
+    let d = -ax * tz + az * tx
+    if past > 0.0 { d = (if d < 0.0 { -1.0 } else { 1.0 }) * hyp(d, past) }
+    Along { s: i.to_f64() * STEP + along, d, tx, tz }
+}
+
+fn Piste.nearest_open(p: Piste, x: f64, z: f64) -> Along {
+    let c = slot((x - p.mx) / p.cell, p.mw)
+    let r = slot((z - p.mz) / p.cell, p.mh)
+    let at = (r * p.mw + c).to_u64()
+    let a = p.refine(p.first[at], x, z)
+    let m = a.q.sqrt() - p.wide[a.i]
+    let i = a.i
+    let seam: f64 = 1000.0
+    if p.second[at] >= 0 {
+        let b = p.refine(p.second[at], x, z)
+        let n = b.q.sqrt() - p.wide[b.i]
+        seam = (n - m).abs()
+        if n < m { i = b.i }
+    }
+    let out = p.project(i, x, z)
+    out.seam = seam
+    out
+}
+
+/// The nearest place on the piece that holds `s`, within a few metres of it.
+pub fn Piste.nearest_near(p: Piste, s: f64, x: f64, z: f64) -> Along {
+    p.project(p.refine(slot(s / STEP, p.count.to_i64()).to_i32(), x, z).i, x, z)
+}
+
+/// Metres past the groomed edge for a place found with `nearest`, or negative on the run.
+pub fn Piste.beyond(p: Piste, q: Along) -> f64 {
+    if p.open() { return q.d.abs() - p.width_at(q.s) }
+    hyp(q.d, fmax(0.0, fmax(-q.s - 30.0, q.s - p.length - 60.0))) - p.width_at(q.s)
 }
 
 pub fn Piste.width_at(p: Piste, s: f64) -> f64 {
+    if p.open() {
+        let f = fmin(p.count.to_f64() - 1.001, fmax(0.0, s / STEP))
+        let i = f.to_u64()
+        return p.wide[i] + (p.wide[i + 1] - p.wide[i]) * (f - i.to_f64())
+    }
     if p.lead == 0.0 && p.tail == 0.0 { return p.half }
     let a: f64 = if p.lead != 0.0 { (s - 30.0) / 70.0 } else { 1.0 }
     let b: f64 = if p.tail != 0.0 { (p.length - 25.0 - s) / 70.0 } else { 1.0 }
@@ -154,6 +285,7 @@ pub fn Piste.at(p: Piste, s: f64, lateral: f64) -> Spot {
 }
 
 pub fn Piste.nearest(p: Piste, x: f64, z: f64) -> Along {
+    if p.open() { return p.nearest_open(x, z) }
     let coarse: u64 = 8
     let best: u64 = 0
     let bd = INF
@@ -237,7 +369,22 @@ pub fn surface(kind: i32) -> Surface {
 }
 
 /// Everything that stays the same during a run.
-pub struct World { heights: Heights, piste: Piste, others: Vec<Piste>, stations: Vec<Station>, route: Vec<Lift>, snow: i32, powder: f64, pitches: Vec<f64> }
+pub struct World {
+    heights: Heights, piste: Piste, others: Vec<Piste>, stations: Vec<Station>, route: Vec<Lift>, snow: i32, powder: f64, pitches: Vec<f64>,
+    /// Stations by square of the hill, for open mountains: `near` holds those that matter in square k from start[k] to start[k + 1].
+    sx: f64, sz: f64, scell: f64, sw: i64, sh: i64, start: Vec<i32>, near: Vec<i32>,
+}
+
+/// Stretch of a list of stations.
+@derive(Copy) pub struct Span { from: u64, to: u64 }
+
+/// The stations that could matter at a point; read them with `station_of`.
+pub fn World.stations_near(w: World, x: f64, z: f64) -> Span {
+    if w.start.len() == 0 { return Span { from: 0, to: w.stations.len() } }
+    let c = (slot((z - w.sz) / w.scell, w.sh) * w.sw + slot((x - w.sx) / w.scell, w.sw)).to_u64()
+    Span { from: w.start[c].to_u64(), to: w.start[c + 1].to_u64() }
+}
+pub fn World.station_of(w: World, i: u64) -> Station { if w.start.len() == 0 { w.stations[i] } else { w.stations[w.near[i].to_u64()] } }
 
 pub fn read_world(grid: [f32], data: [f64]) -> World {
     let r = Reader {}
@@ -258,16 +405,37 @@ pub fn read_world(grid: [f32], data: [f64]) -> World {
     let route: Vec<Lift> = []
     n = r.count(data)
     for _i in 0..n { route.push(read_lift(mut r, data)) }
+    let sx: f64 = 0.0
+    let sz: f64 = 0.0
+    let scell: f64 = 1.0
+    let sw: i64 = 0
+    let sh: i64 = 0
+    let start: Vec<i32> = []
+    let near: Vec<i32> = []
+    if r.next(data) == 1.0 {
+        sx = r.next(data)
+        sz = r.next(data)
+        scell = r.next(data)
+        sw = r.next(data).to_i64()
+        sh = r.next(data).to_i64()
+        start = r.whole(data)
+        near = r.whole(data)
+    }
     let heights = heights_new(grid, w, h, cell, min_x, min_z)
     let steepness = pitches(heights, piste)
-    World { heights, pitches: steepness, piste, others, stations, route, snow, powder }
+    World { heights, pitches: steepness, piste, others, stations, route, snow, powder, sx, sz, scell, sw, sh, start, near }
 }
+
+/// 0 groomed, 1 moguls, 2 never groomed.
+pub fn World.snow_at(w: World, s: f64) -> i32 { if w.piste.open() { w.piste.piece_at(s).snow } else { 0 } }
 
 pub fn World.surface_at(w: World, x: f64, z: f64) -> i32 {
     let q = w.piste.nearest(x, z)
-    let off = hyp(q.d, fmax(0.0, fmax(-q.s - 30.0, q.s - w.piste.length - 60.0))) - w.piste.width_at(q.s)
+    let off = w.piste.beyond(q)
+    if off < -3.0 && w.snow_at(q.s) == 2 { return DEEP }
     if off < -3.0 { return w.snow }
-    for i in 0..w.stations.len() { if w.stations[i].covers(x, z, 2.0) { return w.snow } }
+    let near = w.stations_near(x, z)
+    for i in near.from..near.to { if w.station_of(i).covers(x, z, 2.0) { return w.snow } }
     if off < 2.0 { return CHOPPED }
     for i in 0..w.others.len() {
         let o = w.others[i]

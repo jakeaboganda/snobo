@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { Biome } from '../resorts/types.ts';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const SIZE = 1024;
@@ -22,7 +23,14 @@ type Rnd = () => number;
 const TAU = Math.PI * 2;
 
 /** Fir boughs bare and snow-laden, winter twigs, two barks and plain snow, drawn once. */
+let drawn: HTMLCanvasElement | null = null;
 export function treeAtlas(): THREE.CanvasTexture {
+  const t = new THREE.CanvasTexture((drawn ??= drawAtlas()));
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+function drawAtlas(): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = SIZE;
   const g = canvas.getContext('2d')!;
@@ -31,9 +39,9 @@ export function treeAtlas(): THREE.CanvasTexture {
   // A bough seen from above: a stem with side shoots, each a brush of needles.
   const shoots: { x: number; y: number; a: number; l: number }[] = [];
   const rnd = rand(97);
-  for (let t = 0.03; t < 0.97; t += 0.034) {
-    const reach = 0.47 * Math.sin(Math.PI * Math.min(1, 0.16 + t * 0.88)) ** 0.7;
-    for (const side of [-1, 1]) shoots.push({ x: HALF / 2 + (rnd() - 0.5) * 6, y: t * HALF, a: Math.PI / 2 - side * (0.95 - 0.35 * t + (rnd() - 0.5) * 0.22), l: reach * HALF * (0.8 + rnd() * 0.32) });
+  for (let t = 0.03; t < 0.97; t += 0.046 + rnd() * 0.014) {
+    const reach = 0.41 * Math.sin(Math.PI * Math.min(1, 0.16 + t * 0.88)) ** 0.7;
+    for (const side of [-1, 1]) shoots.push({ x: HALF / 2 + (rnd() - 0.5) * 6, y: t * HALF, a: Math.PI / 2 - side * (0.95 - 0.35 * t + (rnd() - 0.5) * 0.22), l: reach * HALF * (0.62 + rnd() * 0.5) });
   }
   shoots.push({ x: HALF / 2, y: 0, a: Math.PI / 2, l: HALF * 0.97 });
   const along = (s: (typeof shoots)[number], d: number) => {
@@ -49,7 +57,7 @@ export function treeAtlas(): THREE.CanvasTexture {
       g.stroke();
       for (let d = 2; d < s.l; d += 1.5 / density) {
         const [x, y] = along(s, d);
-        const len = (9 + r() * 7) * (1 - 0.45 * (d / s.l));
+        const len = (8 + r() * 8) * (1 - 0.4 * (d / s.l));
         const a = s.a + (r() < 0.5 ? 1 : -1) * (0.45 + r() * 0.75);
         const light = r();
         g.strokeStyle = `rgb(${24 + light * 34}, ${44 + light * 42}, ${34 + light * 26})`;
@@ -73,10 +81,10 @@ export function treeAtlas(): THREE.CanvasTexture {
     const r = rand(23);
     for (const pass of [0, 1]) {
       for (const s of shoots) {
-        for (let d = 4; d < s.l * 0.93; d += 5) {
+        for (let d = 4; d < s.l * 0.9; d += 5) {
           if (r() < 0.12) continue;
           const [x, y] = along(s, d);
-          const size = (8.5 - 5 * (d / s.l)) * (0.75 + r() * 0.75) + (s.l > HALF * 0.9 ? 6 : 2);
+          const size = (10.5 - 6 * (d / s.l)) * (0.75 + r() * 0.75) + (s.l > HALF * 0.9 ? 6 : 2);
           const v = 226 + r() * 26;
           g.fillStyle = pass ? `rgb(${v}, ${v + 2}, ${Math.min(255, v + 5)})` : '#b7c8dc';
           g.beginPath();
@@ -117,10 +125,13 @@ export function treeAtlas(): THREE.CanvasTexture {
   });
   tile(HALF, HALF + q, q, q, () => { g.fillStyle = '#eef4fa'; g.fillRect(0, 0, q, q); });
 
-  const t = new THREE.CanvasTexture(canvas);
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8;
-  return t;
+  // Edges a little soft, so shrunken and enlarged needles alike end gently. In one go: a blur per stroke takes seconds.
+  const out = document.createElement('canvas');
+  out.width = out.height = SIZE;
+  const o = out.getContext('2d')!;
+  o.filter = 'blur(0.7px)';
+  o.drawImage(canvas, 0, 0);
+  return out;
 }
 
 /** Indexed strips with hand-set normals and baked light. */
@@ -194,39 +205,147 @@ function mound(r: number): THREE.BufferGeometry {
   return g;
 }
 
-/** Maries' fir under a winter's snow, about 11.5 m. */
-export function fir(seed: number): THREE.BufferGeometry {
+/** Middle of the crown. Cards are lit as parts of one round tree, four fifths away from here and one fifth up. */
+const CROWN = new THREE.Vector3(0, 4.6, 0);
+const soft = (p: THREE.Vector3) => p.clone().sub(CROWN).normalize().multiplyScalar(0.8).add(new THREE.Vector3(0, 0.2, 0)).normalize();
+
+/**
+ * Snow lying on whatever faces the sky, and boughs that stay green, not black, inside the crown. For the trees
+ * themselves and for their photographs, so both look alike. Goes after the texture and vertex colour are applied.
+ */
+export function laden(s: { vertexShader: string; fragmentShader: string }): void {
+  s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying float vSky;')
+    // Trees only ever turn about the vertical, so this is the height of the world-space normal too.
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSky = normal.y;');
+  s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vSky;')
+    .replace('#include <color_fragment>', `#include <color_fragment>
+      // From below, the snow on a bough is only a dim glow behind its needles.
+      if (vMapUv.x > 0.5 && vMapUv.y > 0.5 && !gl_FrontFacing) diffuseColor.rgb *= vec3(0.24, 0.32, 0.31);
+      if (vMapUv.x < 0.5 && vMapUv.y > 0.5) {
+        float needle = dot(diffuseColor.rgb, vec3(0.4));
+        diffuseColor.rgb = max(diffuseColor.rgb, vec3(0.012, 0.026, 0.016)) + vec3(0.010, 0.020, 0.012);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.74, 0.80, 0.88) * (0.72 + 6.0 * needle), (gl_FrontFacing ? 0.7 : 0.08) * smoothstep(0.35, 0.75, vSky));
+      }`);
+}
+
+interface Conifer {
+  height: number;
+  /** Lowest branch, as a share of the height, and how many there are. */
+  base: number;
+  branches: number;
+  /** Longest reach, metres, and how the outline narrows toward the top: 1 is a straight cone. */
+  reach: number;
+  outline: number;
+  /** How much a branch near the ground hangs and one near the top reaches up. */
+  sag: number;
+  rise: number;
+  /** Bend of the trunk, metres at the top. */
+  bend: number;
+  wide: number;
+  snow: number;
+}
+const FIR: Conifer = { height: 11.4, base: 0.12, branches: 98, reach: 2.45, outline: 0.78, sag: 0.42, rise: 0.42, bend: 0.25, wide: 0.4, snow: 0.94 };
+/** Japanese cedar: a tall narrow spire with a dense crown. */
+const SUGI: Conifer = { height: 12, base: 0.2, branches: 112, reach: 1.75, outline: 0.55, sag: 0.3, rise: 0.6, bend: 0.12, wide: 0.52, snow: 0.8 };
+/** Red pine: a crooked trunk, bare below, with an open, ragged top. */
+const MATSU: Conifer = { height: 9.6, base: 0.46, branches: 46, reach: 2.6, outline: 0.42, sag: 0.05, rise: 0.35, bend: 1.3, wide: 0.55, snow: 0.9 };
+
+/**
+ * A snow-laden conifer. Branches climb the trunk one by one in a loose spiral, never in rings: each has its own
+ * length, spacing and droop, the crown is fuller on one side, and the trunk leans a little.
+ */
+function conifer(seed: number, o: Conifer): THREE.BufferGeometry {
   const r = rand(seed);
   const m = new Mesh();
-  const lean = (r() - 0.5) * 0.25;
-  const axis = (y: number) => new THREE.Vector3(lean * (y / 11) ** 2, y, 0);
-  m.tube([0, 3, 6, 9, 11.4].map((y) => axis(y - 0.3)), (t) => 0.2 * (1 - t) + 0.015, 6, BARK, 0.6);
-  const levels = 20;
+  for (let i = 0; i < 5; i++) r();
+  const tilt = Math.tan(((1 + 3 * r()) * Math.PI) / 180);
+  const toward = r() * TAU;
+  const bend = o.bend * (r() < 0.5 ? -1 : 1);
+  const axis = (y: number) => {
+    const k = y / o.height;
+    const off = tilt * Math.max(0, y) + bend * Math.sin(k * 2.3) * k;
+    return new THREE.Vector3(Math.cos(toward) * off, y, Math.sin(toward) * off);
+  };
+  m.tube([0, 0.12, 0.25, 0.4, 0.55, 0.7, 0.85, 1].map((k) => axis(o.height * k - 0.3)), (t) => 0.23 * (1 - t) ** 1.15 + 0.014, 7, BARK, 0.6);
+  // The side that gets the light and is out of the wind grows longer.
+  const full = r() * TAU;
   let turn = r() * TAU;
-  for (let i = 0; i < levels; i++) {
-    const t = i / (levels - 1);
-    const y0 = 1.5 + 9.3 * t ** 0.94;
-    const count = t > 0.9 ? 4 : 5;
-    for (let k = 0; k < count; k++) {
-      turn += TAU / count + (r() - 0.5) * 0.5;
-      const len = (2.35 * (1 - t) ** 0.78 + 0.26) * (0.78 + r() * 0.4);
-      const out = new THREE.Vector3(Math.cos(turn), 0, Math.sin(turn));
-      const side = new THREE.Vector3(-out.z, 0, out.x);
-      const y = y0 + (r() - 0.5) * 0.35;
-      // Young shoots reach up; old ones sag under the load and lift again at the tip.
-      const rise = 0.42 * t ** 1.5 - 0.42 * (1 - t);
-      const path = [0, 0.36, 0.7, 1].map((u) => axis(y).addScaledVector(out, u * len).add(new THREE.Vector3(0, len * (rise * u - 0.42 * (1 - 0.5 * t) * u * u + 0.12 * u ** 4), 0)));
-      const wide = Math.max(0.2, len * (0.38 + r() * 0.1));
-      const normal = (lift: number) => (p: THREE.Vector3) => new THREE.Vector3(p.x, 0, p.z).normalize().multiplyScalar(0.8).add(new THREE.Vector3(0, lift, 0)).normalize();
-      const light = 0.85 + r() * 0.3;
-      m.bough(path, () => wide, side, 0.42, BOUGH, (u, e) => (0.3 + 0.62 * u + 0.12 * e) * light, normal(0.35));
-      if (r() < 0.94) {
-        const cap = 0.05 + 0.05 * r();
-        m.bough(path.map((p, n) => p.clone().addScaledVector(out, n ? -0.03 * len : 0).add(new THREE.Vector3(0, cap, 0))), () => wide * 0.93, side, 0.36, SNOWY, (u, e) => 0.62 + 0.36 * u + 0.05 * e, normal(0.95));
-      }
+  let t = 0;
+  // Uneven steps up the trunk, tighter toward the top, scaled so the last one ends there.
+  const steps = Array.from({ length: o.branches }, () => 0.25 + 1.5 * r() * r() + r() * 0.5);
+  const sum = steps.reduce((a, b) => a + b, 0);
+  for (let i = 0; i < o.branches; i++) {
+    t = Math.min(1, t + steps[i] / sum);
+    turn += 2.39996 + (r() - 0.5) * 1.1;
+    const y = o.height * (o.base + (0.985 - o.base) * t ** 0.94);
+    const len = (o.reach * (1 - t) ** o.outline + 0.24) * (0.62 + 0.5 * r() + (r() < 0.12 ? 0.22 : 0)) * (1 + 0.2 * Math.cos(turn - full));
+    const out = new THREE.Vector3(Math.cos(turn), 0, Math.sin(turn));
+    const side = new THREE.Vector3(-out.z, 0, out.x);
+    // Snow weighs each branch down by its own 10 to 25 degrees, the old low ones most.
+    const load = Math.tan(((10 + 15 * r()) * Math.PI) / 180) * (1 - 0.75 * t);
+    const lift = o.rise * t ** 1.5 - o.sag * (1 - t);
+    const path = [0, 0.36, 0.7, 1].map((u) => axis(y).addScaledVector(out, u * len).add(new THREE.Vector3(0, len * (lift * u - load * u * u + 0.1 * u ** 4), 0)));
+    const wide = Math.max(0.2, len * (o.wide - 0.05 + r() * 0.13));
+    const light = 0.82 + r() * 0.36;
+    // Each bough twists a little about its stem, so no two lie in one plane.
+    side.applyAxisAngle(out, (r() - 0.5) * 0.7);
+    m.bough(path, () => wide, side, 0.42, BOUGH, (u, e) => (0.42 + 0.5 * u + 0.12 * e) * light, soft);
+    if (r() < o.snow) {
+      const cap = 0.04 + 0.07 * r();
+      const much = 0.72 + 0.24 * r();
+      m.bough(path.map((p, n) => p.clone().addScaledVector(out, n ? -0.03 * len : 0).add(new THREE.Vector3(0, cap, 0))), () => wide * much, side, 0.36, SNOWY, (u, e) => 0.66 + 0.32 * u + 0.05 * e, soft);
     }
   }
   return mergeGeometries([m.build(), mound(1.4)]);
+}
+export const fir = (seed: number) => conifer(seed, FIR);
+export const sugi = (seed: number) => conifer(seed, SUGI);
+export const matsu = (seed: number) => conifer(seed, MATSU);
+
+/** A fir buried in rime by the winter storms of Tohoku, `juhyo`: a lumpy white figure leaning into the wind. */
+export function juhyo(seed: number): THREE.BufferGeometry {
+  const r = rand(seed);
+  const rings = 26;
+  const sides = 20;
+  const height = 6 + r() * 2;
+  const lean = 0.5 + r() * 0.7;
+  const lumps = Array.from({ length: 34 }, () => ({ a: r() * TAU, y: r() ** 0.8, w: 0.28 + r() * 0.42, h: 0.05 + r() * 0.09, d: 0.16 + r() * 0.34 }));
+  const pos: number[] = [];
+  const col: number[] = [];
+  const uv: number[] = [];
+  const index: number[] = [];
+  for (let j = 0; j <= rings; j++) {
+    const t = j / rings;
+    // Stout at the foot, swollen at the shoulders, and a round head.
+    const body = (1.25 - 0.5 * t + 0.32 * Math.sin(t * 7 + seed)) * Math.sqrt(Math.max(0, 1 - t ** 7));
+    for (let i = 0; i <= sides; i++) {
+      const a = ((i % sides) / sides) * TAU;
+      let bump = 0;
+      for (const l of lumps) {
+        const da = Math.atan2(Math.sin(a - l.a), Math.cos(a - l.a)) / l.w;
+        const dy = (t - l.y) / l.h;
+        // Rime builds up in shelves that hang over at the bottom.
+        bump = Math.max(bump, l.d * Math.exp(-da * da - dy * dy * (dy < 0 ? 2.6 : 0.7)));
+      }
+      const rad = j === rings ? 0 : body + bump * (1 - 0.4 * t);
+      pos.push(Math.cos(a) * rad + lean * t * t, t * height - 0.35, Math.sin(a) * rad);
+      const s = 0.72 + 0.9 * bump + 0.1 * t;
+      col.push(Math.min(1, s * 0.95), Math.min(1, s * 0.98), Math.min(1.04, s * 1.04));
+      uv.push((DRIFT[0] + DRIFT[2]) / 2, (DRIFT[1] + DRIFT[3]) / 2);
+    }
+  }
+  const row = sides + 1;
+  for (let j = 0; j < rings; j++) for (let i = 0; i < sides; i++) { const a = j * row + i; index.push(a, a + row, a + 1, a + 1, a + row, a + row + 1); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  // The seam's two edges are one place and must be lit as one.
+  const n = g.getAttribute('normal');
+  for (let j = 0; j <= rings; j++) { const a = j * row; n.setXYZ(a + sides, n.getX(a), n.getY(a), n.getZ(a)); }
+  return mergeGeometries([g, mound(1.7)]);
 }
 
 /** Bare beech or birch with real twigs, about 8.5 m. */
@@ -262,12 +381,13 @@ export const CARD = { width: 6.4, height: 12.4, base: -0.5 } as const;
 const PX = 256;
 
 /** Photograph each tree from the side, so distant ones keep the same needles, snow and outline in two triangles. */
-export function photograph(renderer: THREE.WebGLRenderer, trees: readonly THREE.BufferGeometry[], atlas: THREE.Texture, target: THREE.WebGLRenderTarget): void {
+export function photograph(renderer: THREE.WebGLRenderer, trees: readonly (THREE.BufferGeometry | null)[], atlas: THREE.Texture, target: THREE.WebGLRenderTarget): void {
   const scene = new THREE.Scene();
   const cam = new THREE.OrthographicCamera(-CARD.width / 2, CARD.width / 2, CARD.height, 0, 0.1, 40);
   cam.position.set(0, CARD.base, 20);
   const mat = new THREE.MeshBasicMaterial({ map: atlas, vertexColors: true, alphaTest: 0.4, side: THREE.DoubleSide, toneMapped: false });
-  const mesh = new THREE.Mesh(trees[0], mat);
+  mat.onBeforeCompile = laden;
+  const mesh = new THREE.Mesh(trees.find((g) => g)!, mat);
   scene.add(mesh);
   const before = renderer.getRenderTarget();
   const clear = renderer.getClearColor(new THREE.Color());
@@ -282,6 +402,7 @@ export function photograph(renderer: THREE.WebGLRenderer, trees: readonly THREE.
   renderer.autoClear = false;
   renderer.clear();
   trees.forEach((g, i) => {
+    if (!g) return;
     mesh.geometry = g;
     target.viewport.set(i * PX, 0, PX, PX * 2);
     target.scissor.copy(target.viewport);
@@ -300,3 +421,42 @@ export function photograph(renderer: THREE.WebGLRenderer, trees: readonly THREE.
 export function photoTarget(count: number): THREE.WebGLRenderTarget {
   return new THREE.WebGLRenderTarget(PX * count, PX * 2, { type: THREE.HalfFloatType, samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: 4 });
 }
+
+/** Every shape a tree can have. The order is that of the pictures in the strip. */
+export interface Shape { make(): THREE.BufferGeometry; /** Height and crown radius at scale 1, for its shadow. */ top: number; crown: number; bare?: boolean }
+export const SHAPES: readonly Shape[] = [
+  { make: () => fir(31), top: 11.3, crown: 2.3 }, { make: () => fir(77), top: 11.3, crown: 2.3 },
+  { make: () => sugi(131), top: 11.9, crown: 1.8 }, { make: () => sugi(59), top: 11.9, crown: 1.8 },
+  { make: () => matsu(17), top: 9.5, crown: 2.4 },
+  { make: () => birch(3), top: 7.5, crown: 1.2, bare: true }, { make: () => birch(11), top: 7.5, crown: 1.2, bare: true },
+  { make: () => juhyo(5), top: 7, crown: 1.7 }, { make: () => juhyo(23), top: 7, crown: 1.7 },
+];
+type Species = 'fir' | 'sugi' | 'matsu' | 'birch' | 'juhyo';
+const OF: Record<Species, readonly number[]> = { fir: [0, 1], sugi: [2, 3], matsu: [4], birch: [5, 6], juhyo: [7, 8] };
+/** Which shapes a forest can need, so that others are never made. */
+export const speciesOf = (b: Biome): Species[] => (b === 'juhyo' ? ['fir', 'birch', 'juhyo'] : b === 'birch' ? ['fir', 'birch'] : ['fir', 'sugi', 'matsu', 'birch']);
+export const kindsOf = (b: Biome): Set<number> => new Set(speciesOf(b).flatMap((s) => OF[s]));
+
+const ramp = (a: number, b: number, v: number) => Math.min(1, Math.max(0, (v - a) / (b - a)));
+/**
+ * What grows at a height, `edge` metres from the open snow. Cedar and pine cover the foot of Honshu's hills, fir and
+ * birch the upper slopes; white birch lines the pistes; on Tohoku's ridges the wind turns the firs to rime.
+ */
+export function kindAt(b: Biome, y: number, edge: number, rnd: () => number): number {
+  const u = rnd();
+  const v = rnd();
+  const high = ramp(850, 1250, y);
+  const margin = 1 - ramp(6, 40, edge);
+  let s: Species;
+  if (b === 'juhyo' && v < ramp(1180, 1400, y)) s = 'juhyo';
+  else if (b === 'birch') s = u < 0.38 + 0.3 * margin ? 'birch' : 'fir';
+  else if (b === 'juhyo') s = u < 0.35 + 0.15 * margin ? 'birch' : 'fir';
+  else {
+    const white = b === 'cedar-birch' ? 0.2 + 0.32 * margin * (1 - 0.5 * high) : 0.12 + 0.1 * high;
+    s = u < white ? 'birch' : v < high ? 'fir' : u > 0.93 ? 'matsu' : 'sugi';
+  }
+  const l = OF[s];
+  return l[Math.floor(rnd() * l.length)];
+}
+/** Height above which nothing taller than a shrub grows, metres. */
+export const treeline = (b: Biome, lat: number, lon: number): number => (b === 'birch' && lat > 41.4 ? 1150 : b === 'juhyo' || lat > 38.5 ? 1750 : lon < 137.95 ? 1720 : 2300);

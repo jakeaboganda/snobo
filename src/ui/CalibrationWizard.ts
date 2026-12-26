@@ -13,6 +13,10 @@ const STEPS = [
 const PREP = 2.6;
 const HOLD = 2;
 
+/** `source`: the rider wants another camera, by device id or the phone. */
+export type WizardResult = Calibration | { source: string } | null;
+export const PHONE = 'phone';
+
 /** Hands-free calibration: stance choice, then three spoken-by-beep poses of about 15 seconds in all. */
 export class CalibrationWizard {
   private readonly root = h('div.overlay.wizard', { attrs: { role: 'dialog', 'aria-label': 'Webcam calibration' } });
@@ -22,15 +26,29 @@ export class CalibrationWizard {
 
   constructor(private readonly container: HTMLElement, private readonly cam: WebcamController, private readonly audio: EdgeSynth, private readonly stance: Stance) {}
 
-  /** Resolves with a calibration, or null if the rider cancels. */
-  run(): Promise<Calibration | null> {
+  /** Which camera to use: the ones on this machine, and a phone on the same network. */
+  private cameras(pick: (source: string) => void): HTMLElement {
+    const { tracker } = this.cam;
+    const phone = h('option', { value: PHONE, selected: !!tracker.phone }, 'Use Phone Camera (LAN)');
+    const list = h('select', { onchange: () => pick(list.value) }, phone);
+    void navigator.mediaDevices?.enumerateDevices().then((all) => {
+      const own = all.filter((d) => d.kind === 'videoinput');
+      list.prepend(...own.map((d, i) => h('option', { value: d.deviceId, selected: !tracker.phone && d.deviceId === tracker.deviceId }, d.label || `Camera ${i + 1}`)));
+    });
+    return h('label.source', {}, 'Camera', list);
+  }
+
+  /** Resolves with a calibration, another camera to use, or null if the rider cancels. */
+  run(): Promise<WizardResult> {
     return new Promise((resolve) => {
       const title = h('h2');
       const text = h('p');
       const count = h('div.count');
       const bar = h('i');
       const actions = h('div.actions');
-      const close = (c: Calibration | null) => {
+      const source = this.cameras((s) => close({ source: s }));
+      const { phone } = this.cam.tracker;
+      const close = (c: WizardResult) => {
         if (this.closed) return;
         this.closed = true;
         cancelAnimationFrame(this.raf);
@@ -45,7 +63,7 @@ export class CalibrationWizard {
       window.addEventListener('keydown', onKey, true);
       this.root.append(
         h('div.wizard-view', {}, this.canvas, count),
-        h('div.wizard-copy', {}, title, text, h('div.bar', {}, bar), actions),
+        h('div.wizard-copy', {}, title, text, h('div.bar', {}, bar), actions, source),
       );
       this.container.append(this.root);
       const draw = () => {
@@ -56,6 +74,7 @@ export class CalibrationWizard {
       const cancel = () => h('button.quiet', { onclick: () => close(null) }, 'Use keyboard instead');
 
       const intro = (error?: string) => {
+        source.hidden = false;
         title.textContent = error ? 'Let’s try that again' : 'Set up your stance';
         text.textContent = error ?? 'Stand side-on, 2 to 3 m back, with your lead shoulder pointing at the camera. Your whole body needs to be in view, from shoulders to feet.';
         count.textContent = '';
@@ -70,22 +89,26 @@ export class CalibrationWizard {
 
       const capture = async (stance: Stance) => {
         actions.replaceChildren(cancel());
+        source.hidden = true;
         const result: Partial<Record<(typeof STEPS)[number]['key'], BodyMetrics>> = {};
         for (const step of STEPS) {
           title.textContent = step.title;
           text.textContent = step.text;
+          phone?.chime('step');
           // Extra time at the start to walk back into position.
           const samples = await this.hold(step === STEPS[0] ? PREP + 2 : PREP, stance, count, bar);
           if (this.closed) return;
-          if (!samples) { intro('I lost sight of you. Step back until your shoulders and feet are both in view.'); return; }
+          if (!samples) { phone?.chime('fail'); intro('I lost sight of you. Step back until your shoulders and feet are both in view.'); return; }
           result[step.key] = averageMetrics(samples);
         }
         try {
           const c = buildCalibration(stance, result.neutral!, result.toe!, result.heel!);
           this.audio.tone('success');
+          phone?.chime('done');
           close(c);
         } catch (err) {
           this.audio.tone('fail');
+          phone?.chime('fail');
           intro((err as Error).message);
         }
       };

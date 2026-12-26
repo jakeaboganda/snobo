@@ -6,6 +6,11 @@ import { extname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createGzip } from 'node:zlib';
 
+// The height service is TypeScript; tsx lets plain `node` load it.
+import { register } from 'tsx/esm/api';
+
+register();
+const { answerDem } = await import('./dem/resorts.ts');
 const root = fileURLToPath(new URL('../dist', import.meta.url));
 const port = Number(process.argv[2] ?? 8788);
 const host = process.argv[3] ?? '127.0.0.1';
@@ -16,6 +21,9 @@ const TYPES = {
 const SQUASH = new Set(['.html', '.js', '.mjs', '.css', '.json', '.wasm', '.f32']);
 
 http.createServer(async (req, res) => {
+  if (req.url?.startsWith('/api/resort-dem')) {
+    try { if (await answerDem(req, res)) return; } catch { return void res.destroy(); }
+  }
   const fail = (code) => { res.writeHead(code).end(); };
   if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405);
   let path;

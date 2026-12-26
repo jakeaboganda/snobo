@@ -75,7 +75,16 @@ const SKIERS: f64 = 0.55
 }
 
 /// What the traffic needs to know about the player.
-@derive(Copy) pub struct Subject { s: f64 = 0.0, d: f64 = 0.0, x: f64 = 0.0, z: f64 = 0.0, vs: f64 = 0.0, vd: f64 = 0.0, on_snow: bool = true }
+@derive(Copy) pub struct Subject { s: f64 = 0.0, d: f64 = 0.0, x: f64 = 0.0, z: f64 = 0.0, vs: f64 = 0.0, vd: f64 = 0.0, on_snow: bool = true,
+    /// Velocity, and the way down the run.
+    vx: f64 = 0.0, vz: f64 = 0.0, tx: f64 = 0.0, tz: f64 = 1.0,
+}
+
+/// A stretch of a run on an open mountain where somebody can appear.
+@derive(Copy) struct Block { s: f64, x: f64, z: f64, half: f64, belongs: f64, share: f64 }
+
+/// How far ahead of the player and to their right somebody is, and their speed that way.
+@derive(Copy) struct Relation { ahead: f64, right: f64, speed: f64 }
 
 pub struct Traffic {
     agents: Vec<Agent>, rng: u32 = 1, tick: u64 = 0, crests: Vec<f64>, from: f64, to: f64,
@@ -83,7 +92,19 @@ pub struct Traffic {
     pitch: f64 = 0.0, slope: i32 = 0,
     /// Neighbour lists: first rider of each stretch, the next one after each rider, and where each is filed.
     first: Vec<i32>, next: Vec<i32>, prev: Vec<i32>, bin: Vec<u64>,
+    /// On an open mountain: riders are filed by where they are on the ground, and live around the player.
+    open: bool = false, blocks: Vec<Block>, odds: Vec<f64>, choice: Vec<u64>,
 }
+
+/// People live within the first distance of the player, and are moved past the second, metres.
+const FILL: f64 = 600.0
+const LEAVE: f64 = 760.0
+const APPEAR_AHEAD: f64 = 330.0
+const APPEAR_BEHIND: f64 = 150.0
+const BLOCK: f64 = 40.0
+const BELONGS: [f64; 6] = [0.08, 0.28, 0.5, 0.75, 0.9, 0.86]
+/// Squares of the ground, 32 by 32 of them before they repeat.
+const SQUARE: f64 = 24.0
 
 pub fn traffic_new(w: World, from: f64, to: f64) -> Traffic {
     let crests: Vec<f64> = []
@@ -96,9 +117,28 @@ pub fn traffic_new(w: World, from: f64, to: f64) -> Traffic {
         if below - above > 0.07 && s - last > 90.0 { crests.push(s); last = s }
         s += 5.0
     }
-    let bins = (w.piste.length / BIN).to_u64() + 2
+    let open = w.piste.open()
+    let bins: u64 = if open { 1024 } else { (w.piste.length / BIN).to_u64() + 2 }
+    let blocks: Vec<Block> = []
+    for i in 0..w.piste.pieces.len() {
+        let p = w.piste.pieces[i]
+        let at = p.s0 + 16.0
+        while at < p.s1 - 30.0 {
+            let c = w.piste.at(at + BLOCK / 2.0, 0.0)
+            blocks.push(Block { s: at, x: c.x, z: c.z, half: p.half, belongs: BELONGS[p.level], share: if p.link { 0.1 } else { 1.0 } })
+            at += BLOCK
+        }
+    }
+    let odds = std.Vec.filled<f64>(blocks.len(), 0.0)
+    let choice = std.Vec.filled<u64>(blocks.len(), 0)
     let pitch = atan((height_on(w, from) - height_on(w, to)) / hyp(0.000001, to - from)) * 57.29577951308232
-    Traffic { agents: [], crests, from, to, pitch, first: std.Vec.filled<i32>(bins, -1), next: [], prev: [], bin: [] }
+    if open {
+        let sum: f64 = 0.0
+        let n: f64 = 0.0
+        for i in 0..w.piste.count { if w.piste.owner[i] >= 0 { sum += w.pitches[i]; n += 1.0 } }
+        pitch = sum / n
+    }
+    Traffic { agents: [], crests, from, to, pitch, first: std.Vec.filled<i32>(bins, -1), next: [], prev: [], bin: [], open, blocks, odds, choice }
 }
 
 fn height_on(w: World, s: f64) -> f64 {
@@ -122,8 +162,12 @@ fn Traffic.bin_at(f: Traffic, s: f64) -> u64 {
     let b = fmax(0.0, s / BIN).to_u64()
     if b < f.first.len() { b } else { f.first.len() - 1 }
 }
+fn square(cx: i64, cz: i64) -> u64 { ((cz & 31) * 32 + (cx & 31)).to_u64() }
+fn Traffic.bin_of(f: Traffic, i: u64) -> u64 {
+    if f.open { square((f.agents[i].x / SQUARE).floor().to_i64(), (f.agents[i].z / SQUARE).floor().to_i64()) } else { f.bin_at(f.agents[i].s) }
+}
 fn Traffic.link(mut f: Traffic, i: u64) {
-    let b = f.bin_at(f.agents[i].s)
+    let b = f.bin_of(i)
     let head = f.first[b]
     f.bin[i] = b
     f.prev[i] = -1
@@ -138,7 +182,7 @@ fn Traffic.unlink(mut f: Traffic, i: u64) {
     if n >= 0 { f.prev[n.to_u64()] = p }
 }
 fn Traffic.refile(mut f: Traffic, i: u64) {
-    if f.bin_at(f.agents[i].s) != f.bin[i] { f.unlink(i); f.link(i) }
+    if f.bin_of(i) != f.bin[i] { f.unlink(i); f.link(i) }
 }
 /// File everyone again from scratch, after the riders were replaced.
 pub fn Traffic.refile_all(mut f: Traffic) {
@@ -209,7 +253,8 @@ fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, offset: f64)
     a.side = if f.random() < 0.5 { -1.0 } else { 1.0 }
     let long = f.to - 30.0 - f.from
     let best = -NOWHERE
-    for tries in 0u64..24 {
+    if f.open { f.settle(w, mut a, i, player, initial) }
+    else { for tries in 0u64..24 {
         // Steps of the golden ratio cover the run evenly whatever the number of people.
         let even = a.id.to_f64() * 0.6180339887498949 + offset
         let s = f.from + (if initial && tries == 0 { even - even.floor() } else { f.random() }) * long
@@ -233,7 +278,7 @@ fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, offset: f64)
             a.d = d
         }
         if room >= WISH - ((WISH - LEAST) * tries.to_f64()) / 23.0 { break }
-    }
+    } }
     a.speed = a.target
     a.rel = 0.0
     if a.kind == SITTER {
@@ -242,7 +287,8 @@ fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, offset: f64)
         a.board = (a.side * PI) / 2.0
         a.until = NOWHERE
     }
-    if leafing(a) {
+    if a.act == REST { a.speed = 0.0 }
+    else if leafing(a) {
         a.rel = a.side * a.swing
         a.board = PI / 2.0
         a.until = 3.0 + 4.0 * f.random()
@@ -250,6 +296,77 @@ fn Traffic.spawn(mut f: Traffic, w: World, i: u64, player: Subject, offset: f64)
     }
     locate(w, mut a)
     f.agents[i] = a
+}
+
+/// Find a place on an open mountain: near the player but out of sight, on runs that suit the rider.
+fn Traffic.settle(mut f: Traffic, w: World, mut a: Agent, me: u64, player: Subject, initial: bool) {
+    let n: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..f.blocks.len() {
+        let b = f.blocks[i]
+        let dx = b.x - player.x
+        let dz = b.z - player.z
+        // Most of a big mountain is out of reach, so look at that first.
+        if dx.abs() > FILL + 1.0 || dz.abs() > FILL + 1.0 { continue }
+        let away = hyp(dx, dz)
+        if away > FILL || away < (if initial { 48.0 } else if dx * player.tx + dz * player.tz > 0.0 { APPEAR_AHEAD } else { APPEAR_BEHIND }) { continue }
+        if a.kind == SITTER && b.half < 12.0 { continue }
+        sum += b.share * fmax(0.03, 1.0 - 2.2 * (a.skill - b.belongs).abs())
+        f.odds[n] = sum
+        f.choice[n] = i
+        n += 1
+    }
+    if n == 0 {
+        // Nothing suitable around here just now: wait out of the way and try again.
+        if a.s == 0.0 { a.s = f.blocks[a.id % f.blocks.len()].s; a.d = 0.0 }
+        a.act = REST
+        a.until = NOWHERE
+        return
+    }
+    let best = -NOWHERE
+    for _tries in 0u64..12 {
+        let r = f.random() * sum
+        let lo: u64 = 0
+        let hi = n - 1
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if f.odds[m] > r { hi = m } else { lo = m + 1 }
+        }
+        let s = f.blocks[f.choice[lo]].s + f.random() * BLOCK
+        let width = w.piste.width_at(s)
+        let d = (f.random() * 2.0 - 1.0) * (width - 4.0)
+        let room: f64 = 0.0
+        if a.kind == SITTER {
+            d = (if d < 0.0 { -1.0 } else { 1.0 }) * width * (0.75 + 0.13 * f.random())
+            for k in 0..f.crests.len() { if s > f.crests[k] - 3.0 && s < f.crests[k] + BLIND { room = -1000.0 } }
+        }
+        let p = w.piste.at(s, d)
+        let gap = NOWHERE
+        for k in 0..f.agents.len() { if k != me { gap = fmin(gap, hyp(f.agents[k].x - p.x, f.agents[k].z - p.z)) } }
+        room += fmin(gap, WISH)
+        if room > best {
+            best = room
+            a.s = s
+            a.d = d
+        }
+        if room >= WISH { break }
+    }
+}
+
+/// At the end of a run: onto the one that carries on from it.
+fn carry_on(w: World, mut a: Agent, next: f64) {
+    let q = w.piste.nearest_near(next, a.x, a.z)
+    let width = w.piste.width_at(q.s) - 0.8
+    a.s = q.s
+    a.d = clamp(q.d, -width, width)
+    if a.speed > 0.05 { a.rel = clamp(atan2(-a.vx * q.tz + a.vz * q.tx, a.vx * q.tx + a.vz * q.tz), -1.4, 1.4) }
+}
+
+/// Metres left before a rider has to stop; endless where another run carries on.
+fn Traffic.left(f: Traffic, w: World, s: f64) -> f64 {
+    if !f.open { return f.to - s }
+    let p = w.piste.piece_at(s)
+    if p.next >= 0.0 { NOWHERE } else { p.s1 - 1.5 - s }
 }
 
 /// First days on a snowboard are spent on the heel edge.
@@ -277,7 +394,17 @@ pub fn Traffic.step(mut f: Traffic, w: World, player: Subject) {
     for i in 0..f.agents.len() {
         let ds = f.agents[i].s - player.s
         // Whoever has stopped at the bottom takes the lift after a moment and comes down again.
-        if f.agents[i].act == REST && f.agents[i].until > 100000000.0 && f.agents[i].t > 8.0 && ds.abs() > 25.0 {
+        let done = f.agents[i].act == REST && f.agents[i].until > 100000000.0 && f.agents[i].t > 8.0
+        let move_on = done && ds.abs() > 25.0
+        if f.open {
+            // Spread the search for new places over time: it looks at the whole mountain.
+            move_on = false
+            if (f.tick + f.agents[i].id) % 48 == 0 {
+                let away = hyp(f.agents[i].x - player.x, f.agents[i].z - player.z)
+                move_on = away > LEAVE || (done && away > 60.0)
+            }
+        }
+        if move_on {
             f.spawn(w, i, player, -1.0)
             f.refile(i)
         }
@@ -297,10 +424,21 @@ pub fn Traffic.step(mut f: Traffic, w: World, player: Subject) {
             if leafing(a) { f.leaf(w, mut a) } else { f.turns(w, mut a, ease_lean, fade_lean) }
         } else { f.idle(mut a, fade_idle) }
         let k = curvature(w.piste, a.s)
-        a.s = clamp(a.s + (cos(a.rel) * a.speed * DT) / fmax(0.4, 1.0 - k * a.d), f.from, f.to)
+        let from = f.from
+        let to = f.to
+        if f.open {
+            let p = w.piste.piece_at(a.s)
+            from = p.s0 + 1.0
+            to = p.s1 - 1.5
+        }
+        a.s = clamp(a.s + (cos(a.rel) * a.speed * DT) / fmax(0.4, 1.0 - k * a.d), from, to)
         let edge = w.piste.width_at(a.s) - 0.8
         a.d = clamp(a.d + sin(a.rel) * a.speed * DT, -edge, edge)
         locate(w, mut a)
+        if f.open && a.s >= to && a.act == RIDE {
+            let next = w.piste.piece_at(a.s).next
+            if next >= 0.0 { carry_on(w, mut a, next); locate(w, mut a) }
+        }
         f.agents[i] = a
         f.refile(i)
     }
@@ -376,7 +514,7 @@ fn Traffic.turns(mut f: Traffic, w: World, mut a: Agent, ease_lean: f64, fade_le
     let width = w.piste.width_at(a.s) - 2.2
     a.hold += DT
     // Leaving through the bottom: straighten out and stop at the side.
-    let last = f.to - a.s
+    let last = f.left(w, a.s)
     if last < 28.0 {
         let which: f64 = if a.id % 2 == 1 { 1.0 } else { -1.0 }
         let berth = which * fmin(width, 4.0 + (a.id % 5).to_f64() * 0.8)
@@ -447,7 +585,7 @@ fn Traffic.leaf(mut f: Traffic, w: World, mut a: Agent) {
     let goal = a.side * a.swing
     a.rel += (goal - a.rel) * fmin(1.0, DT / 0.5)
     a.speed += clamp(a.target * slow - a.speed, -2.2 * DT, 1.1 * DT)
-    if f.to - a.s < 12.0 {
+    if f.left(w, a.s) < 12.0 {
         a.act = REST
         a.t = 0.0
         a.until = NOWHERE
@@ -519,6 +657,13 @@ const NEAR_CONE: f64 = 0.17364817766693041
     if t < v.worst || (t == v.worst && who < v.who) { v = Sight { worst: t, away: if gap >= 0.0 { -1.0 } else { 1.0 }, who } }
 }
 
+@inline fn see(mut v: Sight, a: Agent, vs: f64, vd: f64, reach: f64, x: f64, z: f64, vx: f64, vz: f64, berth: f64, who: u64) {
+    let dx = x - a.x
+    let dz = z - a.z
+    if dx.abs() > reach || dz.abs() > reach { return }
+    consider(mut v, a, vs, vd, reach, a.s + (dx * a.tx + dz * a.tz), a.d + (-dx * a.tz + dz * a.tx), vx * a.tx + vz * a.tz, -vx * a.tz + vz * a.tx, berth, who)
+}
+
 /// Right of way: the rider above gives way. Each looks down the hill inside a cone, takes a moment to
 /// react, then turns away early or brakes. Nobody looks behind them.
 fn Traffic.glance(f: Traffic, w: World, mut a: Agent, player: Subject) {
@@ -527,6 +672,24 @@ fn Traffic.glance(f: Traffic, w: World, mut a: Agent, player: Subject) {
     let vd = sin(a.rel) * a.speed
     let reach = 7.0 + a.speed * 2.3
     let v = Sight {}
+    if f.open {
+        // Runs meet here, so places are compared on the ground, in the direction this rider's run goes.
+        let x0 = ((a.x - reach) / SQUARE).floor().to_i64()
+        let x1 = ((a.x + reach) / SQUARE).floor().to_i64()
+        for cz in ((a.z - reach) / SQUARE).floor().to_i64()..((a.z + reach) / SQUARE).floor().to_i64() + 1 {
+            for cx in x0..x1 + 1 {
+                let k = f.first[square(cx, cz)]
+                while k >= 0 {
+                    let i = k.to_u64()
+                    if i != a.id { see(mut v, a, vs, vd, reach, f.agents[i].x, f.agents[i].z, f.agents[i].vx, f.agents[i].vz, 2.8, i) }
+                    k = f.next[i]
+                }
+            }
+        }
+        if player.on_snow { see(mut v, a, vs, vd, reach, player.x, player.z, player.vx, player.vz, 4.2, f.agents.len()) }
+        react(w, mut a, v)
+        return
+    }
     let last = f.bin_at(a.s + reach)
     for b in f.bin_at(a.s)..last + 1 {
         let k = f.first[b]
@@ -541,6 +704,10 @@ fn Traffic.glance(f: Traffic, w: World, mut a: Agent, player: Subject) {
     }
     // The player turns harder and less predictably than the crowd, so they get more room.
     if player.on_snow { consider(mut v, a, vs, vd, reach, player.s, player.d, player.vs, player.vd, 4.2, f.agents.len()) }
+    react(w, mut a, v)
+}
+
+fn react(w: World, mut a: Agent, v: Sight) {
     if v.worst == INF { a.seen = 0.0; return }
     // The clock starts at first sight.
     a.seen = if a.seen != 0.0 { a.seen + DT * LOOK.to_f64() } else { 0.000001 }
@@ -603,13 +770,22 @@ const CONTACT: f64 = 0.8
 const CLOSE_CALL: f64 = 1.2
 const RESTITUTION: f64 = 0.2
 
+fn Traffic.relation(f: Traffic, a: Agent, player: Subject) -> Relation {
+    if !f.open { return Relation { ahead: a.s - player.s, right: a.d - player.d, speed: cos(a.rel) * a.speed } }
+    let dx = a.x - player.x
+    let dz = a.z - player.z
+    Relation { ahead: dx * player.tx + dz * player.tz, right: -dx * player.tz + dz * player.tx, speed: a.vx * player.tx + a.vz * player.tz }
+}
+
 /// Find every meeting between the player and the traffic this tick and work out what it does to both.
 pub fn Traffic.meet(mut f: Traffic, w: World, mut p: Rider, player: Subject, mut out: Vec<Meeting>) {
     if !player.on_snow { return }
     for i in 0..f.agents.len() {
         let a = f.agents[i]
         let dist = hyp(a.x - p.x, a.z - p.z)
-        let ahead = sgn(a.s - player.s)
+        // Nearly everybody is far away, and only their side matters.
+        let at = f.relation(a, player)
+        let ahead = sgn(at.ahead)
         if dist > 14.0 {
             f.agents[i].pass = Pass { side: ahead }
             continue
@@ -620,7 +796,7 @@ pub fn Traffic.meet(mut f: Traffic, w: World, mut p: Rider, player: Subject, mut
         if dist < CONTACT && !pass.hit {
             pass.hit = true
             f.agents[i].pass = pass
-            f.collide(w, mut p, i, player, ahead, mut out)
+            f.collide(w, mut p, i, player, ahead, at.speed, mut out)
             continue
         }
         let down = p.fall.kind >= 0
@@ -628,10 +804,10 @@ pub fn Traffic.meet(mut f: Traffic, w: World, mut p: Rider, player: Subject, mut
         if !pass.close && !pass.hit && !down && pass.near < CLOSE_CALL && dist > pass.near + 0.12 && rel > 2.5 && p.speed > 5.0 {
             pass.close = true
             f.agents[i].startle = 1.1
-            if a.act == RIDE { f.agents[i].avoid = Avoid { on: true, side: if a.d >= player.d { 1.0 } else { -1.0 }, t: 0.6, brake: false } }
+            if a.act == RIDE { f.agents[i].avoid = Avoid { on: true, side: if at.right >= 0.0 { 1.0 } else { -1.0 }, t: 0.6, brake: false } }
             out.push(Meeting { type: CLOSE, agent: a.id, x: a.x, z: a.z })
         }
-        if pass.side == 1.0 && ahead < 0.0 && a.s < player.s - 1.5 {
+        if pass.side == 1.0 && ahead < 0.0 && at.ahead < -1.5 {
             pass.side = -1.0
             if !pass.hit && !pass.close && !down && a.act != TUMBLE { out.push(Meeting { type: PASSED, agent: a.id, x: a.x, z: a.z }) }
         } else if pass.side == 0.0 { pass.side = ahead }
@@ -639,7 +815,7 @@ pub fn Traffic.meet(mut f: Traffic, w: World, mut p: Rider, player: Subject, mut
     }
 }
 
-fn Traffic.collide(mut f: Traffic, w: World, mut p: Rider, i: u64, player: Subject, ahead: f64, mut out: Vec<Meeting>) {
+fn Traffic.collide(mut f: Traffic, w: World, mut p: Rider, i: u64, player: Subject, ahead: f64, along: f64, mut out: Vec<Meeting>) {
     let a = f.agents[i]
     // Momentum exchange between two bodies in the horizontal plane.
     let nx = a.x - p.x
@@ -660,7 +836,7 @@ fn Traffic.collide(mut f: Traffic, w: World, mut p: Rider, i: u64, player: Subje
     let hard = speed >= HARD_IMPACT
 
     // Whoever was uphill had the view, and the duty to use it.
-    let struck = ahead < 0.0 && cos(a.rel) * a.speed > player.vs
+    let struck = ahead < 0.0 && along > player.vs
     let fault = if a.act == PARKED { SITTER_HIT } else if struck { STRUCK } else { UPHILL }
     let cause = if hard || fault == SITTER_HIT { fault } else { BUMPED }
     let outcome = FELL

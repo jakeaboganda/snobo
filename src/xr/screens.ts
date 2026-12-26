@@ -4,6 +4,9 @@ import type { Stance } from '../input/types.ts';
 import type { Course } from '../terrain/courses.ts';
 import { CONDITIONS, type SlopeCondition } from '../terrain/micro.ts';
 import { DENSITY, type Density } from '../traffic/Traffic.ts';
+import { resortId, runName } from '../resorts/course.ts';
+import type { ResortArea, ResortIndexEntry } from '../resorts/types.ts';
+import { COLOR_OF } from '../terrain/junctions.ts';
 import type { MenuRow } from './panels.ts';
 import { SCALES, type Vignette, type VrSettings } from './VrSession.ts';
 
@@ -17,12 +20,13 @@ const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 /** The one after `v`, starting again at the end. */
 export function after<T>(list: readonly T[], v: T): T { return list[(list.indexOf(v) + 1) % list.length]; }
 
-export function settingRows(p: Plan, courses: readonly Course[], v: VrSettings): MenuRow[] {
+export function settingRows(p: Plan, courses: readonly Course[], v: VrSettings, phone = 'Off'): MenuRow[] {
   return [
-    { id: 'course', label: 'Course', value: courses.find((c) => c.id === p.course)?.title ?? p.course },
+    { id: 'course', label: 'Training slope', value: courses.find((c) => c.id === p.course)?.title ?? '—' },
     { id: 'slope', label: 'Snow', value: CONDITIONS.find((c) => c.id === p.slope)!.name },
     { id: 'crowd', label: 'Slope traffic', value: CROWD[p.crowd] },
     { id: 'control', label: 'Control', value: v.control === 'body' ? 'Lean your body' : 'Sticks and triggers' },
+    { id: 'phone', label: 'Use Phone Camera (LAN)', value: phone },
     { id: 'vignette', label: 'Comfort vignette', value: cap(v.vignette) },
     { id: 'yaw', label: 'Yaw follow', value: v.yaw === 'smooth' ? 'Smooth turn' : 'Free head' },
     { id: 'visor', label: 'Goggle display', value: v.visor ? 'On' : 'Off' },
@@ -43,6 +47,20 @@ export function change(id: string, p: Plan, courses: readonly Course[], v: VrSet
     case 'scale': v.scale = after(SCALES, v.scale); return true;
     default: return false;
   }
+}
+
+const PAGE = 10;
+function paged<T>(all: readonly T[], page: number, row: (t: T) => MenuRow, turn: (page: number) => string, back: MenuRow): MenuRow[] {
+  const pages = Math.max(1, Math.ceil(all.length / PAGE));
+  return [...all.slice(page * PAGE, (page + 1) * PAGE).map(row), ...(pages > 1 ? [{ id: turn((page + 1) % pages), label: 'More', value: `${page + 1} of ${pages}` }] : []), back];
+}
+export function featuredRows(all: readonly ResortIndexEntry[], page: number, stored: ReadonlySet<string>): MenuRow[] {
+  return paged(all.filter((r) => r.featuredTier === 1), page, (r) => ({ id: `resort:${r.slug}`, label: r.nameEn, value: `${r.verticalDropM} m${stored.has(r.slug) ? ' · offline' : ''}` }), (n) => `page:${n}`, { id: 'paused', label: 'Back' });
+}
+export function runRows(area: ResortArea, page: number): MenuRow[] {
+  const runs = area.runs.filter((r) => !r.connector && !r.neighbour && (r.nameEn || r.nameJa)).sort((a, b) => b.lengthM - a.lengthM);
+  const word = { green: 'Beginner', red: 'Intermediate', black: 'Advanced' };
+  return paged(runs.length ? runs : area.runs, page, (r) => ({ id: `run:${resortId(area.slug, r.id)}`, label: runName(r), value: `${word[COLOR_OF[r.difficulty]]}, ${(r.lengthM / 1000).toFixed(1)} km` }), (n) => `runs:${area.slug}|${n}`, { id: 'resorts', label: 'Other resorts' });
 }
 
 export function wrapText(text: string, width: number): string[] {

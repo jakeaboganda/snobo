@@ -10,7 +10,7 @@ const DT = 1 / 120;
 const m = Mountain.create(COURSES[0], null);
 const hill = { spline: m.spline, from: 75, to: m.spline.length - 24, sample: m.sample.bind(m), relief: (_x: number, _z: number, _s: number, _d: number, out: Relief) => { out.h = out.crud = out.ice = 0; return out; } };
 const roughHill = (kind: SlopeCondition) => ({ ...hill, relief: (x: number, z: number, s: number, d: number, out: Relief) => relief(kind, x, z, s, d, 24, 17, 1, out) });
-const subject = (s: number, d = 0, vs = 0, onSnow = true): Subject => { const p = m.spline.at(s, d); return { s, d, x: p.x, z: p.z, vs, vd: 0, onSnow }; };
+const subject = (s: number, d = 0, vs = 0, onSnow = true): Subject => { const p = m.spline.at(s, d); return { s, d, x: p.x, z: p.z, vs, vd: 0, onSnow, vx: p.tx * vs, vz: p.tz * vs, tx: p.tx, tz: p.tz }; };
 function crowd(seed = 3, at = subject(900)): Traffic { const t = new Traffic(hill); t.reset(seed, at); return t; }
 
 describe('crowd over time', () => {
@@ -71,9 +71,11 @@ describe('crowd over time', () => {
 
   it('throws the unsure about on rough snow and lets good riders ride through it', () => {
     const go = (kind: SlopeCondition) => {
-      const t = new Traffic(roughHill(kind), 120);
-      t.reset(4, subject(900));
       const out = { falls: { low: 0, high: 0 }, speed: { low: 0, high: 0 }, air: 0, dip: { low: 0, high: 0 } };
+      // One crowd falls too seldom to tell the slopes apart for certain.
+      for (const seed of [4, 5, 6]) {
+      const t = new Traffic(roughHill(kind), 120);
+      t.reset(seed, subject(900));
       const act = new Map<number, string>();
       for (let i = 0; i < 120 * 60; i++) {
         t.step(DT, subject(900, 40, 0, false));
@@ -86,6 +88,7 @@ describe('crowd over time', () => {
           if (a.lift > 0) out.air++;
         }
       }
+      }
       return out;
     };
     const smooth = go('fresh');
@@ -95,7 +98,7 @@ describe('crowd over time', () => {
     expect(chop.speed.low).toBeLessThan(smooth.speed.low * 0.97);
     expect(smooth.air).toBe(0);
     expect(chop.air).toBeGreaterThan(100);
-  });
+  }, 30_000);
 
   it('never lines riders up across the run like a wall', () => {
     const t = crowd(4, subject(hill.from));

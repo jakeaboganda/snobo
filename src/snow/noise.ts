@@ -16,13 +16,3 @@ export function vnoise(x: number, z: number): number {
   const b = hash(ix, iz + 1) + (hash(ix + 1, iz + 1) - hash(ix, iz + 1)) * u;
   return a + (b - a) * v;
 }
-
-/** Wind-scoured hard patches on groomed snow, 0..1. Mirrored by ICE_GLSL. */
-export function icePatch(x: number, z: number): number {
-  const n = vnoise(x * 0.07, z * 0.07) * 0.65 + vnoise(x * 0.23 + 40, z * 0.23) * 0.35;
-  const t = Math.min(1, Math.max(0, (n - 0.62) / 0.14));
-  return t * t * (3 - 2 * t);
-}
-
-export const ICE_GLSL = `
-  float icePatch(vec2 p){ float n = vnoise(p * 0.07) * 0.65 + vnoise(p * 0.23 + vec2(40.0, 0.0)) * 0.35; return smoothstep(0.62, 0.76, n); }`;

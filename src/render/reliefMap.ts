@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
-import { CONDITIONS, noRelief } from '../terrain/micro.ts';
+import { CONDITIONS, GROOMED, noRelief } from '../terrain/micro.ts';
 import type { PisteQuery } from '../terrain/PisteSpline.ts';
 
 /** Cells per side of the map, metres per cell, and cells in one tile of the terrain lattice. */
@@ -19,7 +19,7 @@ export interface ReliefUniforms {
   uRelief: { value: THREE.Texture };
   /** Per lattice point: distance across the run, its direction (x, z), distance past the edge. */
   uReliefRun: { value: THREE.Texture };
-  /** Slope of the ground (x, z), 1 at a station. */
+  /** Slope of the ground (x, z), the run's own kind of snow, distance down the run. */
   uReliefSlope: { value: THREE.Texture };
   /** Centre and half width of the finely meshed square; half width 0 when it is not in use. */
   uPatch: { value: THREE.Vector4 };
@@ -70,7 +70,7 @@ export class ReliefMap {
     uniforms.uReliefOrigin.value.set(mountain.field.minX, mountain.field.minZ);
   }
 
-  get on(): boolean { return this.mountain.condition !== 'fresh'; }
+  get on(): boolean { return this.mountain.bumpy; }
 
   /** Start again: the condition of the slope has changed. */
   reset(): void { this.at.ready = false; }
@@ -119,10 +119,13 @@ export class ReliefMap {
   /** Work out tiles ti.., tj.. of the terrain lattice. */
   private fill(ti: number, tj: number, w: number, h: number): void {
     const { mountain, s, q, r } = this;
+    const inside: PisteQuery = { s: 0, d: 0, tx: 0, tz: 1, seam: 1000 };
     const { field, spline } = mountain;
     // One extra row and column: a tile is blended between its four corners.
     const cols = w + 1;
     const corner = new Float64Array(cols * (h + 1) * 3);
+    // On an open mountain: which run each corner is on, or -1 near the border between two.
+    const run = mountain.network ? new Int32Array(cols * (h + 1)) : null;
     for (let j = 0; j <= h; j++) {
       for (let i = 0; i <= w; i++) {
         const x = field.minX + (ti + i) * LATTICE;
@@ -130,19 +133,25 @@ export class ReliefMap {
         field.sample(x, z, s);
         spline.nearest(x, z, q);
         corner.set([s.h, q.s, q.d], (j * cols + i) * 3);
+        if (run) run[j * cols + i] = (q.seam ?? 0) > 17 ? mountain.network!.pieceAt(q.s).lo : -1;
         if (i === w || j === h) continue;
         const k = (((tj + j) & (TILES - 1)) * TILES + ((ti + i) & (TILES - 1))) * 4;
-        let off = Math.hypot(q.d, Math.max(0, -q.s - 30, q.s - spline.length - 60)) - spline.widthAt(q.s);
+        let off = spline.beyond(q);
+        const { s: down } = q;
         let { d, tx, tz } = q;
-        const station = off > -3 ? mountain.stations.find((st) => st.covers(x, z, 2)) : undefined;
-        if (station) { off = -5; tx = station.ux; tz = station.uz; d = station.local(x, z).r; }
+        if (off > -3) for (const st of mountain.stationsNear(x, z)) {
+          const by = st.beyond(x, z);
+          if (by < off) { off = by; tx = st.ux; tz = st.uz; d = st.local(x, z).r; }
+        }
         this.run.data.set([d, tx, tz, off], k);
-        this.slope.data.set([s.hx, s.hz, station ? 1 : 0, 0], k);
+        this.slope.data.set([s.hx, s.hz, mountain.snowAt(down), down], k);
       }
     }
     for (let j = 0; j < h; j++) {
       for (let i = 0; i < w; i++) {
         const o = (j * cols + i) * 3;
+        const c = j * cols + i;
+        const whole = !run || (run[c] >= 0 && run[c] === run[c + 1] && run[c] === run[c + cols] && run[c] === run[c + cols + 1]);
         const at = (v: number, k: number) => corner[o + v + (k & 1 ? 3 : 0) + (k & 2 ? cols * 3 : 0)];
         for (let b = 0; b < TILE; b++) {
           const gz = (tj + j) * TILE + b;
@@ -156,7 +165,8 @@ export class ReliefMap {
             const y = u + v <= 1 ? at(0, 0) + (at(0, 1) - at(0, 0)) * u + (at(0, 2) - at(0, 0)) * v
               : at(0, 3) + (at(0, 2) - at(0, 3)) * (1 - u) + (at(0, 1) - at(0, 3)) * (1 - v);
             const mix = (n: number) => (at(n, 0) * (1 - u) + at(n, 1) * u) * (1 - v) + (at(n, 2) * (1 - u) + at(n, 3) * u) * v;
-            mountain.reliefOn(x, z, mix(1), mix(2), r);
+            if (!run) mountain.reliefOn(x, z, mix(1), mix(2), r);
+            else if (whole) { inside.s = mix(1); inside.d = mix(2); mountain.reliefAt(x, z, inside, r); } else mountain.relief(x, z, r);
             const k = ((gz & (N - 1)) * N + (gx & (N - 1))) * 4;
             const { data } = this.fine;
             data[k] = r.h; data[k + 1] = r.crud; data[k + 2] = r.ice; data[k + 3] = y;
@@ -232,7 +242,7 @@ export function patchGeometry(): THREE.BufferGeometry {
 
 /** For any stage that wants to know where the patch is, or what is under it. */
 export const RELIEF_GLSL = `
-  uniform sampler2D uRelief, uReliefRun, uReliefSlope; uniform vec4 uPatch; uniform vec2 uReliefOrigin; uniform float uSlope;
+  uniform sampler2D uRelief, uReliefRun, uReliefSlope; uniform vec4 uPatch; uniform vec2 uReliefOrigin;
   float patchFade(vec2 p){ vec2 a = abs(p - uPatch.xy); return 1.0 - smoothstep(uPatch.z - 8.0, uPatch.z - 1.0, max(a.x, a.y)); }
   vec4 reliefTexel(vec2 p){ return texture2D(uRelief, (p - uReliefOrigin) * ${(1 / (N * CELL)).toFixed(8)} + ${(0.5 / N).toFixed(8)}); }
   vec4 latticeTexel(sampler2D t, vec2 p){ return texture2D(t, (p - uReliefOrigin) * ${(1 / (TILES * LATTICE)).toFixed(8)} + ${(0.5 / TILES).toFixed(8)}); }`;
@@ -249,18 +259,29 @@ export const PATCH_VERTEX = `
   vec3 patchRun = vec3(patchLine.x, -patchLine.z, patchLine.y);
   vec2 patchSnow = vec2(clamp((1.5 - patchLine.w) / 3.0, 0.0, 1.0), clamp(patchLine.w / 6.0, 0.0, 1.0));`;
 
+/** `iceStreak` of micro.ts. */
+const ICE_GLSL = `
+  float iceStreak(float s, float d, float width, float pitch, float wear){
+    float u = (d + 6.0 * (vnoise(vec2(s * 0.019 + 7.0, d * 0.07 + 3.0)) - 0.5)) * 0.21;
+    float v = (s + 14.0 * (vnoise(vec2(s * 0.033 + 51.0, d * 0.09 + 17.0)) - 0.5)) * 0.05;
+    float n = vnoise(vec2(u, v)) * 0.55 + vnoise(vec2(u * 2.3 + 40.0, v * 2.3)) * 0.3 + vnoise(vec2(u * 3.9, v * 3.9 + 9.0)) * 0.15;
+    float brake = smoothstep(0.2, 0.7, (d / width) * sin(s * 0.136591 - 0.5));
+    return smoothstep(0.52, 0.82, n + wear + 0.13 * smoothstep(15.0, 24.0, pitch) + 0.07 * brake);
+  }`;
+
 /** micro.ts for the far distance, where the map does not reach. (height, piles, ice); `m` is run position, half width, pitch, keep. */
-export const FAR_RELIEF_GLSL = `
+export const FAR_RELIEF_GLSL = `${ICE_GLSL}
+  // Only a fresh slope: elsewhere the ice comes with the bumps.
+  float freshIce(float d, vec4 m){ return m.w > 0.0 ? m.w * (1.0 - smoothstep(m.y + 2.0, m.y + 9.0, abs(d))) * iceStreak(m.x, d, m.y, m.z, ${GROOMED.toFixed(3)}) : 0.0; }
   vec3 farRelief(vec2 p, float d, vec4 m){
     float on = m.w * (1.0 - smoothstep(m.y + 2.0, m.y + 9.0, abs(d)));
-    if (uSlope < 0.5 || on <= 0.0) return vec3(0.0);
-    bool isChop = uSlope < 1.5, isMogul = uSlope > 1.5 && uSlope < 2.5, isStorm = uSlope > 2.5;
+    if (slopeNow < 0.5 || on <= 0.0) return vec3(0.0);
+    bool isChop = slopeNow < 1.5, isMogul = slopeNow > 1.5 && slopeNow < 2.5, isStorm = slopeNow > 2.5;
     float chop = isChop ? 1.0 : isMogul ? 0.35 : 0.5;
     float steep = smoothstep(5.0, 13.0, m.z);
     float broad = vnoise(p * 0.37 + vec2(17.0, 5.0));
     float band = 1.0 - smoothstep(0.15 * m.y, 0.7 * m.y, abs(d - 0.5 * m.y * sin(m.x * 0.136591)));
-    float bare = vnoise(p * 0.07) * 0.65 + vnoise(p * 0.23 + vec2(40.0, 0.0)) * 0.35;
-    float ice = (isChop ? 1.0 : isMogul ? 0.8 : 0.35) * smoothstep(0.6, 0.72, bare + 0.12 * smoothstep(15.0, 24.0, m.z) + 0.05 * band);
+    float ice = (isChop ? 1.0 : isMogul ? 0.8 : 0.35) * iceStreak(m.x, d, m.y, m.z, 0.0);
     float pile = smoothstep(0.42, 0.8, vnoise(p * 0.85) * 0.6 + broad * 0.4);
     float busy = (0.4 + 0.6 * band) * (0.3 + 0.7 * steep);
     float h = chop * (busy * (0.12 + 0.23 * broad) * pile + 0.02 * vnoise(p * 2.1 + vec2(9.0, 0.0)));

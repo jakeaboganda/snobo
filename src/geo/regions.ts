@@ -46,6 +46,10 @@ export interface TerrainMeta {
   source: string;
   attribution: string;
   coverage?: { dem5a: number; dem5b: number; dem10b: number };
+  /** Median height step between the 5 m and 10 m sources that was removed at their seam, metres. */
+  datumShift?: number;
+  /** What a resort grid was made from; a different stamp means it is out of date. */
+  stamp?: string;
   /** Coarse surrounding terrain used only for the backdrop. */
   context?: { file: string; width: number; height: number; cellSize: number; originX: number; originZ: number };
 }

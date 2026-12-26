@@ -1,6 +1,7 @@
 import { atan, atan2, cos, exp, hyp, sin } from '../math/exact.ts';
 import type { SnowField } from '../snow/SnowField.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
+import type { PisteNetwork } from '../terrain/PisteNetwork.ts';
 import type { PisteQuery, PisteSpline } from '../terrain/PisteSpline.ts';
 import { noRelief, type Relief } from '../terrain/micro.ts';
 import { meanPitch, strike } from './pose.ts';
@@ -16,6 +17,14 @@ export const SPACING = { wish: 12, least: 8 };
 /** People sit in the outer part of the run only, as a share of its half width, and not just below a crest. */
 export const SHOULDER = 0.72;
 export const BLIND = 25;
+/** On an open mountain people live within this distance of the player; past the second they are moved, metres. */
+export const BUBBLE = { fill: 600, leave: 760 };
+/** Nearest that somebody may appear there, ahead of the player and behind them. */
+const APPEAR = { ahead: 330, behind: 150 };
+/** Stretch of a run that people are handed out to, metres. */
+const BLOCK = 40;
+/** Skill that belongs on each difficulty, novice to freeride. */
+const BELONGS = [0.08, 0.28, 0.5, 0.75, 0.9, 0.86];
 /** Skis point the way they go; boards can be thrown sideways. Degrees. */
 const SKI_SLIP = 8;
 const LOOK = 6; // ticks between glances
@@ -26,10 +35,16 @@ const NEAR_CONE = cos((80 * Math.PI) / 180);
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 
 /** What the traffic needs to know about the player. */
-export interface Subject { s: number; d: number; x: number; z: number; vs: number; vd: number; /** Riding, so others must steer round them. */ onSnow: boolean }
+export interface Subject { s: number; d: number; x: number; z: number; vs: number; vd: number; /** Riding, so others must steer round them. */ onSnow: boolean; /** Velocity, and the way down the run. */ vx: number; vz: number; tx: number; tz: number }
+
+interface Block { s: number; x: number; z: number; half: number; level: number; share: number }
 
 interface Hill {
   spline: PisteSpline;
+  /** All runs of an open mountain, when `spline` holds more than one. */
+  net?: PisteNetwork | null;
+  /** Average pitch of the mountain, degrees; measured along the run when left out. */
+  pitch?: number;
   /** First and last metre riders use, clear of the lift stations. */
   from: number;
   to: number;
@@ -55,17 +70,28 @@ export class Traffic {
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 0 };
   /** Places where the hill drops away and hides what sits below. */
   readonly crests: number[] = [];
+  private readonly blocks: Block[] = [];
+  private readonly odds: Float64Array;
+  private readonly choice: Int32Array;
 
   constructor(private readonly hill: Hill, private readonly count: number = DENSITY.normal) {
     const { spline, from, to } = hill;
     const h = (s: number) => { const p = spline.at(s); return hill.sample(p.x, p.z, this.tmp).h; };
-    this.pitch = meanPitch(h(from) - h(to), to - from);
+    this.pitch = hill.pitch ?? meanPitch(h(from) - h(to), to - from);
     let last = -1e9;
     for (let s = from + 60; s < to - 60; s += 5) {
       const above = (h(s - 30) - h(s)) / 30;
       const below = (h(s) - h(s + 30)) / 30;
       if (below - above > 0.07 && s - last > 90) { this.crests.push(s); last = s; }
     }
+    for (const p of hill.net?.pieces ?? []) {
+      for (let s = p.s0 + 16; s < p.s1 - 30; s += BLOCK) {
+        const c = spline.at(s + BLOCK / 2);
+        this.blocks.push({ s, x: c.x, z: c.z, half: p.half, level: p.level, share: p.link ? 0.1 : 1 });
+      }
+    }
+    this.odds = new Float64Array(this.blocks.length);
+    this.choice = new Int32Array(this.blocks.length);
   }
 
   private random(): number {
@@ -104,7 +130,7 @@ export class Traffic {
    * over its whole length; later (`offset` -1) they arrive where the player cannot see it.
    */
   private spawn(a: Agent, player: Subject, offset = -1): void {
-    const { spline, from, to } = this.hill;
+    const { spline, from, to, net } = this.hill;
     const initial = offset >= 0;
     a.target = bySkill(BY_SKILL.speed, a.skill) * this.between(0.92, 1.08);
     a.swing = bySkill(a.ski ? BY_SKILL.skiSwing : BY_SKILL.boardSwing, a.skill) * this.between(0.92, 1.05);
@@ -119,7 +145,8 @@ export class Traffic {
     a.side = this.random() < 0.5 ? -1 : 1;
     const long = to - 30 - from;
     let best = -1e9;
-    for (let tries = 0; tries < 24; tries++) {
+    if (net) this.settle(a, player, initial);
+    else for (let tries = 0; tries < 24; tries++) {
       // Steps of the golden ratio cover the run evenly whatever the number of people.
       const even = a.id * 0.6180339887498949 + offset;
       const s = from + (initial && tries === 0 ? even - Math.floor(even) : this.random()) * long;
@@ -142,8 +169,67 @@ export class Traffic {
     a.speed = a.target;
     a.rel = 0;
     if (a.kind === 'sitter') { a.act = 'parked'; a.speed = 0; a.board = (a.side * Math.PI) / 2; a.until = 1e9; }
-    if (this.leafing(a)) { a.rel = a.side * a.swing; a.board = Math.PI / 2; a.until = 3 + 4 * this.random(); a.t = this.random() * 2; }
+    if ((a.act as Agent['act']) === 'rest') a.speed = 0;
+    else if (this.leafing(a)) { a.rel = a.side * a.swing; a.board = Math.PI / 2; a.until = 3 + 4 * this.random(); a.t = this.random() * 2; }
     this.locate(a);
+  }
+
+  /** Find a place on an open mountain: near the player but out of sight, on runs that suit the rider. */
+  private settle(a: Agent, player: Subject, initial: boolean): void {
+    const { spline } = this.hill;
+    let n = 0;
+    let sum = 0;
+    for (let i = 0; i < this.blocks.length; i++) {
+      const b = this.blocks[i];
+      const dx = b.x - player.x;
+      const dz = b.z - player.z;
+      const away = hyp(dx, dz);
+      if (away > BUBBLE.fill || away < (initial ? 48 : dx * player.tx + dz * player.tz > 0 ? APPEAR.ahead : APPEAR.behind)) continue;
+      if (a.kind === 'sitter' && b.half < 12) continue;
+      sum += b.share * Math.max(0.03, 1 - 2.2 * Math.abs(a.skill - BELONGS[b.level]));
+      this.odds[n] = sum;
+      this.choice[n++] = i;
+    }
+    if (n === 0) {
+      // Nothing suitable around here just now: wait out of the way and try again.
+      if (a.s === 0) { a.s = this.blocks[a.id % this.blocks.length].s; a.d = 0; }
+      a.act = 'rest';
+      a.until = 1e9;
+      return;
+    }
+    let best = -1e9;
+    for (let tries = 0; tries < 12; tries++) {
+      const r = this.random() * sum;
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (this.odds[m] > r) hi = m; else lo = m + 1; }
+      const s = this.blocks[this.choice[lo]].s + this.random() * BLOCK;
+      const width = spline.widthAt(s);
+      let d = (this.random() * 2 - 1) * (width - 4);
+      let room = 0;
+      if (a.kind === 'sitter') {
+        d = (d < 0 ? -1 : 1) * width * (0.75 + 0.13 * this.random());
+        if (this.crests.some((c) => s > c - 3 && s < c + BLIND)) room = -1000;
+      }
+      const p = spline.at(s, d);
+      let gap = 1e9;
+      for (const o of this.agents) if (o !== a) gap = Math.min(gap, hyp(o.x - p.x, o.z - p.z));
+      room += Math.min(gap, SPACING.wish);
+      if (room > best) { best = room; a.s = s; a.d = d; }
+      if (room >= SPACING.wish) break;
+    }
+  }
+
+  /** At the end of a run: onto the one that carries on from it. */
+  private follow(a: Agent, next: number): void {
+    const { net } = this.hill;
+    const x = a.x;
+    const z = a.z;
+    const q = net!.nearestNear(next, x, z, this.q);
+    const width = net!.widthAt(q.s) - 0.8;
+    a.s = q.s;
+    a.d = clamp(q.d, -width, width);
+    if (a.speed > 0.05) a.rel = clamp(atan2(-a.vx * q.tz + a.vz * q.tx, a.vx * q.tx + a.vz * q.tz), -1.4, 1.4);
   }
 
   /** First days on a snowboard are spent on the heel edge. */
@@ -160,11 +246,17 @@ export class Traffic {
 
   step(dt: number, player: Subject): void {
     this.tick++;
-    const { from, to } = this.hill;
+    const { net } = this.hill;
     for (const a of this.agents) {
-      const ds = a.s - player.s;
       // Whoever has stopped at the bottom takes the lift after a moment and comes down again.
-      if (a.act === 'rest' && a.until > 1e8 && a.t > 8 && Math.abs(ds) > 25) this.spawn(a, player);
+      const done = a.act === 'rest' && a.until > 1e8 && a.t > 8;
+      if (net) {
+        // Spread the search for new places over time: it looks at the whole mountain.
+        if ((this.tick + a.id) % 48 === 0) {
+          const away = hyp(a.x - player.x, a.z - player.z);
+          if (away > BUBBLE.leave || (done && away > 60)) this.spawn(a, player);
+        }
+      } else if (done && Math.abs(a.s - player.s) > 25) this.spawn(a, player);
       if ((this.tick + a.id) % LOOK === 0) this.glance(a, player, dt * LOOK);
       if ((this.tick + a.id) % 8 === 0) {
         const m = this.hill.sample(a.x, a.z, this.tmp);
@@ -181,11 +273,32 @@ export class Traffic {
         else this.turns(a, dt);
       } else this.idle(a, dt);
       const k = this.curvature(a.s);
+      const { from, to } = net ? this.stretch(a.s) : this.hill;
       a.s = clamp(a.s + (cos(a.rel) * a.speed * dt) / Math.max(0.4, 1 - k * a.d), from, to);
       const w = this.hill.spline.widthAt(a.s) - 0.8;
       a.d = clamp(a.d + sin(a.rel) * a.speed * dt, -w, w);
       this.locate(a);
+      if (net && a.s >= to && a.act === 'ride') {
+        const { next } = net.pieceAt(a.s);
+        if (next >= 0) { this.follow(a, next); this.locate(a); }
+      }
     }
+  }
+
+  private readonly span = { from: 0, to: 0 };
+  /** The part of its run that a rider at `s` may use. */
+  private stretch(s: number): { from: number; to: number } {
+    const p = this.hill.net!.pieceAt(s);
+    this.span.from = p.s0 + 1;
+    this.span.to = p.s1 - 1.5;
+    return this.span;
+  }
+  /** Metres left before a rider has to stop; endless where another run carries on. */
+  private left(s: number): number {
+    const { net, to } = this.hill;
+    if (!net) return to - s;
+    const p = net.pieceAt(s);
+    return p.next >= 0 ? 1e9 : p.s1 - 1.5 - s;
   }
 
   /** What the snow does to a rider: piles and ice, bumps under the legs, jumps, and now and then a fall. */
@@ -253,7 +366,7 @@ export class Traffic {
     const width = this.hill.spline.widthAt(a.s) - 2.2;
     a.hold += dt;
     // Leaving through the bottom: straighten out and stop at the side.
-    const last = this.hill.to - a.s;
+    const last = this.left(a.s);
     if (last < 28) {
       const berth = (a.id % 2 ? 1 : -1) * Math.min(width, 4 + (a.id % 5) * 0.8);
       a.rel += (clamp((berth - a.d) * 0.12, -0.7, 0.7) - a.rel) * Math.min(1, dt * 2);
@@ -315,7 +428,7 @@ export class Traffic {
     const goal = a.side * a.swing;
     a.rel += (goal - a.rel) * Math.min(1, dt / 0.5);
     a.speed += clamp(a.target * slow - a.speed, -2.2 * dt, 1.1 * dt);
-    if (this.hill.to - a.s < 12) { a.act = 'rest'; a.t = 0; a.until = 1e9; return; }
+    if (this.left(a.s) < 12) { a.act = 'rest'; a.t = 0; a.until = 1e9; return; }
     if (slow < 1 && a.speed < 0.9) {
       a.side = turn ? -Math.sign(a.d || a.side) : -a.side;
       a.t = 0;
@@ -381,9 +494,18 @@ export class Traffic {
       if (t > berth || (Math.abs(gap) > berth && Math.abs(dd) > berth)) return;
       if (t < worst) { worst = t; away = gap >= 0 ? -1 : 1; }
     };
-    for (const o of this.agents) if (o !== a) consider(o.s, o.d, cos(o.rel) * o.speed, sin(o.rel) * o.speed, 2.8);
+    // On an open mountain runs meet, so places are compared on the ground, in the direction this rider's run goes.
+    const seen = (x: number, z: number, vx: number, vz: number, berth: number) => {
+      const dx = x - a.x;
+      const dz = z - a.z;
+      if (Math.abs(dx) > reach || Math.abs(dz) > reach) return;
+      consider(a.s + (dx * a.tx + dz * a.tz), a.d + (-dx * a.tz + dz * a.tx), vx * a.tx + vz * a.tz, -vx * a.tz + vz * a.tx, berth);
+    };
+    if (this.hill.net) for (const o of this.agents) { if (o !== a) seen(o.x, o.z, o.vx, o.vz, 2.8); }
+    else for (const o of this.agents) if (o !== a) consider(o.s, o.d, cos(o.rel) * o.speed, sin(o.rel) * o.speed, 2.8);
     // The player turns harder and less predictably than the crowd, so they get more room.
-    if (player.onSnow) consider(player.s, player.d, player.vs, player.vd, 4.2);
+    if (this.hill.net) { if (player.onSnow) seen(player.x, player.z, player.vx, player.vz, 4.2); }
+    else if (player.onSnow) consider(player.s, player.d, player.vs, player.vd, 4.2);
     if (worst === Infinity) { a.seen = 0; return; }
     // The clock starts at first sight.
     a.seen = a.seen ? a.seen + dt : 1e-6;
@@ -393,10 +515,18 @@ export class Traffic {
     a.avoid = { side: away, t: 0.7, brake: worst < 1.9 };
   }
 
-  /** Flinch away from someone passing too close. */
-  startle(a: Agent, playerD: number): void {
+  /** How far ahead of the player and to their right somebody is, metres along the run. */
+  relation(a: Agent, player: Subject): { ahead: number; right: number; speed: number } {
+    if (!this.hill.net) return { ahead: a.s - player.s, right: a.d - player.d, speed: cos(a.rel) * a.speed };
+    const dx = a.x - player.x;
+    const dz = a.z - player.z;
+    return { ahead: dx * player.tx + dz * player.tz, right: -dx * player.tz + dz * player.tx, speed: a.vx * player.tx + a.vz * player.tz };
+  }
+
+  /** Flinch away from someone passing too close, who is on the left when `right` is positive. */
+  startle(a: Agent, right: number): void {
     a.startle = 1.1;
-    if (a.act === 'ride') a.avoid = { side: a.d >= playerD ? 1 : -1, t: 0.6, brake: false };
+    if (a.act === 'ride') a.avoid = { side: right >= 0 ? 1 : -1, t: 0.6, brake: false };
   }
 
   /** Change a rider's velocity in world axes. */

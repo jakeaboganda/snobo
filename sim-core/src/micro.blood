@@ -13,6 +13,19 @@ pub const STORM: i32 = 3
 
 const TAU: f64 = 6.283185307179586
 
+/// Overnight grooming buries most of the ice again.
+const GROOMED: f64 = -0.13
+
+/// How far the snow is scraped to ice, 0..1: long wandering streaks down the run, more where it is steep and
+/// most on the outside of the turns, where everybody brakes.
+pub fn ice_streak(s: f64, d: f64, width: f64, pitch: f64, wear: f64) -> f64 {
+    let u = (d + 6.0 * (value_noise(s * 0.019 + 7.0, d * 0.07 + 3.0) - 0.5)) * 0.21
+    let v = (s + 14.0 * (value_noise(s * 0.033 + 51.0, d * 0.09 + 17.0) - 0.5)) * 0.05
+    let n = value_noise(u, v) * 0.55 + value_noise(u * 2.3 + 40.0, v * 2.3) * 0.3 + value_noise(u * 3.9, v * 3.9 + 9.0) * 0.15
+    let brake = smooth(0.2, 0.7, (d / width) * sin((s * TAU) / 46.0 - 0.5))
+    smooth(0.52, 0.82, n + wear + 0.13 * smooth(15.0, 24.0, pitch) + 0.07 * brake)
+}
+
 /// `s` and `d` are the place along and across the run, `width` its half width there, `pitch` its slope in
 /// degrees, `keep` 0..1 fades it out.
 pub fn relief(kind: i32, x: f64, z: f64, s: f64, d: f64, width: f64, pitch: f64, keep: f64) -> Relief {
@@ -28,9 +41,7 @@ pub fn relief(kind: i32, x: f64, z: f64, s: f64, d: f64, width: f64, pitch: f64,
     let broad = value_noise(x * 0.37 + 17.0, z * 0.37 + 5.0)
     // Everyone turns in the same places: a band that swings from side to side down the run.
     let band = 1.0 - smooth(0.15 * width, 0.7 * width, (d - 0.5 * width * sin((s * TAU) / 46.0)).abs())
-    // Steep pitches and the ends of turns are scraped down to the base.
-    let bare = value_noise(x * 0.07, z * 0.07) * 0.65 + value_noise(x * 0.23 + 40.0, z * 0.23) * 0.35
-    let ice = iced * smooth(0.6, 0.72, bare + 0.12 * smooth(15.0, 24.0, pitch) + 0.05 * band)
+    let ice = iced * ice_streak(s, d, width, pitch, 0.0)
     let pile = smooth(0.42, 0.8, value_noise(x * 0.85, z * 0.85) * 0.6 + broad * 0.4)
     let busy = (0.4 + 0.6 * band) * (0.3 + 0.7 * steep)
     let h = chop * (busy * (0.12 + 0.23 * broad) * pile + 0.02 * value_noise(x * 2.1 + 9.0, z * 2.1))
@@ -73,22 +84,58 @@ pub fn pitches(heights: Heights, p: Piste) -> Vec<f64> {
     out
 }
 
-/// The bumps at a point whose place on the run is known.
-pub fn World.relief_on(w: World, kind: i32, x: f64, z: f64, s: f64, d: f64) -> Relief {
-    if kind == FRESH { return Relief {} }
-    let width = w.piste.width_at(s)
-    // Past either end of the run, and on the narrow paths to the lifts, the snow is left smooth.
-    let ends = fmin(1.0, fmax(0.0, fmin(s, w.piste.length - s) / 12.0)) * fmin(1.0, fmax(0.0, (width - 8.0) / 6.0))
-    if ends <= 0.0 { return Relief {} }
+/// How much of the bumps to keep, 0..1: past either end of the run, on the narrow paths to the lifts and at
+/// the stations the snow is left smooth.
+fn World.keep_at(w: World, x: f64, z: f64, s: f64, seam: f64, width: f64) -> f64 {
+    let left = fmin(s, w.piste.length - s)
+    if w.piste.open() {
+        let p = w.piste.piece_at(s)
+        left = fmin(s - p.s0, p.s1 - s)
+    }
+    let ends = fmin(1.0, fmax(0.0, left / 12.0)) * fmin(1.0, fmax(0.0, (width - 8.0) / 6.0))
+    // Where two runs meet, the bumps of one fade out before those of the other begin.
+    if w.piste.open() { ends *= smooth(4.0, 14.0, seam) }
+    if ends <= 0.0 { return 0.0 }
     let keep: f64 = 1.0
-    for i in 0..w.stations.len() { keep = fmin(keep, smooth(26.0, 44.0, hyp(x - w.stations[i].x, z - w.stations[i].z))) }
-    let i = fmin(w.pitches.len().to_f64() - 1.0, fmax(0.0, (s / 2.0).floor())).to_u64()
-    relief(kind, x, z, s, d, width, w.pitches[i], ends * keep)
+    let near = w.stations_near(x, z)
+    for i in near.from..near.to {
+        let st = w.station_of(i)
+        keep = fmin(keep, smooth(26.0, 44.0, hyp(x - st.x, z - st.z)))
+    }
+    ends * keep
+}
+fn World.pitch_at(w: World, s: f64) -> f64 { w.pitches[fmin(w.pitches.len().to_f64() - 1.0, fmax(0.0, (s / 2.0).floor())).to_u64()] }
+
+/// Condition of the snow at a place along a run: mogul fields and ungroomed runs have their own.
+pub fn World.kind_at(w: World, kind: i32, s: f64) -> i32 {
+    let own = w.snow_at(s)
+    if own == 1 { MOGUL } else if own == 2 && kind != FRESH { STORM } else { kind }
 }
 
-/// The bumps at any point.
-pub fn World.relief(w: World, kind: i32, x: f64, z: f64) -> Relief {
+/// The bumps at a point whose place on the run is known.
+pub fn World.relief_on(w: World, kind: i32, x: f64, z: f64, s: f64, d: f64) -> Relief {
+    if w.piste.open() {
+        if w.kind_at(kind, s) == FRESH { return Relief {} }
+        // Where two runs meet, the place decides which one's snow it is.
+        return w.relief(kind, x, z)
+    }
     if kind == FRESH { return Relief {} }
+    let width = w.piste.width_at(s)
+    let keep = w.keep_at(x, z, s, 1000.0, width)
+    if keep <= 0.0 { return Relief {} }
+    relief(kind, x, z, s, d, width, w.pitch_at(s), keep)
+}
+
+/// The bumps at any point. Fresh snow has none, but the same places are hard under it.
+pub fn World.relief(w: World, today: i32, x: f64, z: f64) -> Relief {
     let q = w.piste.nearest(x, z)
-    w.relief_on(kind, x, z, q.s, q.d)
+    let kind = w.kind_at(today, q.s)
+    let width = w.piste.width_at(q.s)
+    let keep = w.keep_at(x, z, q.s, q.seam, width)
+    if keep <= 0.0 { return Relief {} }
+    if kind == FRESH {
+        if w.snow_at(q.s) == 2 { return Relief {} }
+        return Relief { ice: surface(w.snow).ice * keep * (1.0 - smooth(width + 2.0, width + 9.0, q.d.abs())) * ice_streak(q.s, q.d, width, w.pitch_at(q.s), GROOMED) }
+    }
+    relief(kind, x, z, q.s, q.d, width, w.pitch_at(q.s), keep)
 }

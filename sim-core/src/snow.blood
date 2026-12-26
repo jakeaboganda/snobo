@@ -33,13 +33,6 @@ pub fn value_noise(x: f64, z: f64) -> f64 {
     a + (b - a) * v
 }
 
-/// Wind-scoured hard patches, 0..1. The snow shader draws the same ones.
-pub fn ice_patch(x: f64, z: f64) -> f64 {
-    let n = value_noise(x * 0.07, z * 0.07) * 0.65 + value_noise(x * 0.23 + 40.0, z * 0.23) * 0.35
-    let t = fmin(1.0, fmax(0.0, (n - 0.62) / 0.14))
-    t * t * (3.0 - 2.0 * t)
-}
-
 @derive(Copy) pub struct Rect { x0: i64 = 0, z0: i64 = 0, x1: i64 = 0, z1: i64 = 0 }
 /// An edge on the snow: its centre, and half its length as a vector.
 @derive(Copy) pub struct Stroke { x: f64 = 0.0, z: f64 = 0.0, ax: f64 = 0.0, az: f64 = 0.0, set: bool = false }
@@ -89,8 +82,7 @@ pub fn Snow.sample(f: Snow, data: [f32], x: f64, z: f64, dx: f64, dz: f64, kind:
         }
     }
     let s = surface(kind)
-    let natural: f64 = if s.ice > 0.0 { s.ice * ice_patch(x, z) } else { 0.0 }
-    out.ice = clamp(natural + scrape * (1.0 - s.depth), 0.0, 1.0)
+    out.ice = clamp(scrape * (1.0 - s.depth), 0.0, 1.0)
     out
 }
 

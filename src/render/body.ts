@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const V = THREE.Vector3;
 type V3 = THREE.Vector3;
@@ -207,11 +208,11 @@ export function pantsShape(fine: boolean): Shape {
   const k = fine ? 1 : 0;
   const legs = REST.map((r, i) => {
     const thigh = limb(mix3(r.knee, r.hip, 1.02), r.knee, 0.1, 0.087, creases(0.004 * k, i * 2 + 2, 0, 0.5));
-    const shin = limb(r.knee, mix3(r.knee, r.ankle, 0.94), 0.089, 0.098, creases(0.0046 * k, i * 2 + 2, 0.5, 1));
+    const shin = limb(r.knee, mix3(r.knee, r.ankle, 0.9), 0.089, 0.093, creases(0.0046 * k, i * 2 + 2, 0.5, 1));
     // Keep the thighs apart below the seat, or a wide stance would stretch the cloth between them into a skirt.
     const own = i ? 1 : -1;
     const gap = fine ? 0.02 : 0.036;
-    return (x: number, y: number, z: number) => cut(cut(join(thigh(x, y, z), shin(x, y, z), 0.03), -(y + 0.845), 0.012), gap * step01(-0.09, -0.15, y) - own * z - 0.2 * step01(-0.12, -0.08, y), 0.02);
+    return (x: number, y: number, z: number) => cut(cut(join(thigh(x, y, z), shin(x, y, z), 0.03), -(y + 0.79), 0.012), gap * step01(-0.09, -0.15, y) - own * z - 0.2 * step01(-0.12, -0.08, y), 0.02);
   });
   return (x, y, z) => join(blob(x, y - 0.0, z, 0.122, 0.13, 0.152), join(legs[0](x, y, z), legs[1](x, y, z), 0.02), 0.05);
 }
@@ -221,15 +222,10 @@ const col = (s: string) => new THREE.Color(s);
 /** Outer clothing for the player, about 1.2 cm between vertices. */
 export function outfit(): { jacket: THREE.BufferGeometry; torso: THREE.BufferGeometry; pants: THREE.BufferGeometry } {
   const jacket = skin(surface(jacketShape(true), [-0.22, -0.2, -0.72], [0.22, 0.64, 0.72], 0.0125));
-  // The same jacket without its collar and hood, for looking out through the rider's own eyes.
-  const index = jacket.getIndex()!.array;
-  const at = jacket.getAttribute('position');
-  const low = (v: number) => at.getY(v) < 0.5 - 0.9 * Math.max(0, 0.1 - Math.abs(at.getZ(v))) || Math.abs(at.getZ(v)) > 0.17;
-  const kept: number[] = [];
-  for (let i = 0; i < index.length; i += 3) if (low(index[i]) && low(index[i + 1]) && low(index[i + 2])) kept.push(index[i], index[i + 1], index[i + 2]);
-  const torso = new THREE.BufferGeometry();
-  for (const [name, a] of Object.entries(jacket.attributes)) torso.setAttribute(name, a);
-  torso.setIndex(kept);
+  // The same jacket for looking out through the rider's own eyes: the waist and the sleeves, each closed with a round
+  // end. Nearer than that a coat only blocks the view of the board, and a shoulder would fill a corner of the lens.
+  const whole = jacketShape(true, false);
+  const torso = skin(surface((x, y, z) => { const a = Math.abs(z); return cut(whole(x, y, z), Math.min(0.315 - a, cut(a - 0.185, y - 0.27, 0.03)), 0.05); }, [-0.22, -0.2, -0.72], [0.22, 0.52, 0.72], 0.0125));
   const pants = skin(surface(pantsShape(true), [-0.2, -0.9, -0.3], [0.22, 0.19, 0.3], 0.0125));
   const cloth = col('#2c3a4b'); const patch = col('#1b242f');
   dye(pants, (x, y, z, c) => {
@@ -273,30 +269,88 @@ export function clothe(j: Joints, toes: readonly [V3, V3], mirror: number, bones
   return { facing, chest };
 }
 
-/** Snowboard boot, toes toward +x, sole at y = 0. */
+/** The upper of a boot, without its sole: what straps and highback are moulded round. */
+const upper: Shape = (() => {
+  const foot = limb([-0.045, 0.062, 0], [0.128, 0.05, 0], 0.058, 0.05);
+  const shaft = limb([-0.048, 0.09, 0], [-0.026, 0.27, 0], 0.064, 0.074);
+  return (x, y, z) => join(join(foot(x, y * 0.95, z), shaft(x, y, z), 0.055), blob(x + 0.068, y - 0.05, z, 0.05, 0.05, 0.048), 0.02);
+})();
+/** Snowboard boot, toes toward +x, sole at y = 0: cuff, tongue under its laces, toe cap and a welted sole. */
 export function bootShape(): THREE.BufferGeometry {
-  const foot = limb([-0.045, 0.062, 0], [0.125, 0.052, 0], 0.056, 0.047);
-  const shaft = limb([-0.045, 0.09, 0], [-0.03, 0.235, 0], 0.063, 0.071);
   const g = surface((x, y, z) => {
-    let d = join(foot(x, y * 0.95, z), shaft(x, y, z), 0.05);
-    d -= 0.0035 * Math.max(0, Math.sin(y * 130 + x * 20)) * step01(0.0, 0.03, x + 0.02) * step01(0.05, 0.08, y);
-    const sole = Math.max(Math.abs(y - 0.012) - 0.012, Math.hypot(Math.max(0, Math.abs(x - 0.035) - 0.09), z) - 0.057);
-    return cut(join(d, sole, 0.006), Math.max(-y, y - 0.235), 0.01);
-  }, [-0.14, -0.02, -0.1], [0.21, 0.27, 0.1], 0.0085);
-  const body = col('#23262c'); const rubber = col('#0d0e10'); const trim = col('#8d8f92');
-  return dye(g, (x, y, z, c) => { c.copy(body).lerp(rubber, step01(0.03, 0.022, y)); if (y > 0.2) c.lerp(trim, 0.35); if (x > 0.02 && Math.abs(z) < 0.018 && y > 0.07) c.lerp(trim, 0.5 * step01(0.2, 0.6, Math.sin(y * 260))); });
+    let d = upper(x, y, z);
+    // The tongue stands proud between the lacing, and the laces cross it.
+    const instep = step01(-0.01, 0.02, x) * step01(0.075, 0.1, y) * step01(0.27, 0.24, y);
+    d -= 0.006 * instep * step01(0.036, 0.026, Math.abs(z));
+    d -= 0.0035 * instep * step01(0.044, 0.036, Math.abs(z)) * step01(0.2, 0.7, Math.sin(y * 210 + Math.abs(z) * 60));
+    // Padded collar, a seam round the toe cap.
+    d -= 0.006 * step01(0.236, 0.25, y);
+    d += 0.0025 * step01(0.006, 0.002, Math.abs(x - 0.098 + 0.25 * y)) * step01(0.1, 0.08, y);
+    const sole = Math.max(Math.abs(y - 0.013) - 0.013, Math.hypot(Math.max(0, Math.abs(x - 0.036) - 0.094), z) - 0.06);
+    return cut(join(d, sole, 0.005), Math.max(-y, y - 0.262), 0.01);
+  }, [-0.15, -0.02, -0.11], [0.22, 0.3, 0.11], 0.0075);
+  const body = col('#2b2f37'); const rubber = col('#0d0e10'); const trim = col('#a9adb2'); const cap = col('#17191d');
+  return dye(g, (x, y, z, c) => {
+    c.copy(body).lerp(cap, Math.max(step01(0.096, 0.1, x + 0.25 * y) * step01(0.1, 0.09, y), step01(-0.075, -0.082, x)));
+    c.lerp(rubber, step01(0.03, 0.024, y));
+    if (y > 0.236) c.lerp(trim, 0.3);
+    if (x > -0.01 && Math.abs(z) < 0.044 && y > 0.085 && y < 0.25) c.lerp(trim, 0.75 * step01(0.3, 0.7, Math.sin(y * 210 + Math.abs(z) * 60)));
+  });
+}
+
+/** A binding in the boot's own frame: baseplate with its side rails, a highback leaning into the calf, ankle and toe straps with ratchets. */
+export function bindingShape(): THREE.BufferGeometry {
+  const size = 0.0065;
+  const shell = (off: number, thick: number): Shape => (x, y, z) => Math.abs(upper(x, y, z) - off - thick / 2) - thick / 2;
+  const plate = surface((x, y, z) => {
+    const a = Math.abs(z);
+    const deck = Math.max(Math.abs(y + 0.002) - 0.008, Math.hypot(Math.max(0, Math.abs(x - 0.015) - 0.085), z) - 0.066);
+    // Rails rise beside the boot and meet in a hoop behind the heel.
+    const rail = Math.max(Math.abs(Math.hypot(Math.min(0, x + 0.03), a) - 0.074) - 0.006, x - 0.07, -(x + 0.12), y - 0.05 + 0.35 * Math.max(0, x) - 0.2 * Math.max(0, -x - 0.05), -(y + 0.008));
+    return join(deck, rail, 0.008);
+  }, [-0.13, -0.03, -0.1], [0.13, 0.09, 0.1], size);
+  const back = surface((x, y, z) => {
+    const t = (y - 0.045) / 0.2;
+    // Wide at the heel cup, waisted, and rounded off at the calf; a window saves weight.
+    const wide = 0.07 - 0.016 * Math.sin(Math.PI * Math.min(1, Math.max(0, t)));
+    let d = Math.max(shell(0.006, 0.009)(x, y, z), x + 0.045 - 0.1 * (y - 0.1), Math.abs(z) - wide, 0.045 - y, Math.hypot(Math.max(0, y - 0.2), z) - 0.068);
+    d = Math.max(d, 0.021 - Math.hypot(z, Math.max(0, Math.abs(y - 0.115) - 0.018)));
+    return d;
+  }, [-0.16, 0.03, -0.1], [0, 0.29, 0.1], size);
+  const strap = (at: number, lean: number, half: number, low: number) => surface((x, y, z) => {
+    const u = x - at + lean * (y - 0.08);
+    const taper = half * (0.62 + 0.38 * step01(0.075, 0.03, Math.abs(z)));
+    return Math.max(shell(0.002, 0.009)(x, y, z), Math.abs(u) - taper, low - y);
+  }, [-0.12, 0.01, -0.1], [0.21, 0.2, 0.1], size);
+  const dyed = (g: THREE.BufferGeometry, main: string, second: string, edge: (x: number, y: number, z: number) => number) => {
+    const a = col(main); const b = col(second);
+    return dye(g, (x, y, z, c) => c.copy(a).lerp(b, edge(x, y, z)));
+  };
+  const parts = [
+    dyed(plate, '#1a1d22', '#2f353d', (_x, y) => step01(0.03, 0.045, y)),
+    dyed(back, '#14766f', '#0d3f3c', (_x, y) => step01(0.21, 0.22, y)),
+    dyed(strap(0.012, 0.55, 0.027, 0.03), '#48515c', '#14766f', (_x, y, z) => step01(0.012, 0.009, Math.abs(z)) * step01(0.08, 0.09, y)),
+    dyed(strap(0.122, 0.2, 0.018, 0.026), '#48515c', '#6d7883', (_x, _y, z) => step01(0.02, 0.016, Math.abs(z))),
+  ];
+  // Ratchets and their ladders on the outer side.
+  for (const [x, y, z, tilt] of [[0.022, 0.082, 0.066, 0.5], [0.118, 0.05, 0.062, 0.35]] as const) {
+    const m = new THREE.Matrix4().makeRotationX(tilt).setPosition(x, y, z);
+    parts.push(dye(new THREE.BoxGeometry(0.036, 0.034, 0.013).applyMatrix4(m), (_x, _y, _z, c) => c.set('#aab2bb')));
+    parts.push(dye(new THREE.BoxGeometry(0.026, 0.016, 0.02).translate(0, 0.012, 0.004).applyMatrix4(m), (_x, _y, _z, c) => c.set('#e06a35')));
+  }
+  return mergeGeometries(parts.map((p) => { const g = p.index ? p.toNonIndexed() : p; g.deleteAttribute('uv'); return g; }));
 }
 
 /**
  * Jacket panels, painted per pixel from where the cloth lay before it was bent: dark shoulders and cuffs,
  * a seam between the panels, the zip and two pocket outlines.
  */
-export function panels(sh: THREE.WebGLProgramParametersWithUniforms): void {
+export function panels(sh: THREE.WebGLProgramParametersWithUniforms, own = false): void {
   sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vCut;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvCut = position;');
-  sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vCut;').replace('#include <color_fragment>', `#include <color_fragment>
+  sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>\nvarying vec3 vCut;\n// Seen by their wearer, sleeves are one colour up to where they end.\n#define SLEEVES ${own ? 'step(0.3, a)' : '0.0'}`).replace('#include <color_fragment>', `#include <color_fragment>
     {
       float a = abs(vCut.z), w = max(fwidth(vCut.y) + fwidth(a), 0.0008);
-      float line = 0.40 - 0.35 * max(0.0, a - 0.2);
+      float line = 0.40 - 0.35 * max(0.0, a - 0.2) + SLEEVES;
       vec3 deep = vec3(0.028, 0.032, 0.040), seam = vec3(0.17, 0.035, 0.012);
       vec3 cloth = mix(vec3(0.56, 0.095, 0.028), deep, max(smoothstep(-w, w, vCut.y - line), smoothstep(-w, w, a - 0.525)));
       cloth = mix(cloth, seam, 0.75 * smoothstep(0.0025 + w, 0.0025, abs(vCut.y - line + 0.012)) * step(a, 0.52));
@@ -308,20 +362,36 @@ export function panels(sh: THREE.WebGLProgramParametersWithUniforms): void {
     }`);
 }
 
-/** Loosely closed glove; fingers along +y, thumb toward +x. */
-export function gloveShape(): THREE.BufferGeometry {
-  const fingers = [-0.03, -0.01, 0.01, 0.03].map((z) => limb([0, 0.03, z], [0.028, 0.078 - Math.abs(z) * 0.25, z * 0.9], 0.0145, 0.0125));
-  const curl = [-0.03, -0.01, 0.01, 0.03].map((z) => limb([0.028, 0.078 - Math.abs(z) * 0.25, z * 0.9], [0.058, 0.05, z * 0.85], 0.013, 0.0115));
-  const thumb = limb([0.01, -0.005, 0.03], [0.05, 0.035, 0.03], 0.017, 0.014);
-  const g = surface((x, y, z) => {
-    let d = blob(x, y - 0.01, z, 0.028, 0.05, 0.046);
-    for (const f of fingers) d = join(d, f(x, y, z), 0.008);
-    for (const f of curl) d = join(d, f(x, y, z), 0.005);
-    d = join(d, thumb(x, y, z), 0.014);
-    return join(d, cut(limb([0, -0.1, 0], [0, -0.03, 0], 0.052, 0.04)(x, y, z), -(y + 0.1), 0.006), 0.012);
-  }, [-0.08, -0.12, -0.08], [0.1, 0.12, 0.08], 0.0062);
-  const leather = col('#1d2025'); const cuff = col('#c9502c');
-  return dye(g, (_x, y, _z, c) => c.copy(leather).lerp(cuff, step01(-0.052, -0.058, y) * step01(-0.092, -0.086, y)));
+/** Loosely closed winter glove; fingers along +y, thumb toward +x, with a ribbed gauntlet drawn over the sleeve. */
+export function gloveShape(): { hand: THREE.BufferGeometry; cuff: THREE.BufferGeometry } {
+  // Little finger to index: each tapers, has its own length, and curls round an unseen grip.
+  const fingers = [[0.036, 0.8], [0.012, 0.97], [-0.012, 1.02], [-0.036, 0.92]].map(([z, l]) => {
+    const a: P3 = [-0.006, 0.036, z]; const b: P3 = [0.004, 0.036 + 0.036 * l, z * 1.04]; const c: P3 = [0.03, 0.036 + 0.058 * l, z * 1.0]; const d: P3 = [0.055, 0.036 + 0.047 * l, z * 0.94];
+    return [limb(a, b, 0.0142, 0.0135), limb(b, c, 0.0135, 0.0125), limb(c, d, 0.0125, 0.0105)];
+  });
+  const thumb = [limb([0.008, -0.022, 0.03], [0.036, 0.006, 0.046], 0.019, 0.0165), limb([0.036, 0.006, 0.046], [0.056, 0.034, 0.036], 0.0165, 0.0125)];
+  const cuff = limb([0, -0.118, 0], [0, -0.036, 0], 0.073, 0.045);
+  const hand = surface((x, y, z) => {
+    let d = blob(x + 0.002, y - 0.008, z, 0.027, 0.056, 0.05);
+    // Padded knuckles across the back of the hand.
+    d = join(d, limb([-0.016, 0.03, -0.034], [-0.016, 0.03, 0.034], 0.013, 0.013)(x, y, z), 0.01);
+    for (const f of fingers) { let one = f[0](x, y, z); one = join(one, f[1](x, y, z), 0.006); one = join(one, f[2](x, y, z), 0.005); d = join(d, one, y > 0.045 ? 0.0015 : 0.006); }
+    d = join(d, join(thumb[0](x, y, z), thumb[1](x, y, z), 0.008), 0.01);
+    return join(d, limb([0, -0.05, 0], [0, -0.02, 0], 0.034, 0.034)(x, y, z), 0.014);
+  }, [-0.09, -0.1, -0.09], [0.1, 0.12, 0.09], 0.0052);
+  // The cuff is a piece of its own: it follows the forearm while the hand turns at the wrist.
+  const gauntlet = surface((x, y, z) => {
+    // Gauntlet: elastic ribs at the wrist, then a flared, hemmed cuff.
+    const ribs = 0.0022 * Math.sin(y * 420) * step01(-0.088, -0.08, y) * step01(-0.036, -0.044, y);
+    return cut(cuff(x, y, z) + 0.005 * Math.exp(-(((y + 0.06) / 0.016) ** 2)) - ribs, -(y + 0.12), 0.004);
+  }, [-0.09, -0.14, -0.09], [0.09, 0.03, 0.09], 0.0055);
+  const leather = col('#22262c'); const pad = col('#3a4149'); const rib = col('#14181d'); const cuffColor = col('#c9502c');
+  const paint = (x: number, y: number, z: number, c: THREE.Color) => {
+    c.copy(leather).lerp(pad, step01(-0.012, -0.02, x) * step01(0.0, 0.012, y) * step01(0.046, 0.04, Math.abs(z)));
+    c.lerp(rib, step01(-0.036, -0.044, y) * (0.55 + 0.45 * Math.sin(y * 420)));
+    c.lerp(cuffColor, step01(-0.086, -0.09, y) * step01(-0.112, -0.108, y));
+  };
+  return { hand: dye(hand, paint), cuff: dye(gauntlet, paint) };
 }
 
 /** Helmet, face, neck gaiter and goggles, looking toward +x with the head's centre at the origin. */

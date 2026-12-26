@@ -8,7 +8,8 @@ import type { Mountain } from '../terrain/Mountain.ts';
 import { atmospheric } from './atmosphere.ts';
 import { bake, moves } from './bake.ts';
 import { STAFF, type Crowd } from './Crowd.ts';
-import { box, signTexture, tint } from './props.ts';
+import { signTexture } from './props.ts';
+import { box, tint } from './shapes.ts';
 
 /** The part of the resort loop the scenery needs: which chair is the player's, and what it is doing. */
 export interface LiftView {
@@ -29,6 +30,32 @@ interface Staff { x: number; y: number; z: number; yaw: number }
 
 /** Passengers are drawn on chairs this close to the camera. */
 const SEE = 230;
+/** On a whole mountain, lifts further away than this are left out, and their chairs already at the second distance. */
+const FAR = 3200;
+const TURN = 1100;
+const cabins = (l: LiftLine) => l.lift.type === 'gondola' || l.lift.type === 'ropeway';
+/** Distance from a lift to the camera on the map. */
+function apart(l: LiftLine, c: THREE.Vector3): number {
+  const dx = l.top.x - l.base.x;
+  const dz = l.top.z - l.base.z;
+  const t = Math.min(1, Math.max(0, ((c.x - l.base.x) * dx + (c.z - l.base.z) * dz) / (dx * dx + dz * dz)));
+  return Math.hypot(l.base.x + dx * t - c.x, l.base.z + dz * t - c.z);
+}
+
+/** A cabin around the same four seats, open to one side; the panes are only frames, so the view stays clear. */
+function cabinGeometry(): THREE.BufferGeometry {
+  const y = -HANGER;
+  const red = '#c23a2b';
+  const dark = '#27313b';
+  return mergeGeometries([
+    box(0.16, 0.16, 0.5, 0, 0.02, 0, '#2a323a'), cylinder(0.05, 0.05, HANGER - 1.6, 0, -(HANGER - 1.6) / 2, 0.1, '#5d6a76'),
+    box(2.7, 0.14, 2.0, 0, y + 1.5, -0.1, '#f2f5f8'), box(2.74, 0.1, 2.04, 0, y + 1.4, -0.1, red), box(2.7, 0.12, 2.0, 0, y - 0.62, -0.1, dark),
+    ...[-1.33, 1.33].flatMap((x) => [box(0.05, 0.62, 2.0, x, y - 0.3, -0.1, red), box(0.05, 0.08, 2.0, x, y + 0.04, -0.1, dark), ...[-1.05, 0.85].map((z) => box(0.07, 2.0, 0.07, x, y + 0.4, z, dark))]),
+    box(2.7, 1.0, 0.05, 0, y - 0.1, 0.88, red), box(2.7, 0.4, 0.05, 0, y - 0.4, -1.08, red), box(0.06, 2.0, 0.06, 0, y + 0.4, 0.88, dark),
+    box(2.4, 0.1, 0.48, 0, y - 0.06, -0.02 + 0.28, '#2b3f55'), box(2.4, 0.4, 0.06, 0, y + 0.32, 0.56, '#2b3f55'),
+  ]);
+}
+
 const cylinder = (r0: number, r1: number, h: number, x: number, y: number, z: number, color: string) => tint(new THREE.CylinderGeometry(r0, r1, h, 12).translate(x, y, z), color);
 
 /** Pipe across the chair. */
@@ -39,16 +66,27 @@ export class LiftScenery {
   readonly group = new THREE.Group();
   private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
   private readonly disposables: { dispose(): void }[] = [this.solid];
-  private readonly lines: { line: LiftLine; chairs: THREE.InstancedMesh; bars: THREE.InstancedMesh; wheels: THREE.Mesh[]; flaps: THREE.Object3D[]; staff: Staff[] }[] = [];
-  private readonly boards: THREE.Group[] = [];
+  private readonly lines: { line: LiftLine; chairs: THREE.InstancedMesh; bars: THREE.InstancedMesh; wheels: THREE.Mesh[]; flaps: THREE.Object3D[]; staff: Staff[]; home: THREE.Group }[] = [];
+  private readonly boards: { x: number; z: number; group: THREE.Group; paint: (() => void) | null; home: THREE.Group }[] = [];
+  /** The same words are on many lifts. */
+  private readonly painted = new Map<string, THREE.MeshLambertMaterial>();
+  /** Where the lift being built goes. */
+  private home: THREE.Group;
+  private readonly blank = new THREE.MeshLambertMaterial();
   private readonly m = new THREE.Matrix4();
   private readonly tilt = new THREE.Matrix4();
   private readonly e = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly g: CablePoint = { x: 0, y: 0, z: 0, tx: 0, ty: 0, tz: 0 };
 
   constructor(private readonly mountain: Mountain) {
-    for (const line of mountain.route) this.build(line);
-    this.disposables.push(...bake(this.group, this.solid));
+    this.home = this.group;
+    for (const line of mountain.route) {
+      // On a whole mountain each lift is a group of its own, so those far away need not be drawn.
+      if (mountain.network) this.group.add((this.home = new THREE.Group()));
+      this.build(line);
+      if (mountain.network) this.disposables.push(...bake(this.home, this.solid));
+    }
+    if (!mountain.network) this.disposables.push(...bake(this.group, this.solid));
     this.group.traverse((o) => { if (o instanceof THREE.Mesh) { o.castShadow = true; o.receiveShadow = false; } });
   }
 
@@ -67,12 +105,12 @@ export class LiftScenery {
     for (const side of [1, -1] as const) {
       const g = new THREE.BufferGeometry().setFromPoints(line.cable(side).map((p) => new THREE.Vector3(p.x, p.y, p.z)));
       this.disposables.push(g);
-      this.group.add(new THREE.Line(g, cable));
+      this.home.add(new THREE.Line(g, cable));
     }
     // Towers, never planted in the middle of the run.
     const { spline } = this.mountain;
     const q = { s: 0, d: 0, tx: 0, tz: 0 };
-    const stand = line.towers.filter((t) => { spline.nearest(t.x, t.z, q); return !(Math.abs(q.d) < spline.widthAt(q.s) - 1 && q.s > 2 && q.s < spline.length - 2); });
+    const stand = line.towers.filter((t) => { spline.nearest(t.x, t.z, q); return this.mountain.network ? spline.beyond(q) > -1 : !(Math.abs(q.d) < spline.widthAt(q.s) - 1 && q.s > 2 && q.s < spline.length - 2); });
     const sheave = (x: number) => [box(0.22, 0.2, 2.2, x, 0.06, 0, '#39434e'), ...[-0.9, -0.45, 0, 0.45, 0.9].map((z) => tint(new THREE.CylinderGeometry(0.2, 0.2, 0.12, 10).rotateZ(Math.PI / 2).translate(x, -0.12, z), '#20262c'))];
     const arm = mergeGeometries([box(GAUGE * 2 + 0.9, 0.34, 0.42, 0, 0.35, 0, '#7f8c98'), ...sheave(-GAUGE), ...sheave(GAUGE), box(0.08, 0.5, 0.08, -GAUGE, 0.2, 0, '#7f8c98'), box(0.08, 0.5, 0.08, GAUGE, 0.2, 0, '#7f8c98')]);
     const post = tint(new THREE.CylinderGeometry(0.34, 0.5, 1, 10).translate(0, 0.5, 0), '#7f8c98');
@@ -84,11 +122,12 @@ export class LiftScenery {
       posts.setMatrixAt(i, this.m.makeScale(1, t.top - t.ground + 1.5, 1).setPosition(t.x, t.ground - 1, t.z));
       arms.setMatrixAt(i, this.m.makeRotationY(yaw).setPosition(t.x, t.top + 0.25, t.z));
     });
-    this.group.add(posts, arms);
+    this.home.add(posts, arms);
 
     // Chair: grip at the origin, seat HANGER below, facing -z.
     const y = -HANGER;
-    const chair = mergeGeometries([
+    const cabin = line.lift.type === 'gondola' || line.lift.type === 'ropeway';
+    const chair = cabin ? cabinGeometry() : mergeGeometries([
       box(0.16, 0.16, 0.5, 0, 0.02, 0, '#2a323a'), cylinder(0.048, 0.048, 1.75, 0, -0.85, 0.16, '#5d6a76'), tube(2.4, -1.72, 0.16, 0.045, '#5d6a76'),
       ...[-1.17, 1.17].flatMap((x) => [cylinder(0.034, 0.034, 1.3, x, -2.36, 0.24, '#5d6a76')]),
       tube(2.3, y - 0.66 + 0.6, -0.27, 0.05, '#1b2b3c'), tube(2.3, y + 0.6, 0.25, 0.04, '#5d6a76'),
@@ -104,7 +143,7 @@ export class LiftScenery {
     const chairs = moves(new THREE.InstancedMesh(chair, this.solid, line.count));
     const bars = moves(new THREE.InstancedMesh(bar, this.solid, line.count));
     chairs.frustumCulled = bars.frustumCulled = false;
-    this.group.add(chairs, bars);
+    this.home.add(chairs, bars);
 
     const wheels: THREE.Mesh[] = [];
     const staff: Staff[] = [];
@@ -113,7 +152,8 @@ export class LiftScenery {
     this.station(line, line.top, wheels, staff);
     this.corral(line, flaps);
     this.arrivals(line);
-    this.lines.push({ line, chairs, bars, wheels, flaps, staff });
+    bars.visible = !cabin;
+    this.lines.push({ line, chairs, bars, wheels, flaps, staff, home: this.home });
   }
 
   /** A group in station axes: +x right of the lift, -z up the line, origin on the snow under the wheel. */
@@ -121,7 +161,7 @@ export class LiftScenery {
     const g = new THREE.Group();
     g.position.set(st.x, this.h(st.x, st.z), st.z);
     g.rotation.y = -st.yaw;
-    this.group.add(g);
+    this.home.add(g);
     return g;
   }
 
@@ -160,20 +200,28 @@ export class LiftScenery {
   }
 
   private board(st: Station, a: number, r: number, jp: string, en: string, color: string, turn = 0, size = 1): void {
-    const tex = signTexture(jp, en, color);
-    const mat = new THREE.MeshLambertMaterial({ map: tex });
     const face = new THREE.PlaneGeometry(1.9 * size, 1.11 * size);
-    this.disposables.push(tex, mat, face);
+    this.disposables.push(face);
     const group = new THREE.Group();
     const y = 1.7 + 0.4 * size;
-    const front = new THREE.Mesh(face, mat);
+    const front = new THREE.Mesh(face, this.blank);
     front.position.set(0, y, 0.05);
     group.add(front, this.mesh([box(2 * size, 1.2 * size, 0.06, 0, y, 0, '#6d5a45'), box(0.09, y + 0.8, 0.09, 0, y / 2 - 0.3, -0.06, '#6d5a45')]));
     const p = st.at(a, r);
     group.position.set(p.x, this.h(p.x, p.z) - 0.1, p.z);
     group.rotation.y = -st.yaw + turn; // faces riders coming up the line
-    this.group.add(group);
-    this.boards.push(group);
+    this.home.add(group);
+    const paint = () => {
+      const key = `${jp}|${color}`;
+      let mat = this.painted.get(key);
+      if (!mat) {
+        const tex = signTexture(jp, en, color);
+        this.painted.set(key, (mat = new THREE.MeshLambertMaterial({ map: tex })));
+        this.disposables.push(tex, mat);
+      }
+      front.material = mat;
+    };
+    this.boards.push({ x: p.x, z: p.z, group, paint, home: this.home });
   }
 
   /** Ticket gate, rope lane, wait line and red loading line. */
@@ -224,7 +272,7 @@ export class LiftScenery {
     this.board(base, LANE_START + GATE_AT, laneR(LANE_START + GATE_AT) + 4.2, 'ICリフト券', 'TICKET GATE', '#1c5f9e', -0.35);
     this.board(base, LOAD_A + 0.6, 6.4, '停止位置', 'STOP HERE', '#c22a1f', -0.5);
     this.board(base, 17, 5.4, 'セーフティーバーを下げてください', 'LOWER THE SAFETY BAR', '#1c5f9e', -0.15);
-    this.board(base, -9, -4.2, line.lift.name, 'QUAD LIFT', '#22405f', 0.2, 1.1);
+    this.board(base, -9, -4.2, line.lift.name, line.lift.type === 'gondola' ? 'GONDOLA' : line.lift.type === 'ropeway' ? 'ROPEWAY' : 'QUAD LIFT', '#22405f', 0.2, 1.1);
   }
 
   /** Signs, ramp edges and the strap-in bench at the top. */
@@ -250,11 +298,28 @@ export class LiftScenery {
   }
 
   /** Everything that moves, as a function of the lift clock. */
+  /** For a headset: lifts far across the valley are left out. */
+  lite = false;
+
   update(view: LiftView, camera: THREE.Vector3, crowd: Crowd | null, height: (x: number, z: number) => number): void {
     // The writing on a sign cannot be read from further away; its frame stays.
-    for (const b of this.boards) b.visible = Math.hypot(b.position.x - camera.x, b.position.z - camera.z) < SEE;
-    this.lines.forEach(({ line, chairs, bars, wheels, flaps, staff }, leg) => {
+    for (const b of this.boards) {
+      b.group.visible = Math.hypot(b.x - camera.x, b.z - camera.z) < SEE;
+      if (b.group.visible && b.paint) { b.paint(); b.paint = null; }
+    }
+    this.lines.forEach(({ line, chairs, bars, wheels, flaps, staff, home }, leg) => {
       const mine = leg === view.leg;
+      if (this.mountain.network) {
+        const off = apart(line, camera);
+        const near = this.lite ? 0.45 : 1;
+        home.visible = mine || off < FAR * near;
+        chairs.visible = mine || off < TURN * near;
+        // Shadows reach no further than this.
+        const casts = off < 260;
+        if (casts !== home.userData.casts) { home.userData.casts = casts; home.traverse((o) => { if (o instanceof THREE.Mesh) o.castShadow = casts; }); chairs.castShadow = bars.castShadow = casts; }
+        if (!cabins(line)) bars.visible = mine || off < SEE * 2;
+        if (!chairs.visible) return;
+      }
       const { time, seed } = view;
       const last = line.lastChair(time);
       const near = Math.min(Math.hypot(camera.x - line.base.x, camera.z - line.base.z), Math.hypot(camera.x - line.top.x, camera.z - line.top.z));
@@ -311,6 +376,7 @@ export class LiftScenery {
 
   dispose(): void {
     this.group.traverse((o) => { if (o instanceof THREE.InstancedMesh) o.dispose(); });
+    this.blank.dispose();
     for (const d of this.disposables) d.dispose();
   }
 }

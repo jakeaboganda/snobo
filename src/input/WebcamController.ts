@@ -15,10 +15,14 @@ export class WebcamController implements InputController {
   private analyzer: PostureAnalyzer | null = null;
   private frame: RiderControlFrame = neutralFrame();
   private age = 0;
+  private stamp = 0;
 
   constructor() {
     this.tracker.onPose = (raw) => {
       if (!raw || !poseIsUsable(raw)) return;
+      // Another phone, or a long gap: what came before says nothing about now.
+      if (raw.time <= this.stamp || raw.time - this.stamp > 0.6) this.filter.reset();
+      this.stamp = raw.time;
       const p = this.filter.apply(raw);
       this.pose = p;
       this.age = 0;

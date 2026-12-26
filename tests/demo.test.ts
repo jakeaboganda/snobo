@@ -31,5 +31,5 @@ describe.each(COURSES.map((c) => [c.id, c] as const))('scripted rider on %s', (_
       expect.soft(falls).toBe(0);
       expect.soft(off).toBeLessThan(20); // brushing the powder shoulders is fine
     }
-  });
+  }, 30_000);
 });
