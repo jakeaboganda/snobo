@@ -1,0 +1,25 @@
+# One carving ski, 1.65 m with the tip at +Y and the base at z = 0, and one pole hanging down from its grip at the origin.
+N = 48
+def hw(t) = 0.034 + 0.024 * abs(2 * t - 1.06) ** 2.2
+def end(t) = min(1.0, max(0.12, sqrt(max(0.0, 1.0 - (max(0.0, t - 0.94) / 0.06) ** 2)))) * min(1.0, max(0.55, sqrt(max(0.0, 1.0 - (max(0.0, 0.03 - t) / 0.03) ** 2))))
+# Camber underfoot, a long curl at the tip and a small one at the tail.
+def lift(t) = 0.105 * max(0.0, (t - 0.86) / 0.14) ** 2.1 + 0.018 * max(0.0, (0.05 - t) / 0.05) ** 2 + 0.004 * sin(pi * t)
+_s = [(i / N, hw(i / N) * end(i / N), lift(i / N)) for i in range(N + 1)]
+def slab(a, b, rim) = loft([(-0.80 + 1.65 * t, [(max(0.002, w - rim) * (k / 2 - 1), -(z + a)) for k in range(5)] + [(max(0.002, w - rim) * (1 - k / 2), -(z + b)) for k in range(5)]) for (t, w, z) in _s]) | rot(-90, 0, 0)
+ski_edge = slab(0.0, 0.003, 0.0) | mat("edge", color=(0.78, 0.80, 0.83), metallic=0.95, roughness=0.22) | group("ski")
+ski_top = slab(0.003, 0.012, 0.0015) | mat("ski", color=(0.80, 0.16, 0.12), metallic=0.0, roughness=0.35) | group("ski")
+def lug(y0, y1, h, w) = extrude2d(fillet2d([(y0, 0.010, 0), (y1, 0.010, 0), (y1 - 0.010, h, 0.008), (y0 + 0.010, h, 0.008)], segs=4), -w, w, plane="yz")
+ski_plate = lug(-0.20, 0.19, 0.022, 0.030) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.5) | group("ski")
+ski_toe = lug(0.115, 0.185, 0.058, 0.032) | mat("binding", color=(0.13, 0.14, 0.16), roughness=0.45) | group("ski")
+ski_heel = lug(-0.215, -0.130, 0.072, 0.030) | mat("binding", color=(0.13, 0.14, 0.16), roughness=0.45) | group("ski")
+ski_lever = box(0.030, 0.055, 0.008) | bevel(all, 0.002) | rot(-24, 0, 0) | move(0, -0.225, 0.070) | mat("hardware", color=(0.62, 0.65, 0.70), metallic=0.9, roughness=0.3) | group("ski")
+
+pole_grip = revolve([(0.0, -0.085), (0.0135, -0.085), (0.0125, -0.060), (0.0150, -0.045), (0.0130, -0.030), (0.0150, -0.012), (0.0130, 0.004), (0.0150, 0.020), (0.0165, 0.040), (0.0120, 0.050), (0.0, 0.052)], segs=20)
+  | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.8) | group("pole")
+pole_shaft = cone(0.0050, 0.0082, 0.98, segs=14) | move(0, 0, -0.565) | mat("pole", color=(0.70, 0.73, 0.78), metallic=0.85, roughness=0.28) | group("pole")
+pole_basket = revolve([(0.004, -1.000), (0.040, -1.004), (0.042, -0.999), (0.016, -0.990), (0.004, -0.970)], segs=24)
+  | cut(cyl(0.007, 0.05, segs=12), at=[(0.027 * cos(k * pi / 3), 0.027 * sin(k * pi / 3), -1.0) for k in range(6)]) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.6) | group("pole")
+pole_tip = cone(0.0015, 0.0055, 0.055, segs=10) | move(0, 0, -1.07) | mat("hardware", color=(0.62, 0.65, 0.70), metallic=0.9, roughness=0.3) | group("pole")
+pole_strap = sweep(rect2d(0.0025, 0.016, r=0.001, segs=2), bezier([(0, 0.004, 0.044), (0.02, 0.085, 0.040), (0.01, 0.090, -0.110), (0, 0.010, -0.050)], segs=24), up=(1, 0, 0))
+  | mat("strap", color=(0.16, 0.17, 0.20), roughness=0.9) | group("pole")
+smooth(38)

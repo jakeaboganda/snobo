@@ -1,0 +1,16 @@
+# A Myoko Sky Cable style cabin hanging from the cable at the origin; travel is along Y, the doors are on +X.
+def pw(c, p) = abs(c) ** p * (1.0 if c >= 0 else -1.0)
+def plan(rx, ry, n=36) = [(rx * pw(cos(2 * pi * i / n), 0.42), ry * pw(sin(2 * pi * i / n), 0.42)) for i in range(n)]
+floor_skirt = loft([(-3.650, plan(0.70, 0.86)), (-3.545, plan(0.92, 1.08)), (-2.823, plan(1.00, 1.16))]) | mat("cabin", color=(0.78, 0.09, 0.09), roughness=0.32)
+glass = loft([(-2.823, plan(0.985, 1.145)), (-2.330, plan(0.985, 1.140)), (-1.873, plan(0.90, 1.04))]) | mat("glass", color=(0.10, 0.17, 0.22), metallic=0.4, roughness=0.08)
+roof = loft([(-1.890, plan(0.95, 1.09)), (-1.802, plan(0.93, 1.07)), (-1.662, plan(0.72, 0.84)), (-1.600, plan(0.40, 0.50))]) | mat("cabin_white", color=(0.93, 0.94, 0.95), roughness=0.35)
+_post = sweep(rect2d(0.07, 0.05, r=0.012, segs=2), [(0, 0, -2.858), (0, 0, -2.330), (-0.082, 0, -1.855)], up=(0, 1, 0)) | mat("cabin_white", color=(0.93, 0.94, 0.95), roughness=0.35)
+posts = inst(_post, at=[(0.985, -0.42, 0), (0.985, 0.42, 0), (0.985, 0.0, 0)], group="frame", name="posts")
+posts_b = inst(_post, at=[(-0.985, -0.42, 0), (-0.985, 0.42, 0)], rot=[(0, 0, 180)], group="frame", name="posts_b")
+door_line = box(0.012, 0.016, 0.85) | move(0.985, 0, -3.175) | mat("dark", color=(0.10, 0.11, 0.12), roughness=0.6)
+hanger = sweep(rect2d(0.13, 0.09, r=0.03, segs=3), [(0, 0, 0.0), (0, 0, -1.25), (0, 0, -1.644)], up=(0, 1, 0)) | mat("dark", color=(0.14, 0.16, 0.18), metallic=0.5, roughness=0.5)
+grip = box(0.26, 0.62, 0.20) | bevel(all, 0.04, segs=2) | mat("dark", color=(0.14, 0.16, 0.18), metallic=0.5, roughness=0.5)
+_tube = pipe(0.075, 0.063, 0.95, segs=16) | mat("rack", color=(0.62, 0.65, 0.70), metallic=0.8, roughness=0.35)
+rack = inst(_tube, at=[(-1.09, -0.30 + 0.20 * k, -3.140) for k in range(4)], group="rack", name="rack")
+rack_rail = box(0.04, 0.86, 0.06) | move(-1.02, 0, -2.929) | mat("dark", color=(0.10, 0.11, 0.12), roughness=0.6)
+smooth(36)

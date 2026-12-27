@@ -1,4 +1,6 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, float, Fn, fwidth, length, max, mix, positionGeometry, smoothstep, step, varying, vec2, vec3, vec4 } from '../rendering/tsl.ts';
+import type { Node } from './atmosphere.ts';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const V = THREE.Vector3;
@@ -212,7 +214,9 @@ export function pantsShape(fine: boolean): Shape {
     // Keep the thighs apart below the seat, or a wide stance would stretch the cloth between them into a skirt.
     const own = i ? 1 : -1;
     const gap = fine ? 0.02 : 0.036;
-    return (x: number, y: number, z: number) => cut(cut(join(thigh(x, y, z), shin(x, y, z), 0.03), -(y + 0.79), 0.012), gap * step01(-0.09, -0.15, y) - own * z - 0.2 * step01(-0.12, -0.08, y), 0.02);
+    // A round knee, or a bent leg seen from above ends like a sawn-off pipe.
+    const cap = (x: number, y: number, z: number) => blob(x - r.knee[0] - 0.016, y - r.knee[1], z - r.knee[2], 0.094, 0.098, 0.088);
+    return (x: number, y: number, z: number) => cut(cut(join(join(thigh(x, y, z), shin(x, y, z), 0.03), cap(x, y, z), 0.03), -(y + 0.79), 0.012), gap * step01(-0.09, -0.15, y) - own * z - 0.2 * step01(-0.12, -0.08, y), 0.02);
   });
   return (x, y, z) => join(blob(x, y - 0.0, z, 0.122, 0.13, 0.152), join(legs[0](x, y, z), legs[1](x, y, z), 0.02), 0.05);
 }
@@ -345,21 +349,24 @@ export function bindingShape(): THREE.BufferGeometry {
  * Jacket panels, painted per pixel from where the cloth lay before it was bent: dark shoulders and cuffs,
  * a seam between the panels, the zip and two pocket outlines.
  */
-export function panels(sh: THREE.WebGLProgramParametersWithUniforms, own = false): void {
-  sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vCut;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvCut = position;');
-  sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>\nvarying vec3 vCut;\n// Seen by their wearer, sleeves are one colour up to where they end.\n#define SLEEVES ${own ? 'step(0.3, a)' : '0.0'}`).replace('#include <color_fragment>', `#include <color_fragment>
-    {
-      float a = abs(vCut.z), w = max(fwidth(vCut.y) + fwidth(a), 0.0008);
-      float line = 0.40 - 0.35 * max(0.0, a - 0.2) + SLEEVES;
-      vec3 deep = vec3(0.028, 0.032, 0.040), seam = vec3(0.17, 0.035, 0.012);
-      vec3 cloth = mix(vec3(0.56, 0.095, 0.028), deep, max(smoothstep(-w, w, vCut.y - line), smoothstep(-w, w, a - 0.525)));
-      cloth = mix(cloth, seam, 0.75 * smoothstep(0.0025 + w, 0.0025, abs(vCut.y - line + 0.012)) * step(a, 0.52));
-      if (vCut.x > 0.05) {
-        cloth = mix(cloth, deep, 0.85 * smoothstep(0.007 + w, 0.007, a));
-        cloth = mix(cloth, seam, 0.7 * smoothstep(0.002 + w, 0.002, abs(length(vec2(vCut.y - 0.02, (a - 0.1) * 0.55)) - 0.045)));
-      }
-      diffuseColor.rgb = cloth;
-    }`);
+export function panels(own = false): Node {
+  return Fn(() => {
+    const cut: Node = varying(positionGeometry);
+    const a = abs(cut.z).toVar();
+    const w = max(fwidth(cut.y).add(fwidth(a)), 0.0008).toVar();
+    // Seen by their wearer, sleeves are one colour up to where they end.
+    const line = float(0.40).sub(max(0, a.sub(0.2)).mul(0.35)).add(own ? step(0.3, a) : 0).toVar();
+    const deep = vec3(0.028, 0.032, 0.040);
+    const seam = vec3(0.17, 0.035, 0.012);
+    const over = (x: Node): Node => smoothstep(w.negate(), w, x);
+    const within = (x: Node, r: number): Node => smoothstep(r, w.add(r), x).oneMinus();
+    const cloth = mix(vec3(0.56, 0.095, 0.028), deep, max(over(cut.y.sub(line)), over(a.sub(0.525)))).toVar();
+    cloth.assign(mix(cloth, seam, within(abs(cut.y.sub(line).add(0.012)), 0.0025).mul(0.75).mul(step(a, 0.52))));
+    const front = step(0.05, cut.x);
+    cloth.assign(mix(cloth, deep, within(a, 0.007).mul(0.85).mul(front)));
+    cloth.assign(mix(cloth, seam, within(abs(length(vec2(cut.y.sub(0.02), a.sub(0.1).mul(0.55))).sub(0.045)), 0.002).mul(0.7).mul(front)));
+    return vec4(cloth, 1);
+  })() as Node;
 }
 
 /** Loosely closed winter glove; fingers along +y, thumb toward +x, with a ribbed gauntlet drawn over the sleeve. */

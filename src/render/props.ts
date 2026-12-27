@@ -1,12 +1,14 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { wire } from './atmosphere.ts';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { Gate } from '../drills/drills.ts';
 import { GRADE_LABEL } from '../terrain/courses.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
-import { atmospheric } from './atmosphere.ts';
 import { OpenForest } from './OpenForest.ts';
 import { OpenProps } from './OpenProps.ts';
 import { random } from './random.ts';
+import { kit, restretch } from './kit.ts';
+import { float, floor, hash, materialEmissive, positionLocal, step } from '../rendering/tsl.ts';
 import { box, FONT, tint } from './shapes.ts';
 import { kindAt, kindsOf } from './trees.ts';
 import { bake, moves } from './bake.ts';
@@ -40,12 +42,22 @@ export function signTexture(jp: string, en: string, bg: string): THREE.CanvasTex
 
 /** A bamboo pole with red and yellow stripes. */
 function poleGeometry(): THREE.BufferGeometry {
+  const model = kit('boundary_pole');
+  if (model) return model.geometry.scale(1.5, 1, 1.5);
   const parts: THREE.BufferGeometry[] = [];
   for (let i = 0; i < 7; i++) {
     parts.push(tint(new THREE.CylinderGeometry(0.035, 0.035, 0.36, 6, 1, true).translate(0, 0.18 + i * 0.36, 0), i % 2 ? '#e8462f' : '#f3d36a'));
     parts.push(tint(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 6).translate(0, 0.36 + i * 0.36, 0), '#7f6a35'));
   }
   return mergeGeometries(parts);
+}
+
+/** Panes that glow at night, though not in every room. */
+function windows(): THREE.MeshLambertNodeMaterial {
+  const m = new THREE.MeshLambertNodeMaterial({ vertexColors: true, emissive: '#ffb765', emissiveIntensity: 0 });
+  const room = floor(positionLocal.x.div(2.6)).add(floor(positionLocal.y.div(3.1)).mul(41)).add(200);
+  m.emissiveNode = materialEmissive.mul(step(0.42, hash(room)).mul(hash(room.add(7)).mul(0.7).add(0.45)).add(float(0.03)));
+  return m;
 }
 
 type Carrier = 'chair' | 'cabin' | 'drag';
@@ -57,8 +69,9 @@ export class Props {
   /** Chairs and cabins of all those lifts, one mesh for each kind. */
   private readonly carriers: { mesh: THREE.InstancedMesh; kind: Carrier }[] = [];
   private gateMeshes: THREE.Group[] = [];
-  private readonly solid = atmospheric(new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }), 'haze');
-  private readonly disposables: { dispose(): void }[] = [this.solid];
+  private readonly solid = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  private readonly panes = windows();
+  private readonly disposables: { dispose(): void }[] = [this.solid, this.panes];
   private readonly tmp = new THREE.Matrix4();
 
   /** Forest, poles and signs of a whole resort, which come and go with the viewer. */
@@ -67,7 +80,7 @@ export class Props {
   /** Shadows of the trees. */
   readonly shade: ShadeMap;
 
-  constructor(private readonly m: Mountain, private readonly renderer: THREE.WebGLRenderer, sun: THREE.Vector3) {
+  constructor(private readonly m: Mountain, private readonly renderer: THREE.WebGPURenderer, sun: THREE.Vector3) {
     if (m.network) {
       const hotel = this.hotelSpot();
       this.woods = new OpenForest(m, sun, renderer, hotel && { ...hotel, r: 62 });
@@ -92,7 +105,7 @@ export class Props {
       const count = this.moving.reduce((n, l) => n + (l.kind === kind ? l.count : 0), 0);
       if (!count) continue;
       const geo = kind === 'cabin'
-        ? mergeGeometries([box(1.9, 1.9, 2.3, 0, -3.4, 0, '#c8352b'), box(1.94, 0.85, 1.9, 0, -3.1, 0, '#23303d'), box(1.5, 0.85, 2.34, 0, -3.1, 0, '#23303d'), box(1.98, 0.16, 2.4, 0, -2.38, 0, '#f2f5f8'), box(0.09, 2.4, 0.09, 0, -1.2, 0, '#444d57')])
+        ? kit('gondola_cabin')?.geometry ?? mergeGeometries([box(1.9, 1.9, 2.3, 0, -3.4, 0, '#c8352b'), box(1.94, 0.85, 1.9, 0, -3.1, 0, '#23303d'), box(1.5, 0.85, 2.34, 0, -3.1, 0, '#23303d'), box(1.98, 0.16, 2.4, 0, -2.38, 0, '#f2f5f8'), box(0.09, 2.4, 0.09, 0, -1.2, 0, '#444d57')])
         : kind === 'drag' ? mergeGeometries([box(0.05, 2.5, 0.05, 0, -1.25, 0, '#59656f'), box(0.9, 0.07, 0.07, 0, -2.5, 0, '#2d3a48')])
         : mergeGeometries([box(2.3, 0.1, 0.55, 0, -2.9, 0, '#2d3a48'), box(2.3, 0.6, 0.08, 0, -2.55, -0.28, '#2d3a48'), box(0.07, 2.7, 0.07, 0, -1.3, -0.28, '#59656f')]);
       this.disposables.push(geo);
@@ -102,6 +115,8 @@ export class Props {
       this.carriers.push({ mesh, kind });
     }
     if (m.course.region === 'akakura-kanko' && m.projection) this.hotel();
+    const lodge = this.lodgeSpot();
+    if (lodge) this.house('alpine_lodge', lodge);
     this.disposables.push(...bake(this.group, this.solid));
     if (this.open) this.group.add(this.open.group);
   }
@@ -110,13 +125,14 @@ export class Props {
 
   private h(x: number, z: number): number { return this.m.field.getHeightAt(x, z); }
 
-  private hotelSpot(): { x: number; z: number } | null {
+  hotelSpot(): { x: number; z: number } | null {
     return this.m.course.region === 'akakura-kanko' && this.m.projection ? this.m.projection.toLocal(36.88632, 138.16407) : null;
   }
 
   private trees(): TreeSpot[] {
     const { m } = this;
     const rnd = random(m.course.id.length * 7919 + 17);
+    const lodge = this.lodgeSpot();
     const hotel = this.hotelSpot();
     const liftClear = (x: number, z: number) => m.lifts.every((l) => {
       for (let i = 1; i < l.points.length; i++) {
@@ -133,6 +149,7 @@ export class Props {
     const place = (x: number, z: number) => {
       if (!m.field.contains(x, z, 15) || m.atStation(x, z, 7) || m.onOtherPiste(x, z, 2) || !liftClear(x, z)) return;
       if (hotel && Math.hypot(x - hotel.x, z - hotel.z) < 62) return;
+      if (lodge && Math.hypot(x - lodge.x, z - lodge.z) < 17) return;
       const y = this.h(x, z);
       if (y > 1720) return; // above the treeline
       const width = 0.6 + rnd() * 0.75;
@@ -192,10 +209,11 @@ export class Props {
     const p = spline.at(s, side * (spline.widthAt(s) + 1.8));
     const group = new THREE.Group();
     const panel = new THREE.PlaneGeometry(2.6, 1.52);
+    const model = kit('trail_signpost');
     const mat = new THREE.MeshLambertMaterial({ map: tex });
     const front = new THREE.Mesh(panel, mat);
-    front.position.set(0, 2.5, 0.06);
-    const frame = new THREE.Mesh(mergeGeometries([
+    front.position.set(0, model ? 2.53 : 2.5, model ? 0.076 : 0.06);
+    const frame = new THREE.Mesh(model ? model.geometry.scale(1.38, 1.37, 1.37) : mergeGeometries([
       box(2.72, 1.64, 0.06, 0, 2.5, 0, '#6d5a45'), box(0.1, 3.4, 0.1, -1.05, 1.5, -0.06, '#6d5a45'), box(0.1, 3.4, 0.1, 1.05, 1.5, -0.06, '#6d5a45'),
       box(2.8, 0.14, 0.24, 0, 3.38, 0, '#f4f8fb'),
     ]), this.solid);
@@ -261,7 +279,7 @@ export class Props {
     const right = new THREE.Vector3(-dir.z, 0, dir.x);
     const gauge = gondola ? 2.6 : drag ? 1.2 : 2.1;
 
-    const lineMat = new THREE.LineBasicMaterial({ color: '#66727f' });
+    const lineMat = wire('#66727f');
     this.disposables.push(lineMat);
     for (const side of [-1, 1]) {
       const g = new THREE.BufferGeometry().setFromPoints(samples.map((p) => p.clone().addScaledVector(right, side * gauge)));
@@ -312,6 +330,7 @@ export class Props {
   /** The red-roofed hotel, a simplified original massing at its surveyed position beside Hotel Main. */
   private hotel(): void {
     const at = this.hotelSpot()!;
+    if (kit('akakan_hotel')) { this.house('akakan_hotel', at); return; }
     const parts: THREE.BufferGeometry[] = [];
     const roof = (w: number, d: number, h: number, x: number, y: number, z: number) => {
       const shape = new THREE.Shape([new THREE.Vector2(-d / 2, 0), new THREE.Vector2(d / 2, 0), new THREE.Vector2(0, h)]);
@@ -342,6 +361,50 @@ export class Props {
     mesh.position.set(at.x, this.h(at.x, at.z) + 0.5, at.z);
     mesh.castShadow = true;
     this.group.add(mesh);
+  }
+
+  /** A building that stands on the slope with its front to the run, its windows a thing of their own so that they can light up. */
+  private house(name: 'akakan_hotel' | 'alpine_lodge', at: { x: number; z: number }): void {
+    const walls = kit(name);
+    const panes = kit(name, 'windows');
+    if (!walls) return;
+    const q = { s: 0, d: 0, tx: 0, tz: 0 };
+    this.m.spline.nearest(at.x, at.z, q);
+    const run = this.m.spline.at(q.s);
+    const turn = Math.atan2(run.x - at.x, run.z - at.z);
+    walls.geometry.computeBoundingBox();
+    const { min, max } = walls.geometry.boundingBox!;
+    // Stand clear of the uphill side, and carry the foundations down to the lowest corner.
+    const ground = [[min.x, min.z], [min.x, max.z], [max.x, min.z], [max.x, max.z], [0, max.z], [0, 0]].map(([x, z]) => this.h(at.x + x * Math.cos(turn) + z * Math.sin(turn), at.z - x * Math.sin(turn) + z * Math.cos(turn)));
+    const y = name === 'alpine_lodge' ? Math.max(...ground) + 0.2 : this.h(at.x, at.z) + 0.5;
+    restretch(walls.geometry, (v) => (v < min.y + 0.05 ? Math.min(v, Math.min(...ground) - y - 1) : v));
+    const home = new THREE.Group();
+    home.position.set(at.x, y, at.z);
+    home.rotation.y = turn;
+    this.disposables.push(walls.geometry);
+    home.add(new THREE.Mesh(walls.geometry, this.solid));
+    if (panes) { this.disposables.push(panes.geometry); home.add(new THREE.Mesh(panes.geometry, this.panes)); }
+    home.traverse((o) => { o.castShadow = true; });
+    this.group.add(home);
+  }
+
+  /** Lamps behind the windows, 0 by day to 1 at night. */
+  glow(power: number): void { this.panes.emissiveIntensity = power * 1.6; }
+
+  /** Level ground beside the end of a slope that has no building of its own. */
+  private lodgeSpot(): { x: number; z: number } | null {
+    const { m } = this;
+    if (m.network || this.hotelSpot() || !kit('alpine_lodge')) return null;
+    let best: { x: number; z: number } | null = null;
+    let least = Infinity;
+    for (let s = m.runEnd - 240; s <= m.runEnd; s += 15) for (const side of [-1, 1]) {
+      const p = m.spline.at(s, side * (m.spline.widthAt(s) + 17));
+      if (!m.field.contains(p.x, p.z, 30) || m.atStation(p.x, p.z, 16)) continue;
+      const hs = [[-9, 0], [9, 0], [0, -9], [0, 9]].map(([x, z]) => this.h(p.x + x, p.z + z));
+      const steep = Math.max(...hs) - Math.min(...hs);
+      if (steep < least) { least = steep; best = { x: p.x, z: p.z }; }
+    }
+    return least < 4.5 ? best : null;
   }
 
   setGates(gates: Gate[]): void {

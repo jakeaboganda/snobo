@@ -1,3 +1,4 @@
+import { createRenderer } from './rendering/RendererFactory.ts';
 import '@fontsource/barlow-semi-condensed/400.css';
 import '@fontsource/barlow-semi-condensed/600.css';
 import '@fontsource/barlow-semi-condensed/700.css';
@@ -15,7 +16,15 @@ import type { Calibration } from './input/biomechanics.ts';
 import { KeyboardController } from './input/KeyboardController.ts';
 import { neutralFrame, type InputController, type RiderControlFrame } from './input/types.ts';
 import { WebcamController } from './input/WebcamController.ts';
-import { boardParams, type BoardParams } from './physics/boards.ts';
+import type { BoardConfig } from './board/config.ts';
+import { Garage } from './board/garage.ts';
+import { boardOf } from './board/physics.ts';
+import type { BoardParams } from './physics/boards.ts';
+import { Studio } from './render/Studio.ts';
+import { WEATHERS } from './rendering/SkyPresets.ts';
+import { QUALITIES } from './rendering/quality.ts';
+import { BoardCustomizer } from './ui/BoardCustomizer.ts';
+import { Profiler } from './ui/Profiler.ts';
 import { DEFAULT_BOARD, ONE_FOOT_EDGE, PHYSICS_DT, type FallKind, type RiderState } from './physics/CarvingPhysics.ts';
 import { FAILURE_TEXT } from './physics/failures.ts';
 import { ReplayLog } from './physics/ReplayLog.ts';
@@ -52,6 +61,7 @@ import { PhoneLink, phoneAddresses } from './phone/PhoneLink.ts';
 import { PhoneGuard, type PhoneMode } from './phone/protocol.ts';
 import { drawPose } from './ui/WebcamPip.ts';
 import { Haptics } from './xr/haptics.ts';
+import type { Director } from './demo/director.ts';
 import type { Readings } from './xr/panels.ts';
 import { PicoInputController } from './xr/PicoInputController.ts';
 import { change, featuredRows, reportLines, runRows, samePlan, settingRows, stanceLines, wrapText, type Plan } from './xr/screens.ts';
@@ -77,16 +87,23 @@ function storedEngine(): EngineKind {
 }
 
 function loadSettings(): Settings {
-  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'carve', roll: true, flow: 'loop', traffic: true, crowd: 'normal', slope: 'chop', engine: 'wasm', vr: { ...VR_DEFAULTS } };
+  const defaults: Settings = { course: COURSES[0].id, drill: 'free', garlandEdge: 'heel', stance: 'regular', board: 'myoko168', sky: 'bluebird', quality: 'ultra', roll: true, flow: 'loop', traffic: true, crowd: 'normal', slope: 'chop', engine: 'wasm', vr: { ...VR_DEFAULTS } };
   try {
     const saved: Settings = { ...defaults, ...JSON.parse(localStorage.getItem(STORE) ?? '{}'), ...FORCED, ...SLOPE };
     if (!(saved.crowd in DENSITY)) saved.crowd = 'normal';
+    if (!WEATHERS.some((w) => w.id === saved.sky)) saved.sky = 'bluebird';
+    if (!QUALITIES.some((q) => q.id === saved.quality)) saved.quality = 'ultra';
     saved.vr = { ...defaults.vr, ...saved.vr };
     return saved;
   } catch {
     return defaults;
   }
 }
+
+/** `?demo=1` plays the scripted tour, `?demo=shots` waits for the recorder. Any other value only rides by itself. */
+const TOUR = query.get('demo') === '1' || query.get('demo') === 'shots';
+/** The tour leaves no boards and no settings behind. */
+function storage(): Storage | null { try { return TOUR ? null : localStorage; } catch { return null; } }
 
 /** Everything the renderer reads that moves between ticks. */
 const BLEND = ['x', 'y', 'z', 'vx', 'vy', 'vz', 'fx', 'fy', 'fz', 'rx', 'ry', 'rz', 'nx', 'ny', 'nz', 'hop', 'compression', 'yawRate', 'edgeAngle', 'inclination', 'angulation', 'lateralAccel', 'gForce', 'normalLoad', 'gEff', 'kneeFlex', 'foreAft', 'balance', 'air', 'act'] as const;
@@ -111,7 +128,25 @@ interface Lap { report: RunReport; log: ReplayLog | null }
 class LiveSnow implements SnowSource {
   source: SnowSource = new SnowField();
   get data(): Float32Array { return this.source.data; }
+  get clock(): number { return this.source.clock; }
   takeDirty(): Rect[] { return this.source.takeDirty(); }
+}
+
+// Try VR without a headset while developing: http://localhost:5173/?xr=emulate
+if (import.meta.env.DEV && query.get('xr') === 'emulate') {
+  const { XRDevice, metaQuest3 } = await import('iwer');
+  const device = new XRDevice(metaQuest3);
+  device.installRuntime({ forceInstall: true });
+  (window as unknown as { __xr: unknown }).__xr = device;
+}
+/** A headset that this browser can only drive through WebGL2 decides for the whole page: the picture cannot change hands midway. */
+const headset = await (navigator.xr?.isSessionSupported('immersive-vr').catch(() => false) ?? false);
+const made = await createRenderer(document.querySelector<HTMLCanvasElement>('#view')!, headset, () => { if (!document.hidden) location.reload(); });
+
+if (import.meta.env.DEV && query.get('xr') === 'emulate') {
+  // The emulator draws to the page's own canvas, whose framebuffer is null; three.js expects an object, as every real headset gives.
+  const state = (made.renderer.backend as unknown as { state?: { drawBuffers(c: { textures: unknown }, fb: object | null): void } }).state;
+  if (state) { const plain = state.drawBuffers.bind(state); state.drawBuffers = (c, fb) => plain(fb ? c : { textures: null }, fb); }
 }
 
 class App {
@@ -122,7 +157,7 @@ class App {
   private module: WebAssembly.Module | null = null;
   /** The current mountain in WebAssembly memory. */
   private core: WasmCore | null = null;
-  private readonly world = new World(document.querySelector<HTMLCanvasElement>('#view')!, this.snow);
+  private readonly world = new World(made, this.snow);
   private readonly audio = new EdgeSynth();
   private readonly resortAudio = new ResortSynth(this.audio);
   private readonly hud = new Hud(this.ui, { fast: () => this.fastForward(), skip: () => this.skipLift(), report: () => this.lapReport() });
@@ -132,6 +167,17 @@ class App {
   private readonly count = h('div.countdown', { hidden: true });
   private readonly bar = new ReplayBar();
   private readonly settings = loadSettings();
+  private readonly garage = new Garage(storage());
+  private studio: Studio | null = null;
+  /** The workshop stands open over the menu or a paused run. */
+  private bench = false;
+  private readonly workshop = new BoardCustomizer(this.garage, {
+    show: (c) => this.studio?.set(c),
+    look: (v) => this.studio?.look(v),
+    equip: (c) => this.equip(c),
+    close: () => this.closeWorkshop(),
+  });
+  private readonly profiler = new Profiler();
   /** Every resort in the catalog, once it has been read. */
   private index: ResortIndex | null = null;
   private readonly areas = new Map<string, ResortArea>();
@@ -208,25 +254,70 @@ class App {
   private readonly pico = new PicoInputController();
   private readonly haptics = new Haptics();
   /** Changes made in the headset's menu, waiting for the next run. */
-  private plan: Plan = { course: '', slope: 'chop', crowd: 'normal' };
+  private plan: Plan = { course: '', slope: 'chop', crowd: 'normal', board: '' };
   /** Taking the neutral stance: seconds left of holding still, or null while waiting for the trigger. */
   private stance: { left: number | null; note: string | null; resume: boolean } | null = null;
   private notice: { text: string; until: number } | null = null;
   private readonly readings: Readings = { speed: 0, pitch: 0, elevation: 0, edge: 0, natural: null, purity: null, cue: null, fps: 72, target: 72, ms: 0 };
 
   constructor() {
-    this.ui.append(this.pip, this.count, this.menuEl, this.overlay, this.bar.root, h('div.in-run-credit', {}, `${GSI_ATTRIBUTION} · © OpenStreetMap`));
+    this.ui.append(this.pip, this.count, this.menuEl, this.overlay, this.workshop.root, this.profiler.root, this.bar.root, h('div.in-run-credit', {}, `${GSI_ATTRIBUTION} · © OpenStreetMap`));
     window.addEventListener('keydown', (e) => this.onKey(e));
     window.addEventListener('blur', () => { if (this.mode === 'running' && this.input === this.keyboard && !query.has('demo')) this.pause(); });
     this.setupDrop();
     this.world.rig.rollStrength = this.settings.roll ? 0.42 : 0;
     this.setupGaze();
+    this.world.setQuality(this.settings.quality);
+    this.world.setWeather(this.settings.sky);
     this.showMenu();
     void this.openCatalog().then(() => this.selectCourse(this.settings.course));
     void vrSupport().then((v) => { this.support = v; this.menu(); });
     // The renderer's own loop, because a headset runs at its own pace. Physics keeps its 120 Hz either way.
     this.last = performance.now();
     this.world.renderer.setAnimationLoop(this.frame);
+    if (TOUR) void this.tour();
+  }
+
+  // --- Scripted tour
+
+  private director: Director | null = null;
+  private crew = 0;
+  private async tour(): Promise<void> {
+    const { Director } = await import('./demo/director.ts');
+    while (!this.mountain) await new Promise((r) => setTimeout(r, 50));
+    const app = this;
+    const director = new Director({
+      world: this.world, workshop: this.workshop, view: this.view,
+      get mountain() { return app.mountain!; },
+      get state() { return app.sim!.state; },
+      course: async (id, slope, riders) => {
+        this.closeWorkshop();
+        this.crew = riders;
+        this.showMenu();
+        Object.assign(this.settings, { slope, flow: 'quick', drill: 'free', traffic: true, roll: true, stance: 'regular' });
+        await this.selectCourse(id);
+      },
+      ride: (board, from) => { if (board) this.settings.board = board; this.begin = 'top'; this.from = from ?? null; this.startRun(); this.from = null; },
+      openWorkshop: () => { this.settings.board = 'myoko168'; this.showMenu(); this.openWorkshop(); },
+      simulate: (t) => this.simulate(t),
+      head: (yaw, pitch) => { Object.assign(this.gaze, { yaw, pitch }); this.dragging = true; },
+      hud: (on) => { this.hud.root.style.opacity = on ? '' : '0'; this.dragging = false; },
+      profiler: (on) => this.profiler.toggle(on),
+      busiest: () => {
+        const { runStart, runEnd } = this.mountain!;
+        const at = (this.sim!.traffic?.agents ?? []).filter((a) => a.act === 'ride').map((a) => a.s);
+        // With most people just uphill, where the camera looks.
+        let best = runStart; let most = -1;
+        for (let s = runStart + 90; s < runEnd - 200; s += 10) { const n = at.filter((a) => a > s - 80 && a < s + 4).length; if (n > most) { most = n; best = s; } }
+        return best;
+      },
+    });
+    this.director = director;
+    if (query.get('demo') !== '1') return;
+    await director.play();
+    this.director = null;
+    this.hud.root.style.opacity = '';
+    this.showMenu();
   }
 
   // --- Terrain ---
@@ -305,6 +396,8 @@ class App {
         mountain = Mountain.create(course!, baked);
       }
       this.loading = null;
+      await this.world.ready;
+      if (token !== this.loadToken) return;
       this.world.load(mountain);
       this.mountain = mountain;
       this.watch = mountain.network && new RunWatch(mountain.network);
@@ -396,8 +489,10 @@ class App {
     for (const end of ['pointerup', 'pointercancel'] as const) canvas.addEventListener(end, () => { this.dragging = false; });
     canvas.addEventListener('pointermove', (e) => {
       if (!canvas.hasPointerCapture(e.pointerId)) return;
-      this.turnGaze(-e.movementX * 0.005, e.movementY * 0.004);
+      if (this.bench) this.studio!.orbit(e.movementX, e.movementY);
+      else this.turnGaze(-e.movementX * 0.005, e.movementY * 0.004);
     });
+    canvas.addEventListener('wheel', (e) => { if (this.bench) this.studio!.zoom(e.deltaY); }, { passive: true });
   }
 
   private turnGaze(yaw: number, pitch: number): void {
@@ -408,7 +503,7 @@ class App {
   // --- Screens ---
 
   private save(): void {
-    if (this.imported.has(this.settings.course)) return; // imports do not survive a reload
+    if (TOUR || this.imported.has(this.settings.course)) return; // imports do not survive a reload
     localStorage.setItem(STORE, JSON.stringify({ ...this.settings, engine: this.engineChoice }));
   }
 
@@ -425,6 +520,8 @@ class App {
         else if (rest.engine) void this.prepareEngine().then(() => { if (this.mode === 'menu') { this.startDemo(); this.menu(); } });
         else {
           if (rest.slope) this.startDemo();
+          if (rest.sky) this.world.setWeather(rest.sky, 2);
+          if (rest.quality) this.world.setQuality(rest.quality);
           this.menu();
         }
       },
@@ -438,7 +535,8 @@ class App {
       },
       importFiles: (f) => void this.importFiles(f),
       pick: (p) => this.pickStart(p),
-    }, this.explorer, this.map, this.resort, this.loading && this.fetching);
+      workshop: () => this.openWorkshop(),
+    }, this.explorer, this.map, this.resort, this.loading && this.fetching, this.garage.get(this.settings.board));
     this.explorer.set(this.index?.resorts ?? NONE, this.courses, this.stored);
   }
 
@@ -454,6 +552,39 @@ class App {
     this.bar.root.hidden = mode !== 'replay';
     if (mode === 'replay') this.pip.hidden = true;
     if (mode !== 'running') { this.audio.silence(); this.resortAudio.silence(); }
+  }
+
+  // --- Board workshop
+
+  private openWorkshop(): void {
+    if (this.bench || this.presenting) return;
+    if (this.mode === 'running' || this.mode === 'countdown') this.pause();
+    if (this.mode !== 'menu' && this.mode !== 'paused') return;
+    this.studio ??= new Studio(this.world.renderer, this.world.models);
+    this.bench = true;
+    this.menuEl.hidden = this.overlay.hidden = true;
+    this.hud.root.hidden = true;
+    this.pip.hidden = true;
+    this.workshop.open(this.settings.board, this.settings.stance);
+    this.studio.set(this.workshop.design, true);
+  }
+
+  private closeWorkshop(): void {
+    if (!this.bench) return;
+    this.bench = false;
+    this.workshop.close();
+    this.setScreen(this.mode);
+    this.menu();
+    if (this.mode === 'paused') this.overlay.querySelector('button')?.focus();
+  }
+
+  /** Ride another board. A run under way starts again, because a board cannot be changed on the way down. */
+  private equip(c: BoardConfig): void {
+    this.settings.board = c.id;
+    this.settings.stance = c.stance;
+    this.save();
+    this.closeWorkshop();
+    if (this.mode === 'paused') { this.quickReset(); this.say(`Riding the ${c.name}`, 3); } else this.world.setBoard(c);
   }
 
   private showMenu(): void {
@@ -479,19 +610,22 @@ class App {
   private newSim(board: BoardParams, flow: Settings['flow'], traffic: boolean): void {
     // Every run meets different people; the seed is all a replay needs to meet the same ones.
     const seed = Number(query.get('seed')) || 1 + Math.floor(Math.random() * 1e6);
-    const riders = Number(query.get('riders')) || DENSITY[this.settings.crowd] || DENSITY.normal;
+    const riders = this.crew || Number(query.get('riders')) || DENSITY[this.settings.crowd] || DENSITY.normal;
     const options: SimOptions = { flow, traffic, seed, begin: this.begin, riders: Math.min(MAX_AGENTS, riders), slope: this.settings.slope, lift: this.start.lift, start: this.start.s };
     this.sim = this.settings.engine === 'wasm' && this.core ? new WasmSim(this.mountain!, board, this.core, options) : new ResortSim(this.mountain!, board, this.field, options);
     this.snow.source = this.sim.kind === 'wasm' ? this.core! : this.field;
-    this.world.setBoard(board);
+    this.world.setBoard({ ...this.garage.get(this.settings.board), stance: board.stance });
     this.player = null;
     this.lap = this.aside = null;
     this.fast = this.skip = false;
   }
 
+  /** Metres down the run to drop in at, when not at its start. */
+  private from: number | null = null;
+
   private place(): void {
     const m = this.mountain!;
-    const at = m.spline.at(m.network ? this.start.s : m.runStart + 10);
+    const at = m.spline.at(this.from ?? (m.network ? this.start.s : m.runStart + 10));
     const start = { x: at.x, z: at.z, yaw: Math.atan2(at.tx, -at.tz), speed: 4 };
     this.sim!.reset(start.x, start.z, start.yaw, start.speed);
     this.log = new ReplayLog(start, { ...this.sim!.board }, this.sim!.mark());
@@ -522,7 +656,7 @@ class App {
     if (!this.mountain) return;
     const { stance, board, flow, traffic } = this.settings;
     if (this.world.rig.mode === 'chase' && this.mode === 'menu') this.world.rig.mode = 'low';
-    this.newSim(boardParams(board, stance), flow, traffic);
+    this.newSim(boardOf({ ...this.garage.get(board), stance }), flow, traffic);
     this.demo = query.has('demo') ? new DemoRider(this.mountain.spline, 58, stance === 'regular' ? 1 : -1, this.sim!.traffic?.agents) : null;
     this.newLap();
     this.input.reset();
@@ -613,6 +747,7 @@ class App {
       resume: () => this.resume(),
       restart: () => this.quickReset(),
       recalibrate: this.webcam ? () => void this.calibrate() : null,
+      workshop: () => this.openWorkshop(),
       finish: () => this.finish(false),
       menu: () => this.showMenu(),
     });
@@ -957,18 +1092,18 @@ class App {
 
   private vrPause(): void {
     if (!this.presenting) return;
-    const { course, slope, traffic, crowd } = this.settings;
-    this.plan = { course, slope, crowd: traffic ? crowd : 'off' };
+    const { course, slope, traffic, crowd, board } = this.settings;
+    this.plan = { course, slope, crowd: traffic ? crowd : 'off', board: this.garage.get(board).id };
     this.vrPauseRows();
   }
 
   private vrPauseRows(): void {
     const { settings, plan } = this;
-    const same = samePlan(plan, { course: settings.course, slope: settings.slope, crowd: settings.traffic ? settings.crowd : 'off' });
+    const same = samePlan(plan, { course: settings.course, slope: settings.slope, crowd: settings.traffic ? settings.crowd : 'off', board: this.garage.get(settings.board).id });
     this.vr!.openMenu('Paused', [], [
       same ? { id: 'resume', label: 'Resume' } : { id: 'go', label: 'Start with these' },
       { id: 'resorts', label: 'Featured Resorts & Runs', value: this.resort?.entry.nameEn ?? '' },
-      ...settingRows(plan, this.courses, settings.vr, !this.phone ? 'Off' : this.phone.live ? 'Connected' : 'Waiting…'),
+      ...settingRows(plan, this.courses, settings.vr, this.garage.all, !this.phone ? 'Off' : this.phone.live ? 'Connected' : 'Waiting…'),
       ...(this.log && this.log.ticks > 60 ? [{ id: 'finish', label: 'Report and replay' }] : []),
       { id: 'restart', label: 'Restart from the top' }, ...(this.mountain!.network && this.settings.flow === 'loop' ? [{ id: 'tolift', label: 'To the nearest lift' }] : []), { id: 'recalibrate', label: 'Set stance again' }, { id: 'exit', label: 'Exit VR' },
     ]);
@@ -999,10 +1134,10 @@ class App {
     if (this.stance) {
       if (id === 'set') this.holdStill();
       else if (id === 'stance') { settings.stance = settings.stance === 'regular' ? 'goofy' : 'regular'; this.showStance(); }
-      else if (id === 'control') { change(id, this.plan, this.courses, settings.vr); this.save(); this.showStance(); }
+      else if (id === 'control') { change(id, this.plan, this.courses, settings.vr, this.garage.all); this.save(); this.showStance(); }
       return;
     }
-    if (this.mode === 'paused' && change(id, this.plan, this.courses, settings.vr)) { this.pico.control = settings.vr.control; this.save(); this.vrPauseRows(); return; }
+    if (this.mode === 'paused' && change(id, this.plan, this.courses, settings.vr, this.garage.all)) { this.pico.control = settings.vr.control; this.save(); this.vrPauseRows(); return; }
     if (id === 'resorts' || id.startsWith('page:')) { this.vrResorts(id === 'resorts' ? 0 : Number(id.slice(5))); return; }
     if (id.startsWith('resort:')) { void this.vrRuns(id.slice(7), 0); return; }
     if (id.startsWith('runs:')) { const [slug, page] = id.slice(5).split('|'); void this.vrRuns(slug, Number(page)); return; }
@@ -1048,6 +1183,7 @@ class App {
   private async vrGo(): Promise<void> {
     const { plan, settings } = this;
     settings.slope = plan.slope;
+    settings.board = plan.board;
     settings.traffic = plan.crowd !== 'off';
     if (plan.crowd !== 'off') settings.crowd = plan.crowd;
     this.save();
@@ -1080,14 +1216,21 @@ class App {
     else if (this.mode === 'replay') { if (vr.menu.open) vr.menu.hide(); else this.vrReplayRows(); }
   }
 
-  /** What the wrist and the goggles show. */
-  private vrReadouts(now: number): void {
+  /** What the watch shows. */
+  private read(): Readings {
     const { readings: r, telemetry: t } = this;
     const s = this.view;
     r.speed = s.speed * 3.6; r.pitch = s.pitch; r.elevation = s.y; r.edge = s.edgeAngle;
     r.natural = s.fall || s.speed <= 1.5 ? null : s.naturalEdge;
     const engaged = t.toe.time + t.heel.time;
     r.purity = engaged > 1 ? (t.toe.pureTime + t.heel.pureTime) / engaged : null;
+    r.fps = this.profiler.last.fps || 60; r.target = 60;
+    return r;
+  }
+
+  /** What the wrist and the goggles show. */
+  private vrReadouts(now: number): void {
+    const r = this.read();
     const cue = this.mode === 'running' ? this.cue() : null;
     r.cue = cue && { text: cue.text, good: cue.tone === 'good' };
     const lift = this.mode === 'running' ? this.liftPanel() : null;
@@ -1101,6 +1244,17 @@ class App {
   // --- Keys ---
 
   private onKey(e: KeyboardEvent): void {
+    const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'range') || e.target instanceof HTMLSelectElement;
+    if (this.bench) {
+      if (e.code === 'Escape' || (e.code === 'KeyB' && !typing)) this.closeWorkshop();
+      else if (e.code === 'KeyP' && !typing) this.profiler.toggle();
+      return;
+    }
+    if (!typing && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && this.mode !== 'busy') {
+      if (e.code === 'KeyP') { this.profiler.toggle(); return; }
+      if (e.code === 'KeyB' && this.mode !== 'report' && this.mode !== 'replay') { this.openWorkshop(); return; }
+      if (e.code === 'KeyN') { this.nextSky(); return; }
+    }
     const riding = this.mode === 'running' || this.mode === 'countdown';
     if (this.mode === 'replay' && this.player) {
       const p = this.player;
@@ -1146,6 +1300,16 @@ class App {
     }
   }
 
+  private nextSky(): void {
+    const at = WEATHERS.findIndex((w) => w.id === this.settings.sky);
+    const next = WEATHERS[(at + 1) % WEATHERS.length];
+    this.settings.sky = next.id;
+    this.save();
+    this.world.setWeather(next.id, 3);
+    this.say(next.name);
+    this.menu();
+  }
+
   private fastForward(): void {
     if (this.mode !== 'running' || !this.sim?.loop?.onChair) return;
     this.fast = !this.fast;
@@ -1179,7 +1343,9 @@ class App {
     this.control = this.demo ? this.demo.update(s, PHYSICS_DT) : this.input.update(PHYSICS_DT);
     this.control.skip = this.skip;
     this.skip = false;
+    const began = performance.now();
     sim.step(this.control);
+    this.profiler.ticked(performance.now() - began);
     this.waistBreak = this.webcam?.analysis?.waistBreak ?? (this.input === this.pico && this.pico.waistBreak);
     this.log?.record(this.control, s, this.waistBreak);
     this.trackStep();
@@ -1326,6 +1492,7 @@ class App {
     const player = this.mode === 'replay' ? this.player : null;
     // Slow motion slows everything drawn, not just the solver.
     const dt = player ? (player.playing ? real * player.rate : 0) : real;
+    this.director?.update(real);
     const vr = this.presenting ? this.vr! : null;
     if (vr && xrFrame) {
       vr.meter.fps += (1000 / Math.max(1, ms) - vr.meter.fps) * 0.05;
@@ -1335,6 +1502,12 @@ class App {
     if (!this.sim || !this.mountain) {
       // Between two slopes the headset still needs a picture, or its wearer is left in the dark.
       if (vr) { vr.readouts(this.readings, now / 1000, null); this.world.renderIdle(); }
+      return;
+    }
+    if (this.bench) {
+      this.studio!.foot = this.workshop.foot;
+      this.studio!.render(real);
+      this.profile(ms, began);
       return;
     }
     this.world.adapt(ms);
@@ -1394,7 +1567,7 @@ class App {
     const waiting = this.mode === 'countdown' && this.input.kind !== 'keyboard';
     if (waiting) this.control = this.input.update(dt);
     if (vr) this.vrReadouts(now);
-    this.world.render(v, this.control, sim.board.stance, fold, live || waiting || player ? dt : 0, { lift: this.liftView(behind), agents: sim.traffic?.agents ?? [], behind });
+    this.world.render(v, this.control, sim.board.stance, fold, live || waiting || player ? dt : 0, { lift: this.liftView(behind), agents: sim.traffic?.agents ?? [], behind }, vr || this.mode === 'menu' ? null : this.read());
     if (this.mode === 'running' || player?.playing) {
       this.audio.update(sim.state);
       this.resortAudio.update(this.world.rig.camera, v, sim.traffic?.agents ?? [], this.mountain.route, loop?.onChair ? loop.climbed : null, loop?.data.time ?? v.time);
@@ -1405,7 +1578,18 @@ class App {
       vr.meter.ms += (performance.now() - began - vr.meter.ms) * 0.05;
     } else if (!this.hud.root.hidden) this.hud.update(v, this.drill, this.mode === 'running' || this.mode === 'replay' ? this.cue() : null, this.along, dt, this.liftPanel());
     if (!this.pip.hidden && this.webcam) drawPose(this.pip, this.webcam, true);
+    this.profile(ms, began);
   };
+
+  private profile(ms: number, began: number): void {
+    const { render } = this.world.renderer.info;
+    const b = this.garage.get(this.settings.board);
+    this.profiler.frame(ms, performance.now() - began, () => ({
+      backend: this.world.backend, engine: this.sim?.kind === 'wasm' ? 'Blood' : 'TypeScript', calls: render.drawCalls, triangles: render.triangles,
+      particles: this.world.air.count, onGpu: this.world.backend === 'WebGPU', riders: this.sim?.traffic?.agents.length ?? 0,
+      board: `${b.name}, ${b.lengthCm} cm, ${b.sidecutRadiusM.toFixed(1)} m, flex ${b.flexRating}`,
+    }));
+  }
 
   private liftView(behind: number): LiftView {
     const { loop, options, state } = this.sim!;
@@ -1433,17 +1617,10 @@ class App {
   inspect() {
     const s = this.sim?.state;
     const info = this.world.renderer.info.render;
-    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, engine: this.sim?.kind, riders: this.sim?.traffic?.agents.length ?? 0, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.calls, vr: this.presenting ? { ...this.vr!.meter, neutral: this.pico.neutral, menu: this.vr!.menu.open ? this.vr!.menu.rows.map((r) => r.id) : null } : null,
+    return { mode: this.mode, input: this.input.kind, ready: !!this.mountain, engine: this.sim?.kind, riders: this.sim?.traffic?.agents.length ?? 0, procedural: this.mountain?.procedural, state: s && { ...s }, triangles: info.triangles, calls: info.drawCalls, backend: this.world.backend, vr: this.presenting ? { ...this.vr!.meter, neutral: this.pico.neutral, menu: this.vr!.menu.open ? this.vr!.menu.rows.map((r) => r.id) : null } : null,
       pose: this.webcam && { tracking: this.webcam.tracking, latency: this.webcam.tracker.latency, fps: this.webcam.tracker.fps, delegate: this.webcam.tracker.delegate, frame: this.webcam.analysis?.frame } };
   }
 }
 
-// Try VR without a headset while developing: http://localhost:5173/?xr=emulate
-if (import.meta.env.DEV && query.get('xr') === 'emulate') {
-  const { XRDevice, metaQuest3 } = await import('iwer');
-  const device = new XRDevice(metaQuest3);
-  device.installRuntime({ forceInstall: true });
-  (window as unknown as { __xr: unknown }).__xr = device;
-}
 const app = new App();
 if (import.meta.env.DEV || query.has('inspect')) (window as unknown as { __app: App }).__app = app;

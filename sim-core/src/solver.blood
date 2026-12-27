@@ -62,16 +62,27 @@ pub const EV_RECOVER: i32 = 6
     lost: bool = false, ready: bool = true, skip: bool = false,
 }
 
+/// How a board is built, beyond its outline. All neutral for the board the feel was tuned on.
+@derive(Copy) pub struct Make {
+    /// Slowness from edge to edge (width), edge angle at which boots drag (degrees), chatter let through (torsion).
+    roll: f64 = 1.0, boot_out: f64 = 90.0, damp: f64 = 1.0,
+    /// Spring out of a turn, and hold of the edge's ends (both camber).
+    pop: f64 = 1.0, hold: f64 = 1.0,
+    /// How well the nose stays up in deep snow, balance from the width of the stance, sidecut that tightens to the tail.
+    float: f64 = 0.0, poise: f64 = 1.0, progressive: f64 = 0.0,
+}
+
 @derive(Copy) pub struct Board {
     sidecut: f64 = 11.5, length: f64 = 1.32, stiffness: f64 = 1.0, toe_side: f64 = 1.0,
     size_rate: f64 = 1.0, size_lag: f64 = 1.0, size_hold: f64 = 1.0,
+    make: Make = Make {},
 }
 
-pub fn board_new(sidecut: f64, length: f64, stiffness: f64, regular: bool) -> Board {
+pub fn board_new(sidecut: f64, length: f64, stiffness: f64, regular: bool, make: Make) -> Board {
     let size = length / BASE_LENGTH
     Board {
         sidecut, length, stiffness, toe_side: if regular { 1.0 } else { -1.0 },
-        size_rate: pow(size, 1.6), size_lag: size * size, size_hold: pow(size, 0.45),
+        size_rate: pow(size, 1.6), size_lag: size * size, size_hold: pow(size, 0.45), make,
     }
 }
 
@@ -279,6 +290,7 @@ fn Rider.frame(mut s: Rider, w: World) {
 
 pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: Control) {
     let board = s.board
+    let make = board.make
     let toe_side = board.toe_side
     s.time += DT
     s.surface = w.surface_at(s.x, s.z)
@@ -327,8 +339,8 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     // With the back foot only resting on the pad, the same effort tips the board far less.
     let target = clamp(c.edge * (if one_foot { 0.32 } else { 1.0 }), -MAX_EDGE, MAX_EDGE)
     // A longer board takes more to roll from edge to edge.
-    let max_rate = (340.0 + 260.0 * fmax(0.0, s.unweight)) / board.size_rate
-    s.edge += clamp((target - s.edge) * follow(0.035 * board.size_lag), -max_rate * DT, max_rate * DT)
+    let max_rate = (340.0 + 260.0 * fmax(0.0, s.unweight)) / (board.size_rate * make.roll)
+    s.edge += clamp((target - s.edge) * follow(0.035 * board.size_lag * make.roll), -max_rate * DT, max_rate * DT)
 
     let phi = s.edge.abs()
     let engaged = phi >= ENGAGE
@@ -392,8 +404,9 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     mods *= 1.0 - 0.28 * smooth(8.0, 30.0, c.bank) + 0.04 * smooth(4.0, 14.0, -c.bank)
     // Locked legs cannot keep the edge pressed over rough snow or roller faces.
     let stiff = 1.0 - smooth(0.02, 0.28, s.knee)
-    mods *= board.size_hold
-    mods *= s.shake(snow.ice, engaged, beta_deg)
+    // Rockered ends lift away from hard snow, so they give up most on ice.
+    mods *= board.size_hold * (1.0 - (1.0 - make.hold) * (1.0 + 1.5 * snow.ice))
+    mods *= s.shake(snow.ice, engaged, beta_deg, make.damp)
     // A board in the air carves nothing, and has to bite again when it lands.
     if s.hop > 0.0 { s.edge_lock *= exp(-DT / 0.08) }
     mods *= 1.0 - stiff * (0.3 * snow.roughness + 0.1 * clamp((s.normal_load - gn).abs() / G, 0.0, 1.0))
@@ -405,7 +418,8 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     let gz = gn * s.nz
     let g_lat = gx * s.rx + gy * s.ry + gz * s.rz
     // Pumping and terrain compress the board past its steady shape and tighten the arc a little.
-    let radius = carve_radius(board.sidecut, phi, 1.0 + 2.0 * (load_n / gn - 1.0), board.stiffness)
+    let sidecut = board.sidecut * (1.0 + 0.12 * make.progressive * fa)
+    let radius = carve_radius(sidecut, phi, 1.0 + 2.0 * (load_n / gn - 1.0), board.stiffness)
     s.radius = if engaged { radius } else { INF }
 
     let engage = smooth(5.0, 9.0, phi)
@@ -418,8 +432,8 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     let heel = s.edge < 0.0
     let posture = Posture { hip: c.hip, knee: s.knee, bank: c.bank }
     s.com = com_height(s.knee)
-    s.stability = stability_margin(posture, snow.roughness, snow.ice, s.pitch, smooth(0.95, 2.0, s.pump))
-    s.natural = natural_edge(vf.abs(), board.sidecut, fmax(load_n, 0.5 * G), if engaged { g_side } else { 0.0 })
+    s.stability = stability_margin(posture, snow.roughness, snow.ice, s.pitch, smooth(0.95, 2.0, s.pump)) * make.poise
+    s.natural = natural_edge(vf.abs(), sidecut, fmax(load_n, 0.5 * G), if engaged { g_side } else { 0.0 })
     s.balanced = fmax(0.0, atan2(ideal, fmax(load_n, 0.3 * G)) / RAD)
     // Leaning as far as the edge angle itself is the most a rider can do without commanding it directly.
     let own = c.lean != c.lean
@@ -429,6 +443,8 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     let required = fmax(0.0, demand)
     let excess = fmax(0.0, ideal - fmax(0.0, balanced) * 1.12)
     let available = fmin(MAX_LATERAL * 1.1, snow.firmness * mods * hyp(load_n, required) * edge_grip(phi))
+    // Boots that touch the snow lever the edge out of it.
+    available *= 1.0 - 0.55 * smooth(make.boot_out, make.boot_out + 6.0, phi)
     s.required = if engaged { required / G } else { 0.0 }
     s.available = available / G
 
@@ -494,7 +510,7 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     if one_foot { drag += 2.2 * smooth(0.2, 0.7, -fa) }
     s.dive_cooldown = fmax(0.0, s.dive_cooldown - DT)
     if snow.depth > 0.1 {
-        let buried = bury(snow.depth, fa) * clamp(s.speed / 8.0, 0.0, 1.0)
+        let buried = bury(snow.depth, fa) * (1.0 - make.float) * clamp(s.speed / 8.0, 0.0, 1.0)
         drag += buried * 4.2
         if buried > 0.45 && s.dive_cooldown == 0.0 {
             s.events.push(EV_NOSE_DIVE)
@@ -534,7 +550,7 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     }
     s.update_lean(c, load_n, posture, heel)
     s.update_balance(c, toe_side, heel, snow.roughness)
-    if bury(snow.depth, fa) > 0.75 && s.speed > 9.0 { s.start_fall(FALL_NOSE, if side == 0.0 { 1.0 } else { side }, NOSE) }
+    if bury(snow.depth, fa) * (1.0 - make.float) > 0.75 && s.speed > 9.0 { s.start_fall(FALL_NOSE, if side == 0.0 { 1.0 } else { side }, NOSE) }
     let sp = hyp3(s.vx, s.vy, s.vz)
     let after = fmax(0.0, sp - drag * DT)
     let k: f64 = if sp > 0.000001 { after / sp } else { 0.0 }
@@ -554,7 +570,7 @@ pub fn Rider.step(mut s: Rider, w: World, mut field: Snow, mut data: [f32], c: C
     s.pure = engaged && !s.washing && beta_deg < PURE_SLIP && s.speed > 1.5
     let chatter = fmax(s.rattle, if engaged { smooth(PURE_SLIP, 24.0, beta_deg) * clamp(s.speed / 6.0, 0.0, 1.0) } else { 0.0 })
     s.chatter += (chatter - s.chatter) * follow(0.03)
-    let store: f64 = if s.pure { clamp(decamber(load / G, board.stiffness) / 0.075, 0.0, 1.0) } else { 0.0 }
+    let store: f64 = if s.pure { clamp(make.pop * decamber(load / G, board.stiffness) / 0.075, 0.0, 1.0) } else { 0.0 }
     s.diagnose(c, engaged && excess * drifting > 1.5, beta_deg, twist_over, tail)
     field.ride(mut data, s, board.length / 2.0, toe_side, snow.depth)
     s.camber += (store - s.camber) * follow(if store > s.camber { 0.25 } else if s.pure { 0.6 } else { 0.2 })
@@ -636,10 +652,10 @@ fn Rider.suspend(mut s: Rider, base: f64, c: Control) -> f64 {
 }
 
 /// Edge chatter: the shovel skipping over hard, rough snow. Answers how much of the edge's grip is left.
-fn Rider.shake(mut s: Rider, ice: f64, engaged: bool, slip: f64) -> f64 {
+fn Rider.shake(mut s: Rider, ice: f64, engaged: bool, slip: f64, damp: f64) -> f64 {
     let hard = 0.25 + 0.75 * ice
     let rough = clamp(0.35 * s.crud + 0.9 * ice + 0.5 * s.under.along.abs(), 0.0, 1.0)
-    let drive = (s.speed / 9.0) * rough * hard * (1.0 + 1.5 * ice * smooth(3.0, 10.0, slip))
+    let drive = damp * (s.speed / 9.0) * rough * hard * (1.0 + 1.5 * ice * smooth(3.0, 10.0, slip))
     let calm = 0.2 + 0.35 * smooth(0.1, 0.3, s.fore_aft) + 0.35 * smooth(0.05, 0.5, s.knee)
     let want: f64 = if engaged { clamp(drive - calm, 0.0, 1.0) } else { 0.0 }
     s.rattle += (want - s.rattle) * follow(if want > s.rattle { 0.08 } else { 0.2 })
@@ -709,7 +725,7 @@ fn Rider.update_balance(mut s: Rider, c: Control, toe_side: f64, heel: bool, rou
     // Outstretched arms are a balance pole: the same topple happens more slowly.
     let topple = lerp(1.18, 0.86, clamp(c.arms, 0.0, 1.0))
     let excess = s.inclination.abs() - s.supported - s.stability
-    let limit: f64 = if heel { OVER_HEEL } else { OVER_TOE }
+    let limit = fmin(if heel { OVER_HEEL } else { OVER_TOE }, s.board.make.boot_out)
     let over = fmax(0.0, edge - limit) / 4.0
     // Every turn starts as a controlled fall to the inside; it only becomes a real one if the edge
     // has not caught the body by the time the turn is established.
@@ -741,7 +757,7 @@ fn Rider.diagnose(mut s: Rider, c: Control, outside: bool, slip: f64, twist_over
         s.had_outside = true
         s.events.push(EV_WASHOUT)
     }
-    let limit: f64 = if s.edge < 0.0 { OVER_HEEL } else { OVER_TOE }
+    let limit = fmin(if s.edge < 0.0 { OVER_HEEL } else { OVER_TOE }, s.board.make.boot_out)
     s.failure = if s.knocked > 0.0 { BUMPED }
         else if s.washing && s.wash_time > 0.08 { if twist_over > 0.1 { COUNTER } else if c.hip < 0.6 { WAIST } else if tail > 0.3 { TAIL } else { SHEAR } }
         else if s.tipping > 0.3 { if s.edge.abs() > limit { BOOT_OUT } else { INSIDE } }

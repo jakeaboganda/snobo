@@ -5,7 +5,7 @@ import type { Mountain } from '../terrain/Mountain.ts';
 import { PisteNetwork } from '../terrain/PisteNetwork.ts';
 import type { PisteSpline } from '../terrain/PisteSpline.ts';
 import type { SurfaceType } from '../terrain/surface.ts';
-import { AGENT_STRIDE, CONTROL_SIZE, MOST_AGENTS, OPTION_SIZE, OUT_SIZE, SURFACE_NAMES } from './layout.ts';
+import { AGENT_STRIDE, CONTROL_SIZE, MOST_AGENTS, OPTION_SIZE, OUT_CLOCK, OUT_SIZE, SURFACE_NAMES } from './layout.ts';
 
 interface Exports {
   memory: WebAssembly.Memory;
@@ -51,6 +51,8 @@ export class WasmCore implements SnowSource {
   private readonly handle: bigint;
   private readonly at: Record<'snow' | 'control' | 'options' | 'out' | 'riders' | 'rects', number>;
   private seen: ArrayBuffer | null = null;
+
+  get clock(): number { return this.out[OUT_CLOCK]; }
 
   constructor(module: WebAssembly.Module, mountain: Mountain) {
     // The module imports nothing: no clock, no random numbers, no way out.

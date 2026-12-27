@@ -1,0 +1,15 @@
+# Shirakaba: three white stems from one root, bare in winter, with fine twigs. 9 m.
+def stem(a, out, top, r) = sweep(circle2d(r, segs=10), bezier([(0.12 * cos(a), 0.12 * sin(a), -0.5), (0.25 * cos(a), 0.25 * sin(a), 2.2), (out * 0.55 * cos(a + 0.3), out * 0.55 * sin(a + 0.3), top * 0.55), (out * cos(a), out * sin(a), top)], segs=12), scale_end=0.10, up=(0.3, 0.9, 0))
+stem_a = stem(0.4, 0.9, 9.0, 0.105) | mat("birch", color=(0.86, 0.84, 0.80), roughness=0.8)
+stem_b = stem(2.6, 1.5, 7.8, 0.090) | mat("birch", color=(0.86, 0.84, 0.80), roughness=0.8)
+stem_c = stem(4.6, 1.3, 6.9, 0.075) | mat("birch", color=(0.86, 0.84, 0.80), roughness=0.8)
+_twig = sweep(circle2d(0.016, segs=5), bezier([(0, 0, 0), (0, 0.45, 0.25), (0.08, 0.85, 0.75), (0.02, 1.0, 1.25)], segs=6), scale_end=0.15, up=(1, 0, 0)) | mat("twig", color=(0.30, 0.22, 0.19), roughness=0.9)
+def px(a, out, t) = (0.25 + (out - 0.25) * t ** 1.5) * cos(a + 0.25 * (1 - t))
+def py(a, out, t) = (0.25 + (out - 0.25) * t ** 1.5) * sin(a + 0.25 * (1 - t))
+def crown(a, out, top, n) = [(px(a, out, 0.38 + 0.56 * k / n), py(a, out, 0.38 + 0.56 * k / n), top * (0.38 + 0.56 * k / n)) for k in range(n)]
+def spin(n, s) = [(12 * noise(k * 1.9, s), 0, 137.508 * k + 40 * s) for k in range(n)]
+def size(n) = [(1.25 - 0.75 * k / n, 1.25 - 0.75 * k / n, 1.25 - 0.75 * k / n) for k in range(n)]
+twig_a = inst(_twig, at=crown(0.4, 0.9, 9.0, 26), rot=spin(26, 1.0), scale=size(26), name="twig_a")
+twig_b = inst(_twig, at=crown(2.6, 1.5, 7.8, 22), rot=spin(22, 2.0), scale=size(22), name="twig_b")
+twig_c = inst(_twig, at=crown(4.6, 1.3, 6.9, 18), rot=spin(18, 3.0), scale=size(18), name="twig_c")
+smooth(60)

@@ -10,6 +10,7 @@ export const SNOW_SPAN = SNOW_CELLS * SNOW_CELL;
 const MASK = SNOW_CELLS - 1;
 /** The snow is read just ahead of the longest board, so riders never feel the track they are cutting. */
 const AHEAD = 0.8;
+const DT = 1 / 120;
 /** Scroll in steps, so clearing is rare and small. */
 const SCROLL = 16;
 
@@ -20,13 +21,16 @@ export interface Stroke { x: number; z: number; ax: number; az: number }
 export interface Rect { x0: number; z0: number; x1: number; z1: number }
 
 /** A snow grid the renderer can show: the solver's own buffer and the parts of it that changed. */
-export interface SnowSource { readonly data: Float32Array; takeDirty(): Rect[] }
+export interface SnowSource { readonly data: Float32Array; readonly clock: number; takeDirty(): Rect[] }
 
+const packed = (wear: number) => Math.min(1, wear * 2);
+const scraped = (wear: number) => Math.max(0, wear * 2 - 1);
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
 /**
  * What riding has done to the snow around the rider. One Float32 buffer, four values per cell:
- * loose snow thrown up (m), compaction (0..1), trench depth (m), scrape down to hard snow (0..1).
+ * trench depth (m), height of the lip beside it (m), wear, and when it was last cut (seconds of `clock`).
+ * Wear runs from 0 (untouched) by packing to 0.5 (hard track) and by scraping on to 1 (bare ice).
  * Physics reads and writes it at 120 Hz; the renderer uploads the changed rectangles of the same buffer.
  *
  * The grid is toroidal: a world cell always lives at (ix mod n, iz mod n), and rows or columns are
@@ -34,6 +38,8 @@ const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
  */
 export class SnowField implements SnowSource {
   readonly data = new Float32Array(SNOW_CELLS * SNOW_CELLS * 4);
+  /** Seconds of snow time, for the age of each track. */
+  clock = 1;
   /** World cell index of the window's low corner. */
   private ox = 0;
   private oz = 0;
@@ -48,6 +54,7 @@ export class SnowField implements SnowSource {
   reset(): void {
     this.data.fill(0);
     this.placed = false;
+    this.clock = 1;
     this.last = null;
     this.touched = null;
     this.others.clear();
@@ -61,7 +68,7 @@ export class SnowField implements SnowSource {
     for (let k = 0; k < this.data.length; k += 4) if (this.data[k] || this.data[k + 1] || this.data[k + 2] || this.data[k + 3]) cells.push(k);
     const values = new Float32Array(cells.length * 4);
     cells.forEach((k, i) => values.set(this.data.subarray(k, k + 4), i * 4));
-    return { cells: Uint32Array.from(cells), values, ox: this.ox, oz: this.oz, placed: this.placed, last: this.last && { ...this.last } };
+    return { cells: Uint32Array.from(cells), values, ox: this.ox, oz: this.oz, placed: this.placed, clock: this.clock, last: this.last && { ...this.last } };
   }
 
   restore(s: ReturnType<SnowField['save']>): void {
@@ -70,6 +77,7 @@ export class SnowField implements SnowSource {
     this.ox = s.ox;
     this.oz = s.oz;
     this.placed = s.placed;
+    this.clock = s.clock;
     this.last = s.last && { ...s.last };
   }
 
@@ -85,10 +93,11 @@ export class SnowField implements SnowSource {
         const iz = Math.floor((z + dz * along) / SNOW_CELL);
         if (!this.holds(ix, iz)) continue;
         const k = (iz & MASK) * SNOW_CELLS + (ix & MASK);
-        out.loose += data[k * 4] / 5;
-        out.compaction += data[k * 4 + 1] / 5;
-        out.trench += data[k * 4 + 2] / 5;
-        scrape += data[k * 4 + 3] / 5;
+        const wear = data[k * 4 + 2];
+        out.trench += data[k * 4] / 5;
+        out.loose += data[k * 4 + 1] / 5;
+        out.compaction += packed(wear) / 5;
+        scrape += scraped(wear) / 5;
       }
     }
     out.ice = clamp01(scrape * (1 - SURFACES[surface].depth));
@@ -104,7 +113,7 @@ export class SnowField implements SnowSource {
       const iz = Math.floor((z + rz * side) / SNOW_CELL);
       if (!this.holds(ix, iz)) continue;
       const k = ((iz & MASK) * SNOW_CELLS + (ix & MASK)) * 4;
-      const deep = this.data[k + 2] * this.data[k + 1];
+      const deep = this.data[k] * packed(this.data[k + 2]);
       sum += side > 0 ? deep : -deep;
     }
     return sum;
@@ -117,6 +126,9 @@ export class SnowField implements SnowSource {
   /** Set the state of a disc of snow directly, for tests and scripted conditions. */
   paint(x: number, z: number, radius: number, state: Partial<SnowSample>): void {
     if (!this.placed) this.scroll(x, z);
+    const { loose = -1, compaction = -1, trench = -1, ice = -1 } = state;
+    const wear = ice > 0 ? 0.5 + 0.5 * ice : compaction >= 0 || ice >= 0 ? 0.5 * Math.max(0, compaction) : -1;
+    const values = [trench, loose, wear, this.clock];
     const n = Math.ceil(radius / SNOW_CELL);
     const cx = Math.floor(x / SNOW_CELL);
     const cz = Math.floor(z / SNOW_CELL);
@@ -124,10 +136,7 @@ export class SnowField implements SnowSource {
       for (let i = -n; i <= n; i++) {
         if (i * i + j * j > n * n || !this.holds(cx + i, cz + j)) continue;
         const k = ((cz + j) & MASK) * SNOW_CELLS + ((cx + i) & MASK);
-        this.data[k * 4] = state.loose ?? this.data[k * 4];
-        this.data[k * 4 + 1] = state.compaction ?? this.data[k * 4 + 1];
-        this.data[k * 4 + 2] = state.trench ?? this.data[k * 4 + 2];
-        this.data[k * 4 + 3] = state.ice ?? this.data[k * 4 + 3];
+        values.forEach((v, q) => { if (v >= 0) this.data[k * 4 + q] = v; });
         this.touch(cx + i, cz + j);
       }
     }
@@ -165,9 +174,9 @@ export class SnowField implements SnowSource {
       const z = last.z + (to.z - last.z) * t;
       for (let j = 0; j <= along; j++) {
         const u = (j / along) * 2 - 1;
-        for (const side of pair ? [-pair, pair] : [0]) this.press(x + to.ax * u - (to.az / l) * side, z + to.az * u + (to.ax / l) * side, trench, 0.1, skid * 0.07, i === across && skid > 0.4 && j % 3 === 0 ? 0.002 * skid : 0);
+        for (const side of pair ? [-pair, pair] : [0]) this.press(x + to.ax * u - (to.az / l) * side, z + to.az * u + (to.ax / l) * side, trench, 0.1, skid * 0.07, i === across && skid > 0.4 && j % 3 === 0 ? trench * 0.9 : 0);
         // A carved edge leaves a low ridge on the outside of the turn.
-        if (berm !== 0 && i === across && skid < 0.4 && j % 2 === 0) this.press(x + to.ax * u - (to.az / l) * berm, z + to.az * u + (to.ax / l) * berm, 0, 0, 0, 0.0012);
+        if (berm !== 0 && i === across && skid < 0.4 && j % 2 === 0) this.press(x + to.ax * u - (to.az / l) * berm, z + to.az * u + (to.ax / l) * berm, 0, 0, 0, trench * 0.33);
       }
     }
     if (this.touched) this.others.set(writer, this.touched);
@@ -177,6 +186,7 @@ export class SnowField implements SnowSource {
 
   /** Keep the window centred on the rider. */
   private scroll(x: number, z: number): void {
+    this.clock += DT;
     const tx = Math.floor(x / SNOW_CELL / SCROLL) * SCROLL - SNOW_CELLS / 2;
     const tz = Math.floor(z / SNOW_CELL / SCROLL) * SCROLL - SNOW_CELLS / 2;
     if (!this.placed) {
@@ -249,7 +259,7 @@ export class SnowField implements SnowSource {
   }
 
   /** Mark one spot, spread over the four nearest cells so diagonal lines stay smooth. */
-  private press(x: number, z: number, trench: number, pack: number, scrape: number, loose: number): void {
+  private press(x: number, z: number, trench: number, pack: number, scrape: number, lip: number): void {
     const gx = x / SNOW_CELL - 0.5;
     const gz = z / SNOW_CELL - 0.5;
     const ix = Math.floor(gx);
@@ -262,11 +272,16 @@ export class SnowField implements SnowSource {
         if (w < 0.06) continue;
         const k = ((iz + j) & MASK) * SNOW_CELLS + ((ix + i) & MASK);
         const o = k * 4;
-        data[o] = loose > 0 ? Math.min(0.12, data[o] + loose * w) : data[o] * (1 - 0.4 * w);
-        data[o + 1] += (1 - data[o + 1]) * pack * w;
-        const cut = trench * Math.min(1, w * 1.25);
-        if (cut > data[o + 2]) data[o + 2] = cut;
-        data[o + 3] += (1 - data[o + 3]) * scrape * w;
+        const near = Math.min(1, w * 1.25);
+        const cut = trench * near;
+        if (cut > data[o]) data[o] = cut;
+        // The deepest cut and the highest lip win; an edge running over a lip presses it flat.
+        data[o + 1] = lip > 0 ? Math.max(data[o + 1], lip * near) : data[o + 1] * (1 - 0.4 * w);
+        let p = data[o + 2];
+        // Scraping packs at once, then bares the ice.
+        if (p < 0.5) p += (0.5 - p) * Math.min(1, pack + scrape * 5) * w;
+        data[o + 2] = p + (1 - p) * scrape * w;
+        data[o + 3] = this.clock;
         this.touch(ix + i, iz + j);
       }
     }
@@ -293,7 +308,7 @@ export class SnowField implements SnowSource {
     const sink = (0.026 + 0.15 * depth) * hard;
     const load = Math.min(1.8, Math.max(0.2, s.gForce));
     const trench = flat ? 0.0035 + 0.05 * depth : sink * (1 - 0.7 * skid) * (0.7 + 0.3 * load);
-    const scrape = skid * 0.1 * (1 - depth);
+    const scrape = skid * 0.115 * (1 - depth);
     const pack = flat ? 0.03 : 0.12 + 0.1 * skid;
     const sweep = hyp(x - last.x, z - last.z) + hyp(ax - last.ax, az - last.az);
     const across = Math.max(1, Math.ceil((sweep * (0.15 + 0.85 * skid)) / (SNOW_CELL * 0.8)));
@@ -310,10 +325,10 @@ export class SnowField implements SnowSource {
         else this.press(cx + bx * u, cz + bz * u, trench, pack, scrape, 0);
         // Skidding ploughs loose snow to the outside of the slide.
         if (skid > 0.25 && i === across && j % 2 === 0) {
-          this.press(cx + bx * u + (s.vx / v) * 0.11, cz + bz * u + (s.vz / v) * 0.11, 0, 0, 0, 0.004 * skid * Math.min(1, s.speed / 6));
+          this.press(cx + bx * u + (s.vx / v) * 0.11, cz + bz * u + (s.vz / v) * 0.11, 0, 0, 0, sink * (0.2 + 0.7 * skid) * Math.min(1, s.speed / 6));
         } else if (!flat && !s.fall && i === across && j % 2 === 0) {
           // A clean edge squeezes a low ridge out of the trench, on the outside of the turn.
-          this.press(cx + bx * u - s.rx * s.turnSide * 0.1, cz + bz * u - s.rz * s.turnSide * 0.1, 0, 0, 0, 0.0012 * (1 - s.ice));
+          this.press(cx + bx * u - s.rx * s.turnSide * 0.1, cz + bz * u - s.rz * s.turnSide * 0.1, 0, 0, 0, trench * 0.33 * (1 - 0.6 * s.ice));
         }
       }
     }

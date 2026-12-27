@@ -110,7 +110,7 @@ describe('traffic', () => {
       const from = g.s;
       for (let i = 0; i < 150; i++) { t.step(DT, subject(g.s - 60, 0, 0, false)); t.mark(field); }
       let n = 0;
-      for (let k = 2; k < field.data.length; k += 4) if (field.data[k] > 0.001) n++;
+      for (let k = 0; k < field.data.length; k += 4) if (field.data[k] > 0.001) n++;
       return { n: n / Math.max(1, Math.hypot(g.s - from, 1)), rects: field.takeDirty().length };
     };
     const carve = cells('expert', { ski: false, s: 900, d: 0, rel: 0.3, side: 1, speed: 12, hold: 0, slip: 0, target: 14 });

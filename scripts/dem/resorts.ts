@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import type { Region, TerrainMeta } from '../../src/geo/regions.ts';
 import { demStamp } from '../../src/resorts/dem.ts';
 import type { ResortIndex, ResortIndexEntry } from '../../src/resorts/types.ts';
-import { bake, describe, ROOT, save } from './bake.ts';
+import { bake, describe, photoTile, ROOT, save } from './bake.ts';
 
 export const SHIPPED = path.join(ROOT, 'public/terrain/resorts');
 export const CACHED = path.join(ROOT, '.cache/resorts');
@@ -63,6 +63,16 @@ export async function ensureBaked(r: ResortIndexEntry, dir = CACHED, listen?: Li
  * Returns false when the address is not ours.
  */
 export async function answerDem(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  // Aerial pictures around the resorts: zoom 13 over Japan and nothing else.
+  const p = /^\/api\/resort-dem\/photo\/13\/(\d{4})\/(\d{4})\.jpg$/.exec(req.url ?? '');
+  if (p) {
+    const [x, y] = [Number(p[1]), Number(p[2])];
+    const ok = req.method === 'GET' && x >= 6890 && x <= 7450 && y >= 2850 && y <= 3600;
+    const bytes = ok ? await photoTile(13, x, y).catch(() => null) : null;
+    if (bytes?.length) res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': bytes.length, 'cache-control': 'public, max-age=604800', 'x-content-type-options': 'nosniff' }).end(bytes);
+    else res.writeHead(ok && !bytes ? 502 : 404).end();
+    return true;
+  }
   const m = /^\/api\/resort-dem(?:\/([^/?]*))?\/?(?:\?.*)?$/.exec(req.url ?? '');
   if (!m) return false;
   const refuse = (code: number, error: string) => { res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify({ error })); return true; };

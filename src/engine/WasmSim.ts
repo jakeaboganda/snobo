@@ -1,5 +1,5 @@
 import type { RiderControlFrame } from '../input/types.ts';
-import type { BoardParams } from '../physics/boards.ts';
+import { MAKE_KEYS, makeOf, type BoardParams } from '../physics/boards.ts';
 import { type Fall, type PhysicsEvent, type RiderState } from '../physics/CarvingPhysics.ts';
 import type { Meeting } from '../physics/CollisionResolver.ts';
 import type { ReplayLog } from '../physics/ReplayLog.ts';
@@ -119,7 +119,8 @@ export class WasmSim implements SimEngine {
 
   reset(x: number, z: number, yaw: number, speed: number): void {
     const { board: b, options: o } = this;
-    this.core.options.set([this.loop ? 1 : 0, o.begin === 'top' ? 1 : 0, this.riders, o.seed, b.sidecutRadius, b.effectiveEdgeLength, b.camberStiffness, b.stance === 'regular' ? 1 : 0, x, z, yaw, speed, SLOPE_NAMES.indexOf(o.slope ?? 'fresh'), o.lift ?? 0, o.start ?? 1]);
+    const make = makeOf(b);
+    this.core.options.set([this.loop ? 1 : 0, o.begin === 'top' ? 1 : 0, this.riders, o.seed, b.sidecutRadius, b.effectiveEdgeLength, b.camberStiffness, b.stance === 'regular' ? 1 : 0, x, z, yaw, speed, SLOPE_NAMES.indexOf(o.slope ?? 'fresh'), o.lift ?? 0, o.start ?? 1, ...MAKE_KEYS.map((k) => make[k])]);
     this.mountain.condition = o.slope ?? 'fresh';
     this.core.start();
     this.clear();

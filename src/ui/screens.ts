@@ -2,7 +2,9 @@ import type { DrillId } from '../drills/drills.ts';
 import { DRILLS } from '../drills/drills.ts';
 import { purityOf, type RunReport, type SideStats } from '../drills/Telemetry.ts';
 import { GSI_ATTRIBUTION } from '../geo/gsi.ts';
-import { BOARDS, type BoardId } from '../physics/boards.ts';
+import type { BoardConfig } from '../board/config.ts';
+import { QUALITIES, type Quality } from '../rendering/quality.ts';
+import { WEATHERS, type Weather } from '../rendering/SkyPresets.ts';
 import { FAILURE_TEXT, type FailureCause } from '../physics/failures.ts';
 import type { Stance } from '../input/types.ts';
 import { OSM_ATTRIBUTION, type Course } from '../terrain/courses.ts';
@@ -23,7 +25,10 @@ export interface Settings {
   drill: DrillId;
   garlandEdge: 'toe' | 'heel';
   stance: Stance;
-  board: BoardId;
+  /** A ready-made board or one from the workshop. */
+  board: string;
+  sky: Weather;
+  quality: Quality;
   roll: boolean;
   /** Ride the lifts between runs, or start each run at the top. */
   flow: 'loop' | 'quick';
@@ -44,13 +49,14 @@ export interface MenuActions {
   ride(mode: 'keyboard' | 'webcam' | 'phone' | 'vr'): void;
   importFiles(files: File[]): void;
   pick(p: Pick): void;
+  workshop(): void;
 }
 /** The resort being looked at, whose heights may still be on their way. */
 export interface ResortChoice { entry: ResortIndexEntry; area: ResortArea | null; pick: Pick }
 
 const KEYS: [string, string][] = [
   ['A / D', 'Heel / toe edge'], ['W / S', 'Weight to nose / tail'], ['Space', 'Retract knees to unweight'], ['Shift', 'Crouch, release to pop'],
-  ['Q / E', 'Twist shoulders'], ['V', 'Camera'], ['C', 'Keyboard or webcam'], ['R', 'Back to the top'], ['L', 'To the nearest lift (whole resorts)'], ['Tab', 'Fast-forward the lift'], ['Enter', 'Skip to the unload ramp'], ['T', 'Last run report'], ['H', 'Hide HUD'], ['G', 'Horizon roll'], ['M', 'Mute'], ['Esc', 'Pause'],
+  ['Q / E', 'Twist shoulders'], ['V', 'Camera'], ['C', 'Keyboard or webcam'], ['R', 'Back to the top'], ['L', 'To the nearest lift (whole resorts)'], ['Tab', 'Fast-forward the lift'], ['Enter', 'Skip to the unload ramp'], ['T', 'Last run report'], ['H', 'Hide HUD'], ['G', 'Horizon roll'], ['M', 'Mute'], ['B', 'Board workshop'], ['N', 'Next sky'], ['P', 'Performance readout'], ['Esc', 'Pause'],
 ];
 
 function radios<T extends string>(name: string, options: [T, string][], value: T, on: (v: T) => void): HTMLElement {
@@ -120,9 +126,8 @@ function resortDetail(c: ResortChoice, m: Mountain | null, map: TrailMap, act: M
 }
 
 /** The slope list stays in place; everything beside it is drawn afresh. */
-export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, vr: VrSupport, act: MenuActions, explorer: Explorer, map: TrailMap, resort: ResortChoice | null, progress: HTMLElement | null): void {
+export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m: Mountain | null, status: string, vr: VrSupport, act: MenuActions, explorer: Explorer, map: TrailMap, resort: ResortChoice | null, progress: HTMLElement | null, board: BoardConfig): void {
   const course = courses.find((c) => c.id === s.course) ?? courses[0];
-  const board = BOARDS.find((b) => b.id === s.board) ?? BOARDS[1];
   const focusKey = (document.activeElement as HTMLElement | null)?.dataset.key;
   if (explorer.root.parentElement !== root) root.replaceChildren(h('header.menu-head', {}, h('h1', {}, 'Snobo ', h('span', { lang: 'ja' }, 'スノボー')), h('p', {}, 'Real Japanese slopes, steered only by your edges.')), explorer.root);
   explorer.select(resort?.entry.slug ?? course.id);
@@ -143,8 +148,11 @@ export function renderMenu(root: HTMLElement, courses: Course[], s: Settings, m:
         radios('Slope traffic', [['off', 'Empty'], ['quiet', 'Quiet Weekday'], ['normal', 'Normal'], ['busy', 'Busy Weekend'], ['benchmark', 'Benchmark (250)']], s.traffic ? s.crowd : 'off', (v) => act.change(v === 'off' ? { traffic: false } : { traffic: true, crowd: v })),
         s.drill === 'garland' ? radios('Garland edge', [['heel', 'Heel only'], ['toe', 'Toe only']], s.garlandEdge, (v) => act.change({ garlandEdge: v })) : null,
         radios('Stance', [['regular', 'Regular'], ['goofy', 'Goofy']], s.stance, (v) => act.change({ stance: v })),
-radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (v) => act.change({ board: v })),
-        h('p.board-note', {}, `${board.length}, ${board.sidecutRadius} m sidecut. ${board.note}`)),
+        radios('Sky', WEATHERS.map((w): [Weather, string] => [w.id, w.name]), s.sky, (v) => act.change({ sky: v })),
+        radios('Picture quality', QUALITIES.map((q): [Quality, string] => [q.id, q.name]), s.quality, (v) => act.change({ quality: v })),
+        h('div.board-card', {}, h('i', { style: `background:linear-gradient(90deg, ${board.primary} 72%, ${board.accent} 72%)` }),
+          h('div', {}, h('b', {}, board.name), h('p.board-note', {}, `${board.lengthCm} cm, ${board.sidecutRadiusM.toFixed(1)} m sidecut, flex ${board.flexRating}`)),
+          h('button.secondary', { type: 'button', onclick: act.workshop }, 'Board workshop'))),
       h('div.go', {},
         h('button.primary', { type: 'button', disabled: !m, onclick: () => act.ride('keyboard') }, 'Ride with keyboard'),
         h('button.secondary', { type: 'button', disabled: !m, onclick: () => act.ride('webcam') }, 'Ride with webcam'),
@@ -160,11 +168,12 @@ radios('Board', BOARDS.map((b): [BoardId, string] => [b.id, b.name]), s.board, (
   if (focusKey) root.querySelector<HTMLElement>(`[data-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
 }
 
-export function renderPause(root: HTMLElement, act: { resume(): void; restart(): void; recalibrate: (() => void) | null; finish(): void; menu(): void }): void {
+export function renderPause(root: HTMLElement, act: { resume(): void; restart(): void; recalibrate: (() => void) | null; workshop(): void; finish(): void; menu(): void }): void {
   root.replaceChildren(h('div.panel', {}, h('h2', {}, 'Paused'), h('div.actions', {},
     h('button.primary', { onclick: act.resume }, 'Resume'),
     h('button.secondary', { onclick: act.restart }, 'Quick reset to the top'),
     act.recalibrate ? h('button.secondary', { onclick: act.recalibrate }, 'Recalibrate webcam') : null,
+    h('button.secondary', { onclick: act.workshop }, 'Change or build a board'),
     h('button.secondary', { onclick: act.finish }, 'End run and see report'),
     h('button.quiet', { onclick: act.menu }, 'Choose another slope'))));
   root.querySelector('button')!.focus();

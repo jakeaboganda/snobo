@@ -1,0 +1,8 @@
+# A Zao snow monster: a fir buried in rime, bulging to windward (-X) and bent at the head. 6.5 m.
+N = 30
+def girth(t) = (1.32 * sin(pi * min(1.0, 0.30 + 0.66 * t)) ** 0.75) * (1.0 + 0.16 * sin(t * 19.0) + 0.10 * noise(t * 9.0, 2.0))
+def mid(t) = -0.22 * sin(pi * t) + 0.55 * max(0.0, t - 0.62) ** 1.4 * 2.2
+def lump(t, a) = 1.0 + 0.20 * noise(t * 8.0 + 3.0, 2.4 * cos(a), 2.4 * sin(a)) + 0.13 * noise(t * 17.0, 5.0 * cos(a), 5.0 * sin(a)) + 0.12 * max(0.0, -cos(a))
+rime = loft([(-0.5 + 7.0 * j / 34, [(mid(j / 34) + max(0.05, girth(j / 34)) * lump(j / 34, 2 * pi * i / N) * cos(2 * pi * i / N), max(0.05, girth(j / 34)) * lump(j / 34, 2 * pi * i / N) * sin(2 * pi * i / N)) for i in range(N)]) for j in range(35)])
+  | mat("rime", color=(0.92, 0.95, 1.0), roughness=0.85)
+smooth(70)

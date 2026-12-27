@@ -1,75 +1,56 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
-import { shared } from './atmosphere.ts';
+import { shared, sheer, vnoise, type Node } from './atmosphere.ts';
+import { swirl } from '../rendering/particles/wind.ts';
+import { atan, cameraPosition, cos, dot, Fn, float, fract, instancedBufferAttribute, instanceIndex, length, max, min, mix, normalize, positionView, positionWorld, cameraViewMatrix, select, sin, smoothstep, sqrt, step, uv, varying, vec2, vec3, vec4, If } from '../rendering/tsl.ts';
 
-const MAX = 2600;
+const MAX = 8000;
 /** Particles wider than this are mist, narrower ones clods. */
-const MIST = 0.16;
+export const MIST = 0.16;
 
-/** Snow thrown off the edge: a whisper when carving, a directional plume when skidding. */
-export class Spray {
-  readonly points: THREE.Points;
+/** Snow in the air, however it is moved. */
+export interface AirSnow {
+  readonly count: number;
+  readonly objects: THREE.Object3D[];
+  /** Snow off the player's edge: a whisper when carving, a directional plume when skidding. */
+  ride(s: RiderState, dt: number, depth: number): void;
+  /** Snow off somebody else's edge. `strength` runs from a clean carve, 0, to a full slide, 1. */
+  puff(x: number, y: number, z: number, vx: number, vz: number, strength: number, side: number, dt: number): void;
+  step(dt: number, eye: THREE.Vector3, heightAt: (x: number, z: number) => number): void;
+  reset(): void;
+}
+
+/** The same snow moved by the processor, for WebGL2 and headsets. */
+export class Spray implements AirSnow {
+  readonly count = MAX;
+  readonly objects: THREE.Object3D[];
+  private readonly points: THREE.Sprite;
+  private readonly place: THREE.InstancedBufferAttribute;
+  private readonly age: THREE.InstancedBufferAttribute;
   private readonly pos = new Float32Array(MAX * 3);
   private readonly life = new Float32Array(MAX * 2); // remaining fraction, size
   private readonly vel = new Float32Array(MAX * 3);
   private readonly ttl = new Float32Array(MAX);
   private next = 0;
   private debt = 0;
-  readonly material: THREE.ShaderMaterial;
 
   constructor() {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
-    g.setAttribute('aLife', new THREE.BufferAttribute(this.life, 2).setUsage(THREE.DynamicDrawUsage));
-    this.material = new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false,
-      uniforms: { uScale: { value: 800 }, uSunDir: shared.uSunDir, uClear: shared.uClear },
-      vertexShader: `attribute vec2 aLife; varying float vLife, vMist, vSeed; varying vec3 vSun, vWay; uniform float uScale; uniform vec3 uSunDir;
-        void main(){ vLife = aLife.x; vMist = step(${MIST}, aLife.y); vSeed = fract(float(gl_VertexID) * 0.618034);
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vSun = (viewMatrix * vec4(uSunDir, 0.0)).xyz; vWay = normalize(mv.xyz);
-          // Mist spreads as it hangs in the air; clods keep their size.
-          float size = aLife.y * mix(1.0, 1.0 + 2.6 * (1.0 - aLife.x), vMist);
-          gl_PointSize = aLife.x > 0.0 ? min(300.0, size * uScale / max(0.3, -mv.z)) : 0.0;
-          gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `varying float vLife, vMist, vSeed; varying vec3 vSun, vWay; uniform float uClear;
-        float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)) + vSeed * 43.0) * 43758.5453); }
-        float n(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f); return mix(mix(h(i), h(i+vec2(1,0)), f.x), mix(h(i+vec2(0,1)), h(i+vec2(1,1)), f.x), f.y); }
-        void main(){
-          vec2 q = (gl_PointCoord - 0.5) * vec2(2.0, -2.0);
-          float r = length(q);
-          vec3 sun = vec3(1.55, 1.44, 1.26) * uClear; vec3 sky = mix(vec3(0.62), vec3(0.36, 0.45, 0.60), uClear);
-          float a; vec3 c;
-          if (vMist > 0.5) {
-            // Ice dust: ragged, thin, and brightest when the sun stands behind it.
-            float t = 6.2832 * vSeed; vec2 w = mat2(cos(t), sin(t), -sin(t), cos(t)) * q;
-            a = (1.0 - smoothstep(0.05, 1.0, r)) * (0.25 + 1.1 * n(w * 2.4) * n(w * 5.1 + 7.0)) * smoothstep(0.0, 0.55, vLife) * 0.34;
-            float ahead = max(0.0, dot(vWay, vSun));
-            c = sky + sun * (0.34 + 0.9 * pow(ahead, 5.0) + 2.2 * pow(ahead, 40.0));
-          } else {
-            // Clods: lumps with a lit and a shaded side.
-            float edge = 0.62 + 0.38 * n(vec2(atan(q.y, q.x) * 1.6 + 9.0, vSeed * 9.0));
-            a = (1.0 - smoothstep(edge - 0.22, edge, r)) * min(1.0, vLife * 4.0);
-            vec3 nrm = vec3(q, sqrt(max(0.05, 1.0 - r * r)));
-            c = sky * (0.75 + 0.25 * q.y) + sun * max(0.0, dot(normalize(nrm), vSun)) * 0.62 + sun * 0.08;
-          }
-          if (a < 0.008) discard;
-          gl_FragColor = vec4(c, a);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
-    });
-    this.points = new THREE.Points(g, this.material);
+    this.place = new THREE.InstancedBufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage);
+    this.age = new THREE.InstancedBufferAttribute(this.life, 2).setUsage(THREE.DynamicDrawUsage);
+    const life: Node = instancedBufferAttribute(this.age);
+    this.points = new THREE.Sprite(snowSprite(instancedBufferAttribute(this.place), life.x, life.y));
+    this.points.count = MAX;
     this.points.frustumCulled = false;
     this.points.renderOrder = 3;
+    this.objects = [this.points];
   }
 
-  update(s: RiderState, dt: number, depth: number): void {
+  ride(s: RiderState, dt: number, depth: number): void {
     const engaged = s.turnSide !== 0;
     const skid = s.fall ? 0.8 : Math.min(1, Math.max(0, (s.slip - 5) / 18));
-    const carve = engaged && s.speed > 3 ? 26 * Math.min(1, s.requiredG) : 0;
-    const powder = depth * s.speed * 26;
-    this.debt += dt * (carve + (engaged ? skid * s.speed * 130 : 0) + powder);
+    const carve = engaged && s.speed > 3 ? 90 * Math.min(1, s.requiredG) : 0;
+    const powder = depth * s.speed * 60;
+    this.debt += dt * (carve + (engaged ? skid * s.speed * 260 : 0) + powder);
     if (s.fall && s.fall.phase === 'down') this.debt += dt * s.speed * (s.fall.t < 0.35 ? 260 : 90);
     // Skidding pushes snow the way the board is sliding; carving flicks it off the outside of the arc.
     const out = engaged ? -s.turnSide : Math.random() < 0.5 ? 1 : -1;
@@ -95,10 +76,8 @@ export class Spray {
         this.ttl[i] *= 1.9;
       } else this.life[i * 2 + 1] = 0.012 + 0.03 * Math.random() ** 2 + (skid + depth) * 0.045 * Math.random() ** 3;
     }
-    this.advance(dt);
   }
 
-  /** Snow off somebody else's edge. `strength` runs from a clean carve, 0, to a full slide, 1. */
   puff(x: number, y: number, z: number, vx: number, vz: number, strength: number, side: number, dt: number): void {
     const speed = Math.hypot(vx, vz);
     const want = dt * (4 + strength * 150) * Math.min(1.4, speed / 6);
@@ -120,8 +99,7 @@ export class Spray {
     }
   }
 
-  /** Move every particle on by `dt`. */
-  advance(dt: number): void {
+  step(dt: number): void {
     for (let i = 0; i < MAX; i++) {
       if (this.life[i * 2] <= 0) continue;
       this.life[i * 2] = Math.max(0, this.life[i * 2] - dt / this.ttl[i]);
@@ -132,8 +110,7 @@ export class Spray {
       this.vel[i * 3 + 2] *= drag;
       for (let k = 0; k < 3; k++) this.pos[i * 3 + k] += this.vel[i * 3 + k] * dt;
     }
-    this.points.geometry.getAttribute('position').needsUpdate = true;
-    this.points.geometry.getAttribute('aLife').needsUpdate = true;
+    this.place.needsUpdate = this.age.needsUpdate = true;
   }
 
   reset(): void {
@@ -141,28 +118,75 @@ export class Spray {
     this.debt = 0;
   }
   dispose(): void {
-    this.points.geometry.dispose();
-    this.material.dispose();
+    this.points.material.dispose();
   }
 }
 
+/**
+ * One flake, clod or puff as a sprite that faces the camera. `life` runs from 1 to 0, `size` is in metres:
+ * wider than `MIST` is hanging dust, narrower a lump. Given the height of the `ground` below it, dust melts softly into the snow.
+ */
+export function snowSprite(at: Node, life: Node, size: Node, ground: Node | null = null): THREE.SpriteNodeMaterial {
+  const mat = new THREE.SpriteNodeMaterial({ transparent: true, depthWrite: false, fog: false });
+  const mist: Node = step(MIST, size);
+  mat.positionNode = at;
+  // Mist spreads as it hangs in the air; clods keep their size.
+  mat.scaleNode = select(life.greaterThan(0), size.mul(mix(1, life.oneMinus().mul(2.6).add(1), mist)), 0);
+  const vLife: Node = varying(life);
+  const vMist: Node = varying(mist);
+  const vGround: Node | null = ground && varying(ground);
+  const seed: Node = varying(fract(float(instanceIndex).mul(0.618034)));
+  mat.colorNode = Fn(() => {
+    const q = uv().sub(0.5).mul(2).toVar();
+    const r = length(q).toVar();
+    const toSun = normalize(cameraViewMatrix.mul(vec4(shared.uSunDir, 0)).xyz).toVar();
+    const sun = shared.uHaze.mul(1.5).mul(shared.uClear).mul(shared.uDay);
+    const sky = mix(vec3(0.60, 0.65, 0.71), vec3(0.36, 0.45, 0.60), shared.uClear).toVar();
+    // At night the lamps that light the snow on the ground light it in the air as well.
+    sky.assign(mix(vec3(0.62, 0.58, 0.51), sky, shared.uDay));
+    const a = float(0).toVar();
+    const c = vec3(0).toVar();
+    If(vMist.greaterThan(0.5), () => {
+      // Ice dust: ragged, thin, and brightest when the sun stands behind it.
+      const t = seed.mul(6.2832);
+      const w = vec2(q.x.mul(cos(t)).sub(q.y.mul(sin(t))), q.x.mul(sin(t)).add(q.y.mul(cos(t)))).add(seed.mul(43)).toVar();
+      a.assign(smoothstep(0.05, 1, r).oneMinus().mul(vnoise(w.mul(2.4)).mul(vnoise(w.mul(5.1).add(7))).mul(1.1).add(0.25)).mul(smoothstep(0, 0.55, vLife)).mul(vGround ? 0.24 : 0.34));
+      if (vGround) a.mulAssign(smoothstep(0, 0.3, positionWorld.y.sub(vGround)).mul(0.9).add(0.1));
+      a.mulAssign(smoothstep(0.3, 1.6, positionView.z.negate()));
+      const ahead = max(0, dot(normalize(positionView), toSun)).toVar();
+      c.assign(sky.add(sun.mul(ahead.pow(5).mul(0.9).add(ahead.pow(40).mul(2.2)).add(0.34))));
+    }).Else(() => {
+      // Clods: lumps with a lit and a shaded side.
+      const edge = vnoise(vec2(atan(q.y, q.x).mul(1.6).add(9), seed.mul(9))).mul(0.38).add(0.62).toVar();
+      a.assign(smoothstep(edge.sub(0.22), edge, r).oneMinus().mul(min(1, vLife.mul(4))).mul(smoothstep(0.8, 2.6, positionView.z.negate())));
+      const n = normalize(vec3(q, sqrt(max(0.05, r.mul(r).oneMinus()))));
+      c.assign(sky.mul(q.y.mul(0.3).add(1.05)).add(sun.mul(max(0, dot(n, toSun).add(0.35)).mul(0.52).add(0.1))));
+    });
+    return vec4(c, a);
+  })();
+  return sheer(mat);
+}
+
+export const SNOWFALL = 9000;
 /** Falling snow in a box that wraps around the camera. */
-export function createSnowfall(): THREE.Points {
-  const n = 5000;
-  const seed = new Float32Array(n * 3).map(() => Math.random());
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(seed, 3));
-  const p = new THREE.Points(g, new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, uniforms: { uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uScale: { value: 800 } },
-    vertexShader: `uniform float uTime; uniform vec3 uCam; uniform float uScale; varying float vA;
-      void main(){ vec3 box = vec3(44.0, 26.0, 44.0);
-        vec3 p = position * box + vec3(uTime * 0.7 + sin(uTime + position.y * 40.0) * 0.4, -uTime * 1.5, uTime * 0.3);
-        p = mod(p - uCam, box) - box * 0.5;
-        vec4 mv = viewMatrix * vec4(p + uCam, 1.0);
-        vA = smoothstep(0.6, 2.5, -mv.z) * (1.0 - smoothstep(14.0, 22.0, -mv.z));
-        gl_PointSize = 0.035 * uScale / max(0.5, -mv.z); gl_Position = projectionMatrix * mv; }`,
-    fragmentShader: `varying float vA; void main(){ float r = length(gl_PointCoord - 0.5) * 2.0; float a = (1.0 - smoothstep(0.3, 1.0, r)) * vA * 0.85; if (a < 0.02) discard; gl_FragColor = vec4(1.0, 1.0, 1.0, a); }`,
-  }));
+export function createSnowfall(): THREE.Sprite {
+  const n = SNOWFALL;
+  const seed = instancedBufferAttribute(new THREE.InstancedBufferAttribute(new Float32Array(n * 3).map(() => Math.random()), 3));
+  const mat = new THREE.SpriteNodeMaterial({ transparent: true, depthWrite: false, fog: false });
+  const box = vec3(44, 26, 44);
+  const t = shared.uTime;
+  const drift = vec3(t.mul(1.1), t.mul(-1.5), t.mul(0.55));
+  // Wrapped by hand: `mod` of a negative number differs between the two shader languages.
+  const at = fract(seed.add(drift.sub(cameraPosition).div(box))).sub(0.5).mul(box).add(cameraPosition).toVar();
+  mat.positionNode = at.add(swirl(at, t).mul(0.55));
+  mat.scaleNode = seed.x.mul(0.022).add(0.02);
+  mat.colorNode = Fn(() => {
+    const far = positionView.z.negate().toVar();
+    const a = smoothstep(1.2, 4.5, far).mul(smoothstep(14, 22, far).oneMinus()).mul(smoothstep(0.3, 1, length(uv().sub(0.5)).mul(2)).oneMinus()).mul(0.85);
+    return vec4(mix(vec3(0.7, 0.66, 0.58), vec3(1), shared.uDay), a);
+  })();
+  const p = new THREE.Sprite(sheer(mat));
+  p.count = n;
   p.frustumCulled = false;
   p.renderOrder = 4;
   return p;

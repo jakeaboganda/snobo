@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { drawQr } from '../ui/qr.ts';
 
 const FONT = '"Barlow Semi Condensed", sans-serif';
@@ -55,6 +55,8 @@ export interface Readings {
 }
 const natural = (r: Readings) => (r.natural === null ? '—' : `${Math.round(r.natural)}°`);
 
+/** How far the watch sits round the wrist toward the eyes. */
+const WATCH_TILT = (20 * Math.PI) / 180;
 /** Radius of the jacket cuff the watch is strapped round. */
 const CUFF = 0.0655;
 /**
@@ -78,8 +80,23 @@ export class AlpineWatch extends Surface {
     this.mesh.add(new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0015, CUFF + 0.0015, 0.03, 32, 1, true), rubber));
     this.mesh.add(new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0035, CUFF + 0.0035, 0.036, 32, 1, true, a / 2, 0.35), plastic), new THREE.Mesh(new THREE.CylinderGeometry(CUFF + 0.0035, CUFF + 0.0035, 0.036, 32, 1, true, -a / 2 - 0.35, 0.35), plastic));
   }
-  /** Which way up the figures stand: 0 along the forearm, +1 or -1 a quarter turned. */
-  set quarter(q: number) { this.turnTo((q * Math.PI) / 2); }
+  /**
+   * Strap it to the drawn cuff. It sits up to 20 degrees round toward the wearer's eyes, and its figures turn
+   * upright for whichever way the forearm lies across the view. Everything is given in the world.
+   */
+  strap(w: { at: THREE.Vector3; along: THREE.Vector3; out: THREE.Vector3 }, eye: THREE.Vector3, right: THREE.Vector3): void {
+    const lying = w.along.dot(right);
+    this.across = Math.abs(lying) > (this.across ? 0.6 : 0.8) ? Math.sign(lying) : 0;
+    const to = eye.clone().sub(w.at);
+    to.addScaledVector(w.along, -to.dot(w.along)).normalize();
+    const round = Math.atan2(w.out.clone().cross(to).dot(w.along), w.out.dot(to));
+    const out = w.out.clone().applyAxisAngle(w.along, Math.max(-WATCH_TILT, Math.min(WATCH_TILT, round)));
+    this.mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(w.along.clone().cross(out), w.along, out));
+    this.mesh.position.copy(w.at);
+    // 0 along the forearm, +1 or -1 a quarter turned.
+    this.turnTo((this.across * Math.PI) / 2);
+  }
+  private across = 0;
   show(r: Readings, now: number): void {
     const v = [Math.round(r.speed), Math.round(Math.abs(r.edge)), natural(r), r.purity === null ? '—' : `${Math.round(r.purity * 100)}%`, Math.round(r.pitch), Math.round(r.fps)];
     this.draw(v.join('|') + r.target, now, () => {
@@ -140,23 +157,25 @@ export class VrMenu extends Surface {
   /** Which row lies at this place on the picture, or -1. */
   rowAt(u: number, v: number): number {
     const x = u * MENU_W; const y = (1 - v) * MENU_H - this.top;
-    const k = Math.floor(y / ROW);
+    const k = Math.floor(y / this.row);
     return x > 40 && x < MENU_W - 40 && y >= 0 && k < this.rows.length ? k : -1;
   }
+  /** Rows stand closer when there are many, so that the last one, the way out, is always on the panel. */
+  private get row(): number { return Math.min(ROW, (MENU_H - this.top - 40) / Math.max(1, this.rows.length)); }
   private get top(): number { return ROWS_TOP + this.lines.length * 46 + (this.code ? QR + 30 : 0); }
 
   paint(now: number): void {
     if (!this.open) return;
     this.draw(JSON.stringify([this.title, this.lines, this.rows, this.over, this.code]), now, () => {
-      this.box(0, 0, MENU_W, Math.min(MENU_H, this.top + this.rows.length * ROW + 40), 44, BACK);
+      this.box(0, 0, MENU_W, Math.min(MENU_H, this.top + this.rows.length * this.row + 40), 44, BACK);
       this.write(this.title, 56, 104, 72, INK, 'left', 700, 900);
       this.lines.forEach((l, i) => this.write(l, 56, 164 + i * 46, 36, DIM, 'left', 400, 910));
       if (this.code) drawQr(this.c, this.code, (MENU_W - QR) / 2, this.top - QR - 20, QR);
       this.rows.forEach((r, i) => {
-        const y = this.top + i * ROW;
-        if (i === this.over) this.box(40, y + 4, MENU_W - 80, ROW - 8, 18, 'rgba(95, 211, 141, 0.28)');
-        this.write(r.label, 64, y + 47, 40, INK, 'left', 600, 420);
-        if (r.value !== undefined) this.write(r.value, MENU_W - 64, y + 47, 40, i === this.over ? INK : GOOD, 'right', 600, 480);
+        const y = this.top + i * this.row;
+        if (i === this.over) this.box(40, y + 4, MENU_W - 80, this.row - 8, 18, 'rgba(95, 211, 141, 0.28)');
+        this.write(r.label, 64, y + this.row / 2 + 14, 40, INK, 'left', 600, 420);
+        if (r.value !== undefined) this.write(r.value, MENU_W - 64, y + this.row / 2 + 14, 40, i === this.over ? INK : GOOD, 'right', 600, 480);
       });
     });
   }

@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { blob, BONES, cut, hoodShape, jacketShape, join, limb, mix3, pantsShape, REST, skin, step01, surface, type P3, type Shape } from './body.ts';
 

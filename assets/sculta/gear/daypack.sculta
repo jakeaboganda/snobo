@@ -1,0 +1,14 @@
+# Sits behind a back that is the plane y = 0, with the wearer facing +Y; z = 0 is the middle of the back.
+def pw(c, p) = abs(c) ** p * (1.0 if c >= 0 else -1.0)
+def bag(rx, ry, cy, n=32) = [(rx * pw(cos(2 * pi * i / n), 0.55), cy + ry * pw(sin(2 * pi * i / n), 0.55)) for i in range(n)]
+body = loft([(-0.215, bag(0.098, 0.052, -0.058)), (-0.200, bag(0.118, 0.068, -0.070)), (-0.080, bag(0.128, 0.082, -0.084)), (0.080, bag(0.124, 0.078, -0.080)), (0.170, bag(0.112, 0.062, -0.066)), (0.215, bag(0.090, 0.040, -0.046)), (0.225, bag(0.070, 0.026, -0.038))])
+  | mat("pack", color=(0.08, 0.36, 0.36), roughness=0.82)
+pocket = loft([(-0.170, bag(0.082, 0.020, -0.150)), (-0.155, bag(0.094, 0.026, -0.152)), (-0.020, bag(0.094, 0.026, -0.154)), (0.000, bag(0.080, 0.016, -0.150))]) | mat("pack_dark", color=(0.05, 0.24, 0.25), roughness=0.85)
+zip_main = sweep(rect2d(0.005, 0.005, r=0.002, segs=2), [(0.124 * cos(a * pi / 180), -0.052, 0.045 + 0.152 * sin(a * pi / 180)) for a in range(-20, 201, 10)], up=(0, 1, 0)) | mat("trim", color=(0.05, 0.05, 0.06), roughness=0.5)
+zip_pocket = sweep(rect2d(0.004, 0.004, r=0.0015, segs=2), [(-0.075, -0.176, -0.026), (0.0, -0.181, -0.024), (0.075, -0.176, -0.026)], up=(0, 0, 1)) | mat("trim", color=(0.05, 0.05, 0.06), roughness=0.5)
+# Straps for a board or a shovel, down the back.
+_lash = sweep(rect2d(0.004, 0.018, r=0.0015, segs=2), bezier([(0, -0.076, 0.214), (0, -0.178, 0.150), (0, -0.196, -0.120), (0, -0.100, -0.212)], segs=22), up=(1, 0, 0))
+lash_l = _lash | move(-0.055, 0, 0) | mat("strap", color=(0.09, 0.10, 0.12), roughness=0.85)
+lash_r = _lash | move(0.055, 0, 0) | mat("strap", color=(0.09, 0.10, 0.12), roughness=0.85)
+handle = arc_tube(center=(0, -0.030, 0.222), rx=0.034, rz=0.030, start=0, end=180, r=0.005) | mat("strap", color=(0.09, 0.10, 0.12), roughness=0.85)
+smooth(45)

@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { clothe, type Joints } from './body.ts';
 import { RIG } from './riderMesh.ts';
 

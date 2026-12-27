@@ -4,7 +4,8 @@ import type { SimEngine } from '../src/engine/SimEngine.ts';
 import { EXTRA_KEYS, STATE_KEYS } from '../src/engine/layout.ts';
 import { WasmSim } from '../src/engine/WasmSim.ts';
 import { type RiderControlFrame } from '../src/input/types.ts';
-import { boardParams } from '../src/physics/boards.ts';
+import { PRESETS } from '../src/board/config.ts';
+import { boardOf } from '../src/board/physics.ts';
 import { PHYSICS_DT } from '../src/physics/CarvingPhysics.ts';
 import { ResortSim, type SimOptions } from '../src/resort/ResortSim.ts';
 import { SnowField } from '../src/snow/SnowField.ts';
@@ -51,7 +52,7 @@ const happened = (s: SimEngine) => JSON.stringify([s.events, s.moments, s.meetin
 export function compare(id: string | Mountain, flow: SimOptions['flow'], seed: number, riders: number, seconds: number, slope: SlopeCondition, more: Partial<SimOptions> = {}): { ts: ResortSim; phases: Set<string>; legs: Set<number>; runs: Set<string> } {
   const m = typeof id === 'string' ? mountainOf(id) : id;
   const seen = { phases: new Set<string>(), legs: new Set<number>(), runs: new Set<string>() };
-  const board = boardParams((['freestyle', 'carve', 'race'] as const)[seed % 3], seed % 2 ? 'goofy' : 'regular');
+  const board = boardOf({ ...PRESETS[seed % PRESETS.length], stance: seed % 2 ? 'goofy' : 'regular', sidecutType: seed % 3 ? 'radial' : 'progressive' });
   const options: SimOptions = { flow, traffic: true, seed, begin: 'corral', riders, slope, ...more };
   const field = new SnowField();
   const core = coreFor(m);

@@ -1,0 +1,28 @@
+# Fits a head 0.20 m wide centred on the origin, looking toward +Y.
+def pw(c, p) = abs(c) ** p * (1.0 if c >= 0 else -1.0)
+def egg(rx, ry, cy, n=36) = [(rx * pw(cos(2 * pi * i / n), 0.92), cy + ry * pw(sin(2 * pi * i / n), 0.92)) for i in range(n)]
+_dome = loft([(-0.045, egg(0.116, 0.135, -0.012)), (-0.010, egg(0.121, 0.142, -0.010)), (0.030, egg(0.121, 0.143, -0.008)), (0.065, egg(0.113, 0.134, -0.008)), (0.095, egg(0.096, 0.114, -0.010)), (0.118, egg(0.071, 0.085, -0.012)), (0.133, egg(0.040, 0.050, -0.014)), (0.139, egg(0.012, 0.016, -0.014))])
+# Hollow, and open over the face.
+_inner = loft([(-0.08, egg(0.104, 0.122, -0.012)), (0.030, egg(0.108, 0.129, -0.008)), (0.080, egg(0.092, 0.110, -0.010)), (0.112, egg(0.050, 0.062, -0.012))])
+_face = box(0.30, 0.20, 0.12) | bevel(vertical, 0.03, segs=3) | move(0, 0.165, -0.022)
+_vent = box(0.012, 0.050, 0.08) | bevel(vertical, 0.0055, segs=3)
+shell = _dome | cut(_inner) | cut(_face) | cut(_vent, at=[(-0.045, 0.030, 0.12), (0.045, 0.030, 0.12), (-0.022, 0.050, 0.13), (0.022, 0.050, 0.13), (-0.050, -0.070, 0.11), (0.050, -0.070, 0.11), (-0.018, -0.080, 0.12), (0.018, -0.080, 0.12)])
+  | mat("helmet", color=(0.90, 0.91, 0.92), roughness=0.62)
+liner = _inner | scale(0.995, 0.995, 0.985) | shell(0.008) | cut(_face) | cut(box(0.4, 0.4, 0.1, at=(0, 0, -0.095))) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.95)
+brim = sweep(rect2d(0.030, 0.006, r=0.0025, segs=3), [(0.112 * sin(a * pi / 180), 0.014 + 0.112 * cos(a * pi / 180), 0.038 - 0.006 * abs(sin(a * pi / 180))) for a in range(-62, 63, 4)], up=(0, 0.35, 1))
+  | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.6)
+_pad = loft([(0.0, egg(0.030, 0.040, 0.0, 24)), (0.012, egg(0.034, 0.044, 0.0, 24)), (0.022, egg(0.026, 0.036, 0.0, 24))]) | rot(0, 90, 0)
+ear_r = _pad | move(0.094, -0.018, -0.062) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.95)
+ear_l = _pad | mirror(x) | move(-0.094, -0.018, -0.062) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.95)
+clip = box(0.020, 0.030, 0.026) | bevel(all, 0.005, segs=2) | move(0, -0.150, 0.012) | mat("trim", color=(0.08, 0.08, 0.09), roughness=0.6)
+# One wide curved lens in a soft frame.
+def lens_at(a, z, r) = (r * 0.98 * sin(a), -0.012 + (r + 0.018) * cos(a), z)
+def lens_top(a) = 0.034 - 0.010 * abs(sin(a)) ** 3
+def lens_low(a) = -0.052 + 0.020 * cos(a * 3) ** 2 * (1.0 if abs(a) < 0.5 else 0.0) + 0.016 * abs(sin(a)) ** 3
+goggle_lens = sheet([[lens_at((-62 + 124 * i / 28) * pi / 180, lens_low((-62 + 124 * i / 28) * pi / 180) * (1 - j / 8) + lens_top((-62 + 124 * i / 28) * pi / 180) * j / 8, 0.128 + 0.005 * sin(pi * j / 8)) for i in range(29)] for j in range(9)], t=0.003)
+  | mat("lens", color=(0.95, 0.42, 0.10), metallic=0.85, roughness=0.08)
+goggle_frame = sheet([[lens_at((-66 + 132 * i / 28) * pi / 180, (lens_low((-66 + 132 * i / 28) * pi / 180) - 0.007) * (1 - j / 8) + (lens_top((-66 + 132 * i / 28) * pi / 180) + 0.007) * j / 8, 0.1235) for i in range(29)] for j in range(9)], t=0.011)
+  | mat("goggle_frame", color=(0.08, 0.08, 0.09), roughness=0.7)
+goggle_strap = sweep(rect2d(0.0035, 0.038, r=0.0015, segs=2), [(0.1235 * cos(a * pi / 180), -0.010 + 0.1455 * sin(a * pi / 180), 0.012) for a in range(20, -201, -8)], up=(0, 0, 1))
+  | mat("strap", color=(0.05, 0.42, 0.40), roughness=0.85)
+smooth(45)

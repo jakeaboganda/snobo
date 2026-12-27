@@ -1,0 +1,6 @@
+# A bough is a thin curved sheet, wide in the middle, that droops under its snow. It grows out along +Y from the origin,
+# 1 m long; the app lays the needle texture on it (across = X, out = Y) and gives the whole crown rounded normals.
+def bough(droop, wide, n, m, t) = sheet([[(wide * (2 * i / m - 1) * (0.25 + 0.95 * sin(pi * min(1.0, 0.16 + 0.80 * j / n))) , j / n, 0.10 * sin(pi * j / n) - droop * (j / n) ** 2 - 0.16 * wide * (2 * i / m - 1) ** 2) for i in range(m + 1)] for j in range(n + 1)], t=t)
+# Even but never regular: the golden angle, with noise on top.
+def turn(k) = 137.508 * k + 46 * noise(k * 1.7, 3.1)
+def jig(k, s) = noise(k * 2.3 + s, 7.7 + s)

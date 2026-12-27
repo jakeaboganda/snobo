@@ -1,52 +1,23 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, Fn, float, max, mix, positionWorld, shadow, smoothstep, uniform, vec4 } from '../rendering/tsl.ts';
+import type { Node } from './atmosphere.ts';
 
 /** Half width of each shadow square, texels a side, and how far off the light stands, metres. */
 const RINGS = [
-  { half: 7, size: 2048, back: 70, blur: 1.6 },
-  { half: 28, size: 2048, back: 130, blur: 1.3 },
-  { half: 92, size: 2048, back: 240, blur: 1.0 },
+  { half: 9, size: 2048, back: 70, blur: 1.6 },
+  { half: 37, size: 2048, back: 130, blur: 1.3 },
+  { half: 130, size: 2048, back: 300, blur: 1.0 },
 ] as const;
 /** Frames between refreshes of the widest square: at that distance nobody sees a shadow lag by 30 ms. */
 const FAR_EVERY = 3;
 
-// three.js would light the scene once per directional light. Here three lights are one sun with three shadow
-// squares: only the first shines, and its shadow comes from the smallest square that holds the point. A headset uses two.
-{
-  const chunk = THREE.ShaderChunk.lights_fragment_begin;
-  const loop = 'for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {';
-  const at = chunk.lastIndexOf('#pragma unroll_loop_start', chunk.indexOf(loop));
-  const endMark = '#pragma unroll_loop_end';
-  const end = chunk.indexOf(endMark, at) + endMark.length;
-  if (at < 0 || end < at) throw new Error('three.js changed its light loop; see cascades.ts');
-  THREE.ShaderChunk.lights_fragment_begin = `${chunk.slice(0, at)}
-  #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS >= 2
-    getDirectionalLightInfo( directionalLights[ 0 ], directLight );
-    if ( receiveShadow ) directLight.color *= cascadeShadow();
-    RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
-  #else
-  ${chunk.slice(at, end)}
-  #endif
-  ${chunk.slice(end)}`;
-  THREE.ShaderChunk.shadowmap_pars_fragment += `
-  #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS >= 2
-    float cascadeRim( vec4 c ) { vec2 a = abs( c.xy / c.w - 0.5 ) * 2.0; return 1.0 - smoothstep( 0.86, 0.98, max( a.x, a.y ) ); }
-    #define CASCADE( i ) getShadow( directionalShadowMap[ i ], directionalLightShadows[ i ].shadowMapSize, directionalLightShadows[ i ].shadowIntensity, directionalLightShadows[ i ].shadowBias, directionalLightShadows[ i ].shadowRadius, vDirectionalShadowCoord[ i ] )
-    float cascadeShadow() {
-      float a = cascadeRim( vDirectionalShadowCoord[ 0 ] );
-      if ( a >= 1.0 ) return CASCADE( 0 );
-      float b = cascadeRim( vDirectionalShadowCoord[ 1 ] );
-      float wide = 1.0;
-      #if NUM_DIR_LIGHT_SHADOWS > 2
-        if ( b < 1.0 ) wide = mix( 1.0, CASCADE( 2 ), cascadeRim( vDirectionalShadowCoord[ 2 ] ) );
-      #endif
-      if ( b > 0.0 ) wide = mix( wide, CASCADE( 1 ), b );
-      return a > 0.0 ? mix( wide, CASCADE( 0 ), a ) : wide;
-    }
-  #endif`;
-}
-
-/** The sun, and shadows that are sharp under the board and still there at the trees. */
+/**
+ * The sun, and shadows that are sharp under the board and still there at the trees. One light shines; its shadow
+ * comes from the smallest of three squares that holds the point. A headset uses two.
+ */
 export class Sun {
+  readonly light = new THREE.DirectionalLight();
+  /** Never lit: these only hold the shadow cameras. */
   readonly lights = RINGS.map(({ half, size, back, blur }) => {
     const l = new THREE.DirectionalLight();
     l.castShadow = true;
@@ -62,39 +33,65 @@ export class Sun {
     l.shadow.radius = blur;
     return l;
   });
+  private readonly centers = RINGS.map(() => uniform(new THREE.Vector3()));
+  private readonly right = uniform(new THREE.Vector3(1, 0, 0));
+  private readonly up = uniform(new THREE.Vector3(0, 0, 1));
+  private readonly far = uniform(1);
   private frame = 0;
-  private readonly right = new THREE.Vector3();
-  private readonly up = new THREE.Vector3();
+  private all = true;
 
-  addTo(scene: THREE.Scene): void { for (const l of this.lights) scene.add(l, l.target); }
-
-  set(color: THREE.ColorRepresentation, intensity: number): void {
-    for (const l of this.lights) l.color.set(color);
-    this.lights[0].intensity = intensity;
+  constructor() {
+    this.light.castShadow = true;
+    const maps: Node[] = this.lights.map((l) => shadow(l, l.shadow));
+    const rim = (i: number): Node => {
+      const d: Node = positionWorld.sub(this.centers[i]);
+      const a = max(abs(d.dot(this.right)), abs(d.dot(this.up))).div(RINGS[i].half);
+      return smoothstep(0.86, 0.98, a).oneMinus();
+    };
+    (this.light.shadow as unknown as { shadowNode: unknown }).shadowNode = Fn(() => {
+      const [a, b, c] = [rim(0).toVar(), rim(1).toVar(), rim(2).mul(this.far).toVar()];
+      // Every map is read whatever the branch: WebGPU allows no texture gradients inside one.
+      const out = float(1).toVar();
+      out.assign(mix(1, maps[2], c));
+      out.assign(mix(out, maps[1], b));
+      out.assign(mix(out, maps[0], a));
+      return vec4(out, out, out, 1);
+    })();
   }
 
+  addTo(scene: THREE.Scene): void {
+    scene.add(this.light, this.light.target);
+    for (const l of this.lights) { l.updateMatrixWorld(); l.target.updateMatrixWorld(); }
+  }
+
+  set(color: THREE.ColorRepresentation, intensity: number): void { this.light.color.set(color); this.light.intensity = intensity; }
+
   /** In a headset the widest square is left out: trees then only have the shade baked into the snow. */
-  set wide(on: boolean) { this.lights[2].castShadow = this.all = on; }
-  private all = true;
+  set wide(on: boolean) { this.all = on; this.far.value = on ? 1 : 0; }
 
   /** `rider` is where detail matters, `ahead` the level direction the camera looks in. */
   follow(rider: THREE.Vector3, ahead: THREE.Vector3, sun: THREE.Vector3): void {
     this.frame++;
-    this.right.set(sun.z, 0, -sun.x).normalize();
-    this.up.crossVectors(sun, this.right);
+    const right = this.right.value.set(sun.z, 0, -sun.x).normalize();
+    const up = this.up.value.crossVectors(sun, right);
+    this.light.position.copy(rider).addScaledVector(sun, 100);
+    this.light.target.position.copy(rider);
     this.lights.forEach((l, i) => {
       const { half, size, back } = RINGS[i];
       // A headset also saves every other refresh of the middle one.
-      l.shadow.autoUpdate = i === 0 || (i === 1 ? this.all || this.frame % 2 === 0 : this.frame % FAR_EVERY === 0);
+      l.shadow.autoUpdate = i === 0 || (i === 1 ? this.all || this.frame % 2 === 0 : this.all && this.frame % FAR_EVERY === 0);
       if (!l.shadow.autoUpdate) return;
-      const p = l.target.position.copy(rider).addScaledVector(ahead, [0.5, 12, 42][i]);
+      const p = l.target.position.copy(rider).addScaledVector(ahead, [0.5, 16, 60][i]);
       // Move by whole texels, seen from the sun, so that edges do not crawl.
       const texel = (half * 2) / size;
-      for (const axis of [this.right, this.up]) {
+      for (const axis of [right, up]) {
         const v = p.dot(axis);
         p.addScaledVector(axis, Math.round(v / texel) * texel - v);
       }
+      this.centers[i].value.copy(p);
       l.position.copy(p).addScaledVector(sun, back);
+      l.updateMatrixWorld();
+      l.target.updateMatrixWorld();
     });
   }
 

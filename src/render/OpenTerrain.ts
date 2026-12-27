@@ -1,9 +1,9 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { ShadeMap } from './Forest.ts';
 import { patchGeometry, ReliefMap, reliefUniforms } from './reliefMap.ts';
 import type { SnowGridUniforms } from './snowGrid.ts';
-import { createSnowMaterial, type ShadeUniforms } from './snowMaterial.ts';
+import { createSnowMaterial, shadeUniforms } from './snowMaterial.ts';
 import { finish, latticeHeight, NEAR, tileGeometry, type Ground, type Tile } from './TerrainMesh.ts';
 
 /** Sizes of the squares and of their cells, coarse to fine, metres. Each square splits into four of the next. */
@@ -21,8 +21,8 @@ interface Node { x: number; z: number; level: number; mesh: THREE.Mesh | null; w
 /** The snow of a whole resort: a few hundred square kilometres of detail would not fit, so it is built around the viewer. */
 export class OpenTerrain implements Ground {
   readonly group = new THREE.Group();
-  private readonly shade: ShadeUniforms = { uShade: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }, uShadeBox: { value: new THREE.Vector4(0, 0, 1, 1) }, uShadeFar: { value: 1e9 } };
-  private readonly material: THREE.MeshStandardMaterial;
+  private readonly shade = shadeUniforms();
+  private readonly material: THREE.Material;
   private readonly bumps: ReliefMap;
   private readonly patch: THREE.Mesh;
   private readonly roots: Node[] = [];
@@ -31,7 +31,7 @@ export class OpenTerrain implements Ground {
   private look = 0;
   private thin = false;
 
-  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGLRenderer) {
+  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGPURenderer) {
     const relief = reliefUniforms();
     this.material = createSnowMaterial(this.shade, snow, relief, false);
     this.bumps = new ReliefMap(mountain, relief, renderer);
@@ -76,7 +76,7 @@ export class OpenTerrain implements Ground {
 
   private static readonly away = (n: Node, x: number, z: number) => { const s = SIZE[n.level]; return Math.hypot(Math.max(0, n.x - x, x - n.x - s), Math.max(0, n.z - z, z - n.z - s)); };
 
-  focus(renderer: THREE.WebGLRenderer, x: number, z: number): void {
+  focus(renderer: THREE.WebGPURenderer, x: number, z: number): void {
     this.bumps.update(renderer, x, z);
     this.patch.visible = this.bumps.on;
     const moved = Math.hypot(x - this.from.x, z - this.from.y);

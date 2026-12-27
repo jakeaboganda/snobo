@@ -1,0 +1,7 @@
+# A 2.4 m edge marker in bands of red and yellow.
+_ring = cyl(0.021, 0.30, segs=12, z0=0)
+red = inst(_ring | mat("red", color=(0.85, 0.12, 0.08), roughness=0.55), at=[(0, 0, 0.60 * k) for k in range(4)], group="pole", name="red")
+yellow = inst(_ring | mat("yellow", color=(0.96, 0.78, 0.10), roughness=0.55), at=[(0, 0, 0.30 + 0.60 * k) for k in range(4)], group="pole", name="yellow")
+tip = sphere(0.026, segs=12, rings=8) | move(0, 0, 2.41) | mat("red", color=(0.85, 0.12, 0.08), roughness=0.55)
+stake = cone(0.021, 0.008, 0.5, segs=12) | rot(180, 0, 0) | align_z0(-0.5) | mat("dark", color=(0.10, 0.11, 0.12), roughness=0.6)
+smooth(40)

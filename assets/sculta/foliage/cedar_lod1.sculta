@@ -1,0 +1,13 @@
+# Honshu cedar, 12 m: a leaning, tapering trunk and 40 uneven boughs that hang lower and longer toward the ground. For the middle distance.
+include bough.lib
+
+K = 40
+def h(k) = 1.5 + 9.9 * (k / K) ** 0.86 + 0.28 * jig(k, 1)
+def reach(k) = max(0.45, (2.75 - 2.35 * (k / K) ** 1.05) * (1.0 + 0.34 * jig(k, 2)))
+def lean(z) = 0.30 * (max(0.0, z) / 12) ** 1.6
+trunk = sweep(circle2d(0.21, segs=6), [(lean(z), 0.10 * sin(z * 0.5), z) for z in [-0.6, 0.0, 2.0, 4.5, 7.0, 9.5, 11.6]], scales=[1.45, 1.15, 0.92, 0.70, 0.48, 0.26, 0.06], up=(0, 1, 0))
+  | mat("bark", color=(0.24, 0.17, 0.13), roughness=0.95)
+_b = bough(0.42, 0.34, 3, 2, 0.012) | mat("needles", color=(0.13, 0.22, 0.16), roughness=0.9, double_sided=true)
+boughs = inst(_b, at=[(lean(h(k)), 0, h(k)) for k in range(K)], rot=[(-14 + 34 * k / K + 12 * jig(k, 4), 0, turn(k)) for k in range(K)], scale=[(reach(k) * (1.05 + 0.2 * jig(k, 5)), reach(k), reach(k)) for k in range(K)], name="bough")
+top = inst(_b, at=[(lean(11.2), 0, 11.0) for k in range(4)], rot=[(56, 0, 90 * k + 20) for k in range(4)], scale=[(0.55, 0.85, 0.7) for k in range(4)], name="top")
+smooth(60)

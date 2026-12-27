@@ -22,7 +22,7 @@ export const OUTCOME_NAMES = ['absorbed', 'washout', 'fall'] as const;
 
 /** Input frame: twelve numbers and a set of flags. */
 export const CONTROL_SIZE = 13;
-export const OPTION_SIZE = 15;
+export const OPTION_SIZE = 23;
 
 /** The report `report` in abi.blood writes after every call. */
 export const STATE_KEYS = [
@@ -41,6 +41,8 @@ export const O = {
 /** More of the rider's state, added behind the rest. */
 export const EXTRA_KEYS = ['hop', 'compression', 'crud'] as const;
 export const OUT_EXTRA = 384;
+/** Seconds of snow time, to tell fresh tracks from old. */
+export const OUT_CLOCK = OUT_EXTRA + 3;
 export const OUT_SIZE = 392;
 
 /** One rider of the crowd. */

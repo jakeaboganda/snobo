@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 
 export interface Part { geometry: THREE.BufferGeometry; at?: THREE.Matrix4; /** For shapes without colours of their own. */ color?: THREE.ColorRepresentation }
 

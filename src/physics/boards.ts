@@ -8,7 +8,31 @@ export interface BoardParams {
   /** Relative stiffness, 1 = all-mountain carving board. */
   camberStiffness: number;
   stance: Stance;
+  /** How it is built. Left out, it behaves like the board the feel was tuned on. */
+  make?: BoardMake;
 }
+
+/** The build of a board, beyond its outline. The order of MAKE_KEYS is that of the options in sim-core/src/abi.blood. */
+export interface BoardMake {
+  /** Slowness from edge to edge: wide boards are slower. */
+  roll: number;
+  /** Edge angle at which the boots reach the snow, degrees. */
+  bootOut: number;
+  /** Share of the chatter let through; torsionally stiff boards let through less. */
+  damp: number;
+  /** Spring out of a turn, and hold of the edge's ends. Both come from the camber. */
+  pop: number;
+  hold: number;
+  /** How well the nose stays up in deep snow. */
+  float: number;
+  /** Balance from the width of the stance. */
+  poise: number;
+  /** 1 when the sidecut tightens toward the tail. */
+  progressive: number;
+}
+export const MAKE_KEYS = ['roll', 'bootOut', 'damp', 'pop', 'hold', 'float', 'poise', 'progressive'] as const satisfies readonly (keyof BoardMake)[];
+const NEUTRAL: BoardMake = { roll: 1, bootOut: 90, damp: 1, pop: 1, hold: 1, float: 0, poise: 1, progressive: 0 };
+export const makeOf = (b: BoardParams): BoardMake => b.make ?? NEUTRAL;
 
 export type BoardId = 'freestyle' | 'carve' | 'race';
 export interface BoardPreset extends Omit<BoardParams, 'stance'> { id: BoardId; name: string; length: string; note: string }

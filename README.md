@@ -18,7 +18,7 @@ Stand side-on to a webcam and your lean becomes the board's lean. Or ride with a
 
 ## Start riding
 
-You need [Node.js](https://nodejs.org) and a browser with WebGL.
+You need [Node.js](https://nodejs.org) and a current browser. Snobo looks best with WebGPU and falls back to WebGL 2.
 
 ```sh
 git clone https://github.com/jakeaboganda/snobo.git
@@ -74,29 +74,35 @@ Beginners snowplough, experts carve, and people fall and get back up. They have 
 
 VR uses WebXR and is designed for the Pico 4. So far it has been tested in an emulated headset only, so reports from real ones are welcome.
 
+### Build your own board
+
+Five boards are ready to ride. In the workshop you can make your own: length, width, sidecut, camber, flex, stance, binding angles and topsheet. The turning radius and lean it will need are drawn as you move the sliders, and the board rides the way you built it. A soft park board turns tightly and lets go early on ice. A stiff race board holds on, in wider arcs.
+
 ### And more
 
 - **Four kinds of snow:** fresh corduroy, afternoon chop, moguls and heavy crud
 - **Drills:** rhythm gates, garlands and a zero-skid challenge
-- **Three boards:** freestyle, all-mountain carve and alpine race
+- **Four skies:** bluebird, golden hour, a Myoko storm, and night skiing under floodlights
 - **A phone as the camera:** scan a QR code on the same Wi-Fi, with nothing to install
 - **Sound made on the spot:** edges, wind, lift towers, and riders coming up behind you
 
 ## Under the hood
 
-The simulation is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly. A tick with 250 other riders takes about 0.09 ms on the laptop it was built on, out of the 8.3 ms available. Three.js draws the mountain, MediaPipe tracks your body, and TypeScript holds it together.
+The simulation is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly. A tick with 250 other riders takes about 0.09 ms on the laptop it was built on, out of the 8.3 ms available. Three.js draws the mountain with WebGPU, MediaPipe tracks your body, and TypeScript holds it together.
 
 You don't need the Blood compiler to run or change the rest of the app. The [guide](docs/guide.md) covers controls, webcam, phone and VR setup, hosting, the physics and the code layout.
 
 ```sh
 npm test             # app and physics tests
 npm run bench:sim    # simulation speed
+npm run record:demo  # film the scripted tour, and check the film
 ```
 
 ## Credits
 
-- **Elevation:** Geospatial Information Authority of Japan / 国土地理院 (DEM5A, DEM5B, DEM10B), processed into local height grids.
+- **Elevation:** Geospatial Information Authority of Japan / 国土地理院 (DEM5A, DEM5B, DEM10B), processed into local height grids. Aerial photographs of the surroundings are the same agency's seamless photo tiles.
 - **Runs and lifts:** © OpenStreetMap contributors, ODbL, with the resort catalog from OpenSkiMap / OpenSkiData.
+- **Models:** lifts, buildings and riding gear are written as [Sculta](https://github.com/wrong-nebula/sculta) scripts in `assets/sculta`. Sculta is GPL-3.0 and is used only as a build tool; none of its code is in the app.
 - **Body tracking:** MediaPipe Pose Landmarker, Apache 2.0.
 
 ## License

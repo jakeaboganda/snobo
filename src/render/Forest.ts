@@ -1,7 +1,8 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, attribute, cameraPosition, cameraViewMatrix, distance, float, Fn, normalize, normalLocal, positionGeometry, select, sign, texture, transformNormalToView, uv, varying, vec2, vec3, vec4 } from '../rendering/tsl.ts';
 import type { DemTerrainField } from '../terrain/DemTerrainField.ts';
-import { atmospheric, shared } from './atmosphere.ts';
-import { CARD, laden, photograph, photoTarget, SHAPES, treeAtlas } from './trees.ts';
+import { shared, type Node } from './atmosphere.ts';
+import { CARD, fullerAlpha, laden, photograph, photoTarget, SHAPES, treeAtlas } from './trees.ts';
 
 export interface TreeSpot { x: number; y: number; z: number; turn: number; width: number; height: number; /** Index into SHAPES. */ kind: number; tone: number }
 
@@ -12,16 +13,17 @@ const POOL = 700;
 const VARIANTS = SHAPES.length;
 
 /** Trees of one square, ready to be copied into the picture mesh. */
-interface Stand { matrix: Float32Array; color: Float32Array; kind: Float32Array; bins: string[] }
+interface Stand { spot: Float32Array; size: Float32Array; tint: Float32Array; bins: string[] }
 
-/** Keep leaves from thinning out as they shrink: smaller mip levels average their gaps in. */
-const FULLER = (w: number, h: number) => `#include <map_fragment>
-  { vec2 texel = fwidth(vMapUv) * vec2(${w.toFixed(1)}, ${h.toFixed(1)}); diffuseColor.a = min(1.0, diffuseColor.a * (1.0 + 0.32 * max(0.0, log2(max(texel.x, texel.y))))); }`;
+/** What each picture carries: place and kind, width (negative when mirrored) and height, tint. */
+const FIELDS = [['aSpot', 4], ['aSize', 2], ['aTint', 3]] as const;
+/** This renderer keeps drawn pictures top row first. */
+const renderTargetUv = (at: Node): Node => vec2(at.x, at.y.oneMinus());
 
 /** Every tree on the hill: a detailed pool around the camera, and one mesh of pictures for all the others. */
 export class Forest {
   readonly group = new THREE.Group();
-  private readonly photo: THREE.InstancedMesh;
+  private readonly photo: THREE.Mesh<THREE.InstancedBufferGeometry>;
   private near = NEAR;
   private readonly bins = new Map<string, TreeSpot[]>();
   private readonly stands = new Map<string, Stand>();
@@ -36,32 +38,31 @@ export class Forest {
   private readonly photos = photoTarget(VARIANTS);
 
   /** `kinds` are the shapes that can occur, `capacity` the most trees there can be at once. */
-  constructor(kinds: ReadonlySet<number>, private readonly capacity: number, range: number, renderer: THREE.WebGLRenderer) {
+  constructor(kinds: ReadonlySet<number>, private readonly capacity: number, range: number, renderer: THREE.WebGPURenderer) {
     this.shapes = SHAPES.map((s, i) => (kinds.has(i) ? s.make() : null));
-    const near = atmospheric(new THREE.MeshLambertMaterial({ map: this.atlas, vertexColors: true, side: THREE.DoubleSide, alphaTest: 0.42, alphaToCoverage: true }), 'tree-5', (s) => {
-      laden(s);
-      s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', FULLER(1024, 1024))
-        // Boughs are lit as one soft crown, whichever side of a card faces the camera.
-        .replace('#include <normal_fragment_begin>', 'vec3 normal = normalize(vNormal); vec3 nonPerturbedNormal = normal;');
-    });
+    const near = new THREE.MeshLambertNodeMaterial({ side: THREE.DoubleSide, alphaTest: 0.42, alphaToCoverage: true });
+    near.colorNode = laden(this.atlas, true);
+    // Boughs are lit as one soft crown, whichever side of a card faces the camera.
+    near.normalNode = normalize(varying(transformNormalToView(normalLocal)));
     // Distant trees are pictures of the near ones, turned to face the camera and shaded as if round.
-    const far = atmospheric(new THREE.MeshLambertMaterial({ map: this.photos.texture, alphaTest: 0.42, alphaToCoverage: true }), 'tree-photo-2', (s) => {
-      s.vertexShader = s.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float aKind; vec3 cardAcross; vec3 cardFront;')
-        .replace('#include <uv_vertex>', `#include <uv_vertex>
-          vMapUv.x = (aKind + (instanceMatrix[0].x > 0.0 ? uv.x : 1.0 - uv.x)) / ${VARIANTS.toFixed(1)};
-          cardFront = normalize(vec3(cameraPosition.x - instanceMatrix[3].x, 0.0, cameraPosition.z - instanceMatrix[3].z) + vec3(1e-4));
-          cardAcross = vec3(cardFront.z, 0.0, -cardFront.x);`)
-        .replace('#include <defaultnormal_vertex>', `#include <defaultnormal_vertex>
-          transformedNormal = (viewMatrix * vec4(normalize(cardFront * 0.55 + cardAcross * sign(position.x) * 0.8 + vec3(0.0, 0.55, 0.0)), 0.0)).xyz;`)
-        .replace('#include <project_vertex>', `
-          vec3 cardAt = instanceMatrix[3].xyz + cardAcross * position.x * length(instanceMatrix[0].xyz) + vec3(0.0, position.y * instanceMatrix[1].y, 0.0);
-          float away = distance(instanceMatrix[3].xz, uTreeCenter.xz);
-          if (away < uTreeNear || away > ${range.toFixed(1)}) cardAt = instanceMatrix[3].xyz;
-          vec4 mvPosition = viewMatrix * vec4(cardAt, 1.0);
-          gl_Position = projectionMatrix * mvPosition;`);
-      s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', FULLER(256 * VARIANTS, 512));
-    });
+    const far = new THREE.MeshLambertNodeMaterial({ alphaTest: 0.42, alphaToCoverage: true });
+    const spot: Node = attribute('aSpot', 'vec4');
+    const size: Node = attribute('aSize', 'vec2');
+    const front: Node = normalize(vec3(cameraPosition.x.sub(spot.x), 0, cameraPosition.z.sub(spot.z)).add(1e-4));
+    const across: Node = vec3(front.z, 0, front.x.negate());
+    far.positionNode = Fn(() => {
+      const away = distance(spot.xz, shared.uTreeCenter.xz as Node).toVar();
+      const shown = select(away.lessThan(shared.uTreeNear).or(away.greaterThan(range)), float(0), float(1));
+      return (spot.xyz as Node).add(across.mul(positionGeometry.x).mul(abs(size.x)).add(vec3(0, positionGeometry.y.mul(size.y), 0)).mul(shown));
+    })();
+    const lit: Node = varying(normalize(front.mul(0.55).add(across.mul(sign(positionGeometry.x)).mul(0.8)).add(vec3(0, 0.55, 0))));
+    far.normalNode = cameraViewMatrix.transformDirection(lit);
+    far.colorNode = Fn(() => {
+      const mirrored = select(size.x.greaterThan(0), uv().x, uv().x.oneMinus());
+      const at: Node = varying(vec2(spot.w.add(mirrored).div(VARIANTS), uv().y));
+      const pic: Node = (texture(this.photos.texture, renderTargetUv(at)) as Node).toVar();
+      return vec4(pic.rgb.mul(varying(attribute('aTint', 'vec3'))), fullerAlpha(pic.a, at, 256 * VARIANTS, 512));
+    })();
     const card = new THREE.PlaneGeometry(CARD.width, CARD.height).translate(0, CARD.height / 2 + CARD.base, 0);
     const nearGeo = this.shapes.filter((g) => g !== null);
     this.disposables.push(near, far, card, this.atlas, this.photos, ...nearGeo);
@@ -76,25 +77,30 @@ export class Forest {
       this.pools.push(mesh);
       this.group.add(mesh);
     }
-    card.setAttribute('aKind', new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1));
-    this.photo = new THREE.InstancedMesh(card, far, capacity);
-    this.photo.setColorAt(0, this.c.set('#fff'));
-    this.photo.count = 0;
+    const strip = new THREE.InstancedBufferGeometry();
+    strip.setIndex(card.getIndex());
+    for (const [name, a] of Object.entries(card.attributes)) strip.setAttribute(name, a);
+    for (const [name, n] of FIELDS) strip.setAttribute(name, new THREE.InstancedBufferAttribute(new Float32Array(capacity * n), n));
+    strip.instanceCount = 0;
+    this.disposables.push(strip);
+    this.photo = new THREE.Mesh(strip, far);
+    this.photo.matrixAutoUpdate = false;
     this.photo.frustumCulled = false;
     this.group.add(this.photo);
   }
 
   /** Take the pictures of the trees; again if the GPU has lost them. */
-  capture(renderer: THREE.WebGLRenderer): void { photograph(renderer, this.shapes, this.atlas, this.photos); }
+  capture(renderer: THREE.WebGPURenderer): void { photograph(renderer, this.shapes, this.atlas, this.photos); }
 
   has(key: string): boolean { return this.stands.has(key); }
 
   /** Plant a square of trees. Nothing shows until `commit`. */
   plant(key: string, spots: readonly TreeSpot[]): void {
-    const st: Stand = { matrix: new Float32Array(spots.length * 16), color: new Float32Array(spots.length * 3), kind: Float32Array.from(spots, (t) => t.kind), bins: [] };
+    const st: Stand = { spot: new Float32Array(spots.length * 4), size: new Float32Array(spots.length * 2), tint: new Float32Array(spots.length * 3), bins: [] };
     spots.forEach((t, i) => {
-      this.place(t).toArray(st.matrix, i * 16);
-      this.shade(t).toArray(st.color, i * 3);
+      st.spot.set([t.x, t.y, t.z, t.kind], i * 4);
+      st.size.set([Math.cos(t.turn) > 0 ? t.width : -t.width, t.height], i * 2);
+      this.shade(t).toArray(st.tint, i * 3);
       const bin = `${Math.floor(t.x / BIN)},${Math.floor(t.z / BIN)}`;
       const list = this.bins.get(bin);
       if (list) list.push(t); else { this.bins.set(bin, [t]); st.bins.push(bin); }
@@ -110,18 +116,19 @@ export class Forest {
 
   /** Send every tree now standing to the graphics card. */
   commit(): void {
-    const { instanceMatrix: m, instanceColor: c, geometry } = this.photo;
-    const kind = geometry.getAttribute('aKind') as THREE.InstancedBufferAttribute;
+    const { geometry } = this.photo;
+    const [spot, size, tint] = FIELDS.map(([name]) => geometry.getAttribute(name) as THREE.InstancedBufferAttribute);
     let n = 0;
     for (const st of this.stands.values()) {
-      const count = Math.min(st.kind.length, this.capacity - n);
-      m.array.set(st.matrix.subarray(0, count * 16), n * 16);
-      c!.array.set(st.color.subarray(0, count * 3), n * 3);
-      kind.array.set(st.kind.subarray(0, count), n);
+      const count = Math.min(st.size.length / 2, this.capacity - n);
+      spot.array.set(st.spot.subarray(0, count * 4), n * 4);
+      size.array.set(st.size.subarray(0, count * 2), n * 2);
+      tint.array.set(st.tint.subarray(0, count * 3), n * 3);
       n += count;
     }
-    for (const [a, size] of [[m, 16], [c!, 3], [kind, 1]] as const) { a.clearUpdateRanges(); a.addUpdateRange(0, n * size); a.needsUpdate = true; }
-    this.photo.count = n;
+    for (const a of [spot, size, tint]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+    geometry.instanceCount = n;
+    this.photo.visible = n > 0;
     this.center.set(Infinity, 0, 0);
   }
 
@@ -168,7 +175,7 @@ export class Forest {
   }
 
   dispose(): void {
-    for (const m of [...this.pools, this.photo]) m?.dispose();
+    for (const m of this.pools) m?.dispose();
     for (const d of this.disposables) d.dispose();
   }
 }
@@ -214,12 +221,13 @@ export function stamper(data: Uint8Array, nx: number, nz: number, x0: number, z0
   };
 }
 
-export function shadeTexture(data: Uint8Array, nx: number, nz: number): THREE.DataTexture {
+/** A map that is patched as the viewer moves goes without mip levels, which only a full upload would renew. */
+export function shadeTexture(data: Uint8Array, nx: number, nz: number, mips = true): THREE.DataTexture {
   const texture = new THREE.DataTexture(data, nx, nz, THREE.RedFormat);
   texture.unpackAlignment = 1;
   texture.magFilter = THREE.LinearFilter;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.generateMipmaps = true;
+  texture.minFilter = mips ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  texture.generateMipmaps = mips;
   texture.anisotropy = 4;
   texture.needsUpdate = true;
   return texture;

@@ -1,4 +1,8 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, clamp, cos, float, Fn, fract, If, max, mix, positionGeometry, select, sin, smoothstep, texture, uniform, vec2, vec3, normalize } from '../rendering/tsl.ts';
+import { patchTexture } from '../rendering/patchTexture.ts';
+import { vnoise, type Node } from './atmosphere.ts';
+import { smoothFloats } from './snowGrid.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import { CONDITIONS, GROOMED, noRelief } from '../terrain/micro.ts';
@@ -14,27 +18,23 @@ const LATTICE = CELL * TILE;
 export const PATCH_HALF = 48;
 const INNER_HALF = 20;
 
-export interface ReliefUniforms {
-  /** Bump height, loose piles, ice, and height of the smooth ground. */
-  uRelief: { value: THREE.Texture };
-  /** Per lattice point: distance across the run, its direction (x, z), distance past the edge. */
-  uReliefRun: { value: THREE.Texture };
-  /** Slope of the ground (x, z), the run's own kind of snow, distance down the run. */
-  uReliefSlope: { value: THREE.Texture };
-  /** Centre and half width of the finely meshed square; half width 0 when it is not in use. */
-  uPatch: { value: THREE.Vector4 };
-  uReliefOrigin: { value: THREE.Vector2 };
-  /** Condition of the slope: see micro.ts. */
-  uSlope: { value: number };
-}
-
 const blank = () => new THREE.DataTexture(new Float32Array(4), 1, 1, THREE.RGBAFormat, THREE.FloatType);
-export const reliefUniforms = (): ReliefUniforms => ({
-  uRelief: { value: blank() }, uReliefRun: { value: blank() }, uReliefSlope: { value: blank() },
-  uPatch: { value: new THREE.Vector4() }, uReliefOrigin: { value: new THREE.Vector2() }, uSlope: { value: 0 },
+export const reliefUniforms = () => ({
+  /** Bump height, loose piles, ice, and height of the smooth ground. */
+  uRelief: texture(blank()),
+  /** Per lattice point: distance across the run, its direction (x, z), distance past the edge. */
+  uReliefRun: texture(blank()),
+  /** Slope of the ground (x, z), the run's own kind of snow, distance down the run. */
+  uReliefSlope: texture(blank()),
+  /** Centre and half width of the finely meshed square; half width 0 when it is not in use. */
+  uPatch: uniform(new THREE.Vector4()),
+  uReliefOrigin: uniform(new THREE.Vector2()),
+  /** Condition of the slope: see micro.ts. */
+  uSlope: uniform(0),
 });
+export type ReliefUniforms = ReturnType<typeof reliefUniforms>;
 
-interface Layer { data: Float32Array; shown: THREE.DataTexture; source: THREE.DataTexture; n: number }
+interface Layer { data: Float32Array; shown: THREE.DataTexture; n: number }
 
 /**
  * The bumps around the rider as a picture, worked out by the very function the solver rides on. A wrapping
@@ -48,18 +48,15 @@ export class ReliefMap {
   private readonly s: SurfaceSample = { h: 0, hx: 0, hz: 0 };
   private readonly q: PisteQuery = { s: 0, d: 0, tx: 0, tz: 1 };
   private readonly r = noRelief();
-  private readonly region = new THREE.Box2();
-  private readonly to = new THREE.Vector2();
 
-  constructor(private readonly mountain: Mountain, readonly uniforms: ReliefUniforms, renderer: THREE.WebGLRenderer) {
-    const smooth = renderer.extensions.has('OES_texture_float_linear');
+  constructor(private readonly mountain: Mountain, readonly uniforms: ReliefUniforms, renderer: THREE.WebGPURenderer) {
+    const smooth = smoothFloats(renderer);
     const layer = (n: number): Layer => {
       const data = new Float32Array(n * n * 4);
-      const make = () => new THREE.DataTexture(data, n, n, THREE.RGBAFormat, THREE.FloatType);
-      const shown = make();
+      const shown = new THREE.DataTexture(data, n, n, THREE.RGBAFormat, THREE.FloatType);
       shown.wrapS = shown.wrapT = THREE.RepeatWrapping;
       shown.magFilter = shown.minFilter = smooth ? THREE.LinearFilter : THREE.NearestFilter;
-      return { data, shown, source: make(), n };
+      return { data, shown, n };
     };
     this.fine = layer(N);
     this.run = layer(TILES);
@@ -76,7 +73,7 @@ export class ReliefMap {
   reset(): void { this.at.ready = false; }
 
   /** Keep the window around a point, looking ahead of the camera. */
-  update(renderer: THREE.WebGLRenderer, x: number, z: number): void {
+  update(renderer: THREE.WebGPURenderer, x: number, z: number): void {
     const { uniforms: u, mountain: { field, condition } } = this;
     u.uSlope.value = CONDITIONS.findIndex((c) => c.id === condition);
     if (!this.on) { u.uPatch.value.set(0, 0, 0, 0); return; }
@@ -103,16 +100,14 @@ export class ReliefMap {
     }
   }
 
-  private strip(renderer: THREE.WebGLRenderer, ti: number, tj: number, w: number, h: number): void {
+  private strip(renderer: THREE.WebGPURenderer, ti: number, tj: number, w: number, h: number): void {
     this.fill(ti, tj, w, h);
     // A strip runs the whole way round the window in one direction, so its texels are one rectangle.
     const x0 = w === 1 ? ((ti % TILES) + TILES) % TILES : 0;
     const y0 = h === 1 ? ((tj % TILES) + TILES) % TILES : 0;
     for (const l of [this.fine, this.run, this.slope]) {
       const k = l.n / TILES;
-      this.region.min.set(x0 * k, y0 * k);
-      this.region.max.set((x0 + w) * k, (y0 + h) * k);
-      renderer.copyTextureToTexture(l.source, l.shown, this.region, this.to.set(x0 * k, y0 * k));
+      patchTexture(renderer, l.shown, x0 * k, y0 * k, w * k, h * k);
     }
   }
 
@@ -195,7 +190,7 @@ export class ReliefMap {
     return y * (1 - t * t * (3 - 2 * t));
   }
 
-  dispose(): void { for (const l of [this.fine, this.run, this.slope]) { l.shown.dispose(); l.source.dispose(); } }
+  dispose(): void { for (const l of [this.fine, this.run, this.slope]) l.shown.dispose(); }
 }
 
 /**
@@ -241,68 +236,92 @@ export function patchGeometry(): THREE.BufferGeometry {
 }
 
 /** For any stage that wants to know where the patch is, or what is under it. */
-export const RELIEF_GLSL = `
-  uniform sampler2D uRelief, uReliefRun, uReliefSlope; uniform vec4 uPatch; uniform vec2 uReliefOrigin;
-  float patchFade(vec2 p){ vec2 a = abs(p - uPatch.xy); return 1.0 - smoothstep(uPatch.z - 8.0, uPatch.z - 1.0, max(a.x, a.y)); }
-  vec4 reliefTexel(vec2 p){ return texture2D(uRelief, (p - uReliefOrigin) * ${(1 / (N * CELL)).toFixed(8)} + ${(0.5 / N).toFixed(8)}); }
-  vec4 latticeTexel(sampler2D t, vec2 p){ return texture2D(t, (p - uReliefOrigin) * ${(1 / (TILES * LATTICE)).toFixed(8)} + ${(0.5 / TILES).toFixed(8)}); }`;
+export function reliefLookup(u: ReliefUniforms) {
+  const n = u as Record<keyof ReliefUniforms, Node>;
+  return {
+    patchFade: (p: Node): Node => { const a: Node = abs(p.sub(n.uPatch.xy)).toVar(); return smoothstep(n.uPatch.z.sub(8), n.uPatch.z.sub(1), max(a.x, a.y)).oneMinus(); },
+    reliefTexel: (p: Node): Node => n.uRelief.sample(p.sub(n.uReliefOrigin).div(N * CELL).add(0.5 / N)).level(0),
+    latticeTexel: (t: Node, p: Node): Node => t.sample(p.sub(n.uReliefOrigin).div(TILES * LATTICE).add(0.5 / TILES)).level(0),
+    /** One cell of the map, unfiltered, wrapped. */
+    cell: (at: Node): Node => n.uRelief.load(at.bitAnd(N - 1)),
+    perMetre: 1 / CELL,
+  };
+}
 
-/** Vertex stage of the patch. Gives `patchAt`, `patchNormal`, `patchRun` and `patchSnow`. */
-export const PATCH_VERTEX = `
-  vec2 patchXZ = position.xz + uPatch.xy;
-  vec4 patchCell = reliefTexel(patchXZ);
-  if (position.y > 0.5) { vec2 side = position.y < 1.5 ? vec2(${CELL}, 0.0) : vec2(0.0, ${CELL}); patchCell = 0.5 * (reliefTexel(patchXZ - side) + reliefTexel(patchXZ + side)); }
-  vec3 patchAt = vec3(patchXZ.x, patchCell.w + patchCell.x * patchFade(patchXZ) - (position.y < -0.5 ? 1.2 : 0.0), patchXZ.y);
-  vec4 patchSlope = latticeTexel(uReliefSlope, patchXZ);
-  vec3 patchNormal = normalize(vec3(-patchSlope.x, 1.0, -patchSlope.y));
-  vec4 patchLine = latticeTexel(uReliefRun, patchXZ);
-  vec3 patchRun = vec3(patchLine.x, -patchLine.z, patchLine.y);
-  vec2 patchSnow = vec2(clamp((1.5 - patchLine.w) / 3.0, 0.0, 1.0), clamp(patchLine.w / 6.0, 0.0, 1.0));`;
+/** Vertex stage of the patch: where each vertex is, and what the terrain it replaces would have passed on. */
+export function patchVertex(u: ReliefUniforms) {
+  const { patchFade, reliefTexel, latticeTexel } = reliefLookup(u);
+  const n = u as Record<keyof ReliefUniforms, Node>;
+  const note: Node = positionGeometry.y;
+  const xz: Node = (positionGeometry.xz as Node).add(n.uPatch.xy);
+  const slope = latticeTexel(n.uReliefSlope, xz);
+  const line = latticeTexel(n.uReliefRun, xz);
+  return {
+    at: Fn(() => {
+      const p = xz.toVar();
+      const c = reliefTexel(p).toVar();
+      If(note.greaterThan(0.5), () => {
+        const side = select(note.lessThan(1.5), vec2(CELL, 0), vec2(0, CELL)).toVar();
+        c.assign(reliefTexel(p.sub(side)).add(reliefTexel(p.add(side))).mul(0.5));
+      });
+      return vec3(p.x, c.w.add(c.x.mul(patchFade(p))).sub(select(note.lessThan(-0.5), float(1.2), float(0))), p.y);
+    })() as Node,
+    normal: normalize(vec3(slope.x.negate(), 1, slope.y.negate())) as Node,
+    run: vec3(line.x, line.z.negate(), line.y) as Node,
+    snow: vec2(clamp(float(1.5).sub(line.w).div(3), 0, 1), clamp(line.w.div(6), 0, 1)) as Node,
+    kind: slope.z as Node,
+    down: slope.w as Node,
+  };
+}
 
 /** `iceStreak` of micro.ts. */
-const ICE_GLSL = `
-  float iceStreak(float s, float d, float width, float pitch, float wear){
-    float u = (d + 6.0 * (vnoise(vec2(s * 0.019 + 7.0, d * 0.07 + 3.0)) - 0.5)) * 0.21;
-    float v = (s + 14.0 * (vnoise(vec2(s * 0.033 + 51.0, d * 0.09 + 17.0)) - 0.5)) * 0.05;
-    float n = vnoise(vec2(u, v)) * 0.55 + vnoise(vec2(u * 2.3 + 40.0, v * 2.3)) * 0.3 + vnoise(vec2(u * 3.9, v * 3.9 + 9.0)) * 0.15;
-    float brake = smoothstep(0.2, 0.7, (d / width) * sin(s * 0.136591 - 0.5));
-    return smoothstep(0.52, 0.82, n + wear + 0.13 * smoothstep(15.0, 24.0, pitch) + 0.07 * brake);
-  }`;
+const iceStreak: Node = Fn(([s, d, width, pitch, wear]: Node[]) => {
+  const u = d.add(vnoise(vec2(s.mul(0.019).add(7), d.mul(0.07).add(3))).sub(0.5).mul(6)).mul(0.21).toVar();
+  const v = s.add(vnoise(vec2(s.mul(0.033).add(51), d.mul(0.09).add(17))).sub(0.5).mul(14)).mul(0.05).toVar();
+  const n = vnoise(vec2(u, v)).mul(0.55).add(vnoise(vec2(u.mul(2.3).add(40), v.mul(2.3))).mul(0.3)).add(vnoise(vec2(u.mul(3.9), v.mul(3.9).add(9))).mul(0.15));
+  const brake = smoothstep(0.2, 0.7, d.div(width).mul(sin(s.mul(0.136591).sub(0.5))));
+  return smoothstep(0.52, 0.82, n.add(wear).add(smoothstep(15, 24, pitch).mul(0.13)).add(brake.mul(0.07)));
+}).setLayout({ name: 'iceStreak', type: 'float', inputs: ['s', 'd', 'width', 'pitch', 'wear'].map((name) => ({ name, type: 'float' })) });
 
-/** micro.ts for the far distance, where the map does not reach. (height, piles, ice); `m` is run position, half width, pitch, keep. */
-export const FAR_RELIEF_GLSL = `${ICE_GLSL}
-  // Only a fresh slope: elsewhere the ice comes with the bumps.
-  float freshIce(float d, vec4 m){ return m.w > 0.0 ? m.w * (1.0 - smoothstep(m.y + 2.0, m.y + 9.0, abs(d))) * iceStreak(m.x, d, m.y, m.z, ${GROOMED.toFixed(3)}) : 0.0; }
-  vec3 farRelief(vec2 p, float d, vec4 m){
-    float on = m.w * (1.0 - smoothstep(m.y + 2.0, m.y + 9.0, abs(d)));
-    if (slopeNow < 0.5 || on <= 0.0) return vec3(0.0);
-    bool isChop = slopeNow < 1.5, isMogul = slopeNow > 1.5 && slopeNow < 2.5, isStorm = slopeNow > 2.5;
-    float chop = isChop ? 1.0 : isMogul ? 0.35 : 0.5;
-    float steep = smoothstep(5.0, 13.0, m.z);
-    float broad = vnoise(p * 0.37 + vec2(17.0, 5.0));
-    float band = 1.0 - smoothstep(0.15 * m.y, 0.7 * m.y, abs(d - 0.5 * m.y * sin(m.x * 0.136591)));
-    float ice = (isChop ? 1.0 : isMogul ? 0.8 : 0.35) * iceStreak(m.x, d, m.y, m.z, 0.0);
-    float pile = smoothstep(0.42, 0.8, vnoise(p * 0.85) * 0.6 + broad * 0.4);
-    float busy = (0.4 + 0.6 * band) * (0.3 + 0.7 * steep);
-    float h = chop * (busy * (0.12 + 0.23 * broad) * pile + 0.02 * vnoise(p * 2.1 + vec2(9.0, 0.0)));
-    float crud = chop * busy * pile;
-    if (isStorm) {
-      float deep = 0.35 + 0.65 * steep;
-      float crest = vnoise(p * 0.5 + vec2(3.0, 60.0));
-      float pocket = vnoise(p * 0.3 + vec2(0.0, 90.0));
-      h += deep * 0.42 * smoothstep(0.3, 0.8, crest);
-      crud = max(crud, deep * (0.3 + 0.6 * pocket));
-      ice = max(ice, 0.6 * smoothstep(0.72, 0.88, crest) * (1.0 - pocket));
-    }
-    h *= 1.0 - 0.85 * ice; crud *= 1.0 - ice;
-    if (isMogul) {
-      float where = steep * max(smoothstep(0.3, 0.6, abs(d) / m.y), smoothstep(18.0, 24.0, m.z));
-      vec2 w = p + 2.2 * (vec2(vnoise(p * 0.17 + vec2(0.0, 11.0)), vnoise(p * 0.17 + vec2(23.0, 0.0))) - 0.5);
-      vec2 a = mod(w, 3.8) * 1.653470;
-      float bump = 0.5 + 0.5 * cos(a.x) * cos(a.y);
-      h += where * (0.4 + 0.25 * vnoise(p * 0.11 + vec2(0.0, 31.0))) * bump * bump * (3.0 - 2.0 * bump);
-      ice = max(ice, 0.75 * where * (1.0 - smoothstep(0.1, 0.4, bump)));
-      crud = max(crud * (1.0 - where), 0.5 * where * smoothstep(0.5, 0.9, bump));
-    }
-    return vec3(h, crud, ice) * on;
-  }`;
+const onRun = (d: Node, m: Node): Node => m.w.mul(smoothstep(m.y.add(2), m.y.add(9), abs(d)).oneMinus());
+
+/** Only a fresh slope: elsewhere the ice comes with the bumps. `m` is run position, half width, pitch, keep. */
+export const freshIce = (d: Node, m: Node): Node => onRun(d, m).mul(iceStreak(m.x, d, m.y, m.z, GROOMED));
+
+/** micro.ts for the far distance, where the map does not reach: (height, piles, ice). `slope` is the condition there. */
+export const farRelief: Node = Fn(([p, d, m, slope]: Node[]) => {
+  const on = onRun(d, m).toVar();
+  const isChop = slope.lessThan(1.5);
+  const isStorm = slope.greaterThan(2.5);
+  const isMogul = isChop.not().and(isStorm.not());
+  const pick = (a: number, b: number, c: number): Node => select(isChop, float(a), select(isMogul, float(b), float(c)));
+  const chop = pick(1, 0.35, 0.5).toVar();
+  const steep = smoothstep(5, 13, m.z).toVar();
+  const broad = vnoise(p.mul(0.37).add(vec2(17, 5))).toVar();
+  const band = smoothstep(m.y.mul(0.15), m.y.mul(0.7), abs(d.sub(m.y.mul(0.5).mul(sin(m.x.mul(0.136591)))))).oneMinus();
+  const ice = pick(1, 0.8, 0.35).mul(iceStreak(m.x, d, m.y, m.z, 0)).toVar();
+  const pile = smoothstep(0.42, 0.8, vnoise(p.mul(0.85)).mul(0.6).add(broad.mul(0.4))).toVar();
+  const busy = band.mul(0.6).add(0.4).mul(steep.mul(0.7).add(0.3)).toVar();
+  const h = chop.mul(busy.mul(broad.mul(0.23).add(0.12)).mul(pile).add(vnoise(p.mul(2.1).add(vec2(9, 0))).mul(0.02))).toVar();
+  const crud = chop.mul(busy).mul(pile).toVar();
+  If(isStorm, () => {
+    const deep = steep.mul(0.65).add(0.35);
+    const crest = vnoise(p.mul(0.5).add(vec2(3, 60))).toVar();
+    const pocket = vnoise(p.mul(0.3).add(vec2(0, 90))).toVar();
+    h.addAssign(deep.mul(0.42).mul(smoothstep(0.3, 0.8, crest)));
+    crud.assign(max(crud, deep.mul(pocket.mul(0.6).add(0.3))));
+    ice.assign(max(ice, smoothstep(0.72, 0.88, crest).mul(pocket.oneMinus()).mul(0.6)));
+  });
+  h.mulAssign(ice.mul(0.85).oneMinus());
+  crud.mulAssign(ice.oneMinus());
+  If(isMogul, () => {
+    const where = steep.mul(max(smoothstep(0.3, 0.6, abs(d).div(m.y)), smoothstep(18, 24, m.z))).toVar();
+    const w = p.add(vec2(vnoise(p.mul(0.17).add(vec2(0, 11))), vnoise(p.mul(0.17).add(vec2(23, 0)))).sub(0.5).mul(2.2));
+    const a: Node = fract(w.div(3.8)).mul(3.8 * 1.653470).toVar();
+    const bump = cos(a.x).mul(cos(a.y)).mul(0.5).add(0.5).toVar();
+    h.addAssign(where.mul(vnoise(p.mul(0.11).add(vec2(0, 31))).mul(0.25).add(0.4)).mul(bump).mul(bump).mul(float(3).sub(bump.mul(2))));
+    ice.assign(max(ice, where.mul(0.75).mul(smoothstep(0.1, 0.4, bump).oneMinus())));
+    crud.assign(max(crud.mul(where.oneMinus()), where.mul(0.5).mul(smoothstep(0.5, 0.9, bump))));
+  });
+  return mix(vec3(0), vec3(h, crud, ice).mul(on), select(slope.lessThan(0.5), float(0), float(1)));
+}).setLayout({ name: 'farRelief', type: 'vec3', inputs: [{ name: 'p', type: 'vec2' }, { name: 'd', type: 'float' }, { name: 'm', type: 'vec4' }, { name: 'slope', type: 'float' }] });

@@ -1,63 +1,69 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { distance, Fn, smoothstep, texture, uniform, vec2 } from '../rendering/tsl.ts';
+import { patchTexture } from '../rendering/patchTexture.ts';
+import type { Node } from './atmosphere.ts';
 import { SNOW_CELL, SNOW_CELLS, SNOW_SPAN, type SnowSource } from '../snow/SnowField.ts';
 
 /** Distance from the rider over which the live snow grid hands over to the long-lived track ribbon, metres. */
 export const GRID_FADE = [18.5, 22.5] as const;
 
-export interface SnowGridUniforms {
-  uSnow: { value: THREE.Texture };
+export const snowGridUniforms = (t: THREE.Texture) => ({
+  uSnow: texture(t),
   /** Rider position (x, z). */
-  uSnowCenter: { value: THREE.Vector2 };
+  uSnowCenter: uniform(new THREE.Vector2()),
+  /** Snow time now, seconds, against which a track's own time tells its age. */
+  uSnowNow: uniform(0),
   /** How icy the hard patches of this run get. */
-  uIce: { value: number };
-}
+  uIce: uniform(0),
+});
+export type SnowGridUniforms = ReturnType<typeof snowGridUniforms>;
 
 /** The physics snow grid on the GPU. The texture wraps the very buffer the solver writes; only changed rectangles are sent. */
 export class SnowGrid {
   readonly uniforms: SnowGridUniforms;
   private readonly texture: THREE.DataTexture;
-  private readonly source: THREE.DataTexture;
-  private readonly region = new THREE.Box2();
-  private readonly at = new THREE.Vector2();
   private sent = false;
 
-  constructor(private readonly field: SnowSource, renderer: THREE.WebGLRenderer) {
-    const make = () => new THREE.DataTexture(field.data, SNOW_CELLS, SNOW_CELLS, THREE.RGBAFormat, THREE.FloatType);
-    this.texture = make();
-    this.source = make();
+  constructor(private readonly field: SnowSource, renderer: THREE.WebGPURenderer) {
+    this.texture = new THREE.DataTexture(field.data, SNOW_CELLS, SNOW_CELLS, THREE.RGBAFormat, THREE.FloatType);
     this.texture.wrapS = this.texture.wrapT = THREE.RepeatWrapping;
-    // Smooth float lookups are optional in WebGL2; without them the track is a little blockier.
-    const filter = renderer.extensions.has('OES_texture_float_linear') ? THREE.LinearFilter : THREE.NearestFilter;
-    this.texture.magFilter = this.texture.minFilter = filter;
+    // Smooth float lookups are optional; without them the track is a little blockier.
+    this.texture.magFilter = this.texture.minFilter = smoothFloats(renderer) ? THREE.LinearFilter : THREE.NearestFilter;
     this.texture.needsUpdate = true;
-    this.uniforms = { uSnow: { value: this.texture }, uSnowCenter: { value: new THREE.Vector2() }, uIce: { value: 0 } };
+    this.uniforms = snowGridUniforms(this.texture);
   }
 
-  /** Send what changed since the last frame. After a GPU reset three.js uploads the whole live buffer again. */
-  sync(renderer: THREE.WebGLRenderer, x: number, z: number): void {
+  /** Send what changed since the last frame. */
+  sync(renderer: THREE.WebGPURenderer, x: number, z: number): void {
     this.uniforms.uSnowCenter.value.set(x, z);
+    this.uniforms.uSnowNow.value = this.field.clock;
     const dirty = this.field.takeDirty();
     // The buffer moves when the engine is switched or its memory grows.
-    if (this.source.image.data !== this.field.data) this.texture.image.data = this.source.image.data = this.field.data;
+    if (this.texture.image.data !== this.field.data) this.texture.image.data = this.field.data as never;
     if (!this.sent) {
       this.sent = true;
       renderer.initTexture(this.texture);
       return;
     }
-    for (const r of dirty) {
-      this.region.min.set(r.x0, r.z0);
-      this.region.max.set(r.x1, r.z1);
-      renderer.copyTextureToTexture(this.source, this.texture, this.region, this.at.set(r.x0, r.z0));
-    }
+    for (const r of dirty) patchTexture(renderer, this.texture, r.x0, r.z0, r.x1 - r.x0, r.z1 - r.z0);
   }
 }
 
-export const SNOW_GRID_GLSL = `
-  uniform sampler2D uSnow; uniform vec2 uSnowCenter; uniform float uIce;
-  // loose, compaction, trench, scrape
-  // Four offset lookups round off the cell pattern, so a diagonal groove has a clean edge.
-  vec4 snowAt(vec2 p){ vec2 q = p * ${(1 / SNOW_SPAN).toFixed(8)}; const float o = ${(0.5 / SNOW_CELLS).toFixed(8)};
-    return 0.25 * (texture2D(uSnow, q + vec2(o, o)) + texture2D(uSnow, q + vec2(-o, o)) + texture2D(uSnow, q + vec2(o, -o)) + texture2D(uSnow, q - vec2(o, o))); }
-  float gridFade(vec2 p){ return 1.0 - smoothstep(${GRID_FADE[0].toFixed(1)}, ${GRID_FADE[1].toFixed(1)}, distance(p, uSnowCenter)); }
-  float relief(vec2 p){ vec4 s = texture2D(uSnow, p * ${(1 / SNOW_SPAN).toFixed(8)}); return s.x - s.z; }
-  const float CELL = ${SNOW_CELL.toFixed(3)};`;
+export const smoothFloats = (renderer: THREE.WebGPURenderer): boolean => renderer.hasFeature('float32-filterable');
+
+/** Lookups into the grid: trench depth, lip height, wear, time cut. No mip levels, so they may sit inside branches. */
+export function snowLookup(g: SnowGridUniforms) {
+  const at = (q: Node): Node => (g.uSnow as Node).sample(q).level(0);
+  const o = 0.5 / SNOW_CELLS;
+  return {
+    /** Four offset lookups round off the cell pattern, so a diagonal groove has a clean edge. */
+    snowAt: Fn(([p]: Node[]) => {
+      const q = p.div(SNOW_SPAN).toVar();
+      return at(q.add(vec2(o, o))).add(at(q.add(vec2(-o, o)))).add(at(q.add(vec2(o, -o)))).add(at(q.sub(vec2(o, o)))).mul(0.25);
+    }) as unknown as (p: Node) => Node,
+    gridFade: (p: Node): Node => smoothstep(GRID_FADE[0], GRID_FADE[1], distance(p, g.uSnowCenter as Node)).oneMinus(),
+    /** Height of the ridden snow against the untouched surface, metres. */
+    relief: (p: Node): Node => { const s = at(p.div(SNOW_SPAN)).toVar(); return s.y.sub(s.x); },
+    CELL: SNOW_CELL,
+  };
+}

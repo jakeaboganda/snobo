@@ -1,4 +1,6 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, attribute, distance, float, floor, Fn, fract, mix, positionWorld, sin, smoothstep, varying, vec3, vec4 } from '../rendering/tsl.ts';
+import { shared, sheer, type Node } from './atmosphere.ts';
 import { GRID_FADE, type SnowGridUniforms } from './snowGrid.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 
@@ -19,44 +21,32 @@ export class SnowTrack {
   private last: { lx: number; ly: number; lz: number; rx: number; ry: number; rz: number; x: number; z: number; skid: number; strength: number } | null = null;
   private readonly geometry = new THREE.BufferGeometry();
 
-  constructor(private readonly heightAt: (x: number, z: number) => number, fog: THREE.FogExp2, grid: SnowGridUniforms) {
+  constructor(private readonly heightAt: (x: number, z: number) => number, grid: SnowGridUniforms) {
     this.geometry.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
     this.geometry.setAttribute('aData', new THREE.BufferAttribute(this.data, 3).setUsage(THREE.DynamicDrawUsage));
     const index = new Uint32Array(SEGMENTS * 6);
     for (let i = 0; i < SEGMENTS; i++) index.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 2, i * 4 + 1, i * 4 + 3], i * 6);
     this.geometry.setIndex(new THREE.BufferAttribute(index, 1));
     this.geometry.setDrawRange(0, 0);
-    this.mesh = new THREE.Mesh(this.geometry, new THREE.ShaderMaterial({
-      transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
-      uniforms: { uFog: { value: fog.color }, uDensity: { value: fog.density }, uSnowCenter: grid.uSnowCenter },
-      vertexShader: `attribute vec3 aData; varying vec3 vData; varying float vDepth; varying vec2 vPos;
-        void main(){ vData = aData; vPos = position.xz; vec4 mv = modelViewMatrix * vec4(position, 1.0); vDepth = -mv.z; gl_Position = projectionMatrix * mv; }`,
-      fragmentShader: `uniform vec3 uFog; uniform float uDensity; uniform vec2 uSnowCenter; varying vec2 vPos; varying vec3 vData; varying float vDepth;
-        float hash(float n){ return fract(sin(n * 91.7) * 43758.5); }
-        void main(){
-          float far = smoothstep(${GRID_FADE[0].toFixed(1)}, ${GRID_FADE[1].toFixed(1)}, distance(vPos, uSnowCenter));
-          if (far <= 0.0) discard;
-          float a = abs(vData.x);
-          float skid = vData.y;
-          // Pencil: a deep blue groove with a bright lip. Skid: pale scraped field with grey streaks and dark berms.
-          float groove = 1.0 - smoothstep(0.35, 0.75, a);
-          vec3 pencil = mix(vec3(0.93, 0.97, 1.0), vec3(0.17, 0.28, 0.46), groove);
-          float pencilA = mix(0.55 * (1.0 - smoothstep(0.75, 1.0, a)), 0.95, groove);
-          float streak = hash(floor(vData.x * 14.0));
-          float berm = smoothstep(0.80, 0.90, a) * (1.0 - smoothstep(0.94, 1.0, a));
-          vec3 smear = mix(vec3(0.60, 0.67, 0.75), vec3(0.80, 0.85, 0.90), streak);
-          smear = mix(smear, vec3(0.44, 0.53, 0.66), berm);
-          float smearA = mix(0.72, 0.95, berm) * (1.0 - smoothstep(0.96, 1.0, a));
-          vec3 c = mix(pencil, smear, skid);
-          float alpha = mix(pencilA, smearA, skid) * vData.z * far;
-          float f = 1.0 - exp(-uDensity * uDensity * vDepth * vDepth);
-          gl_FragColor = vec4(mix(c, uFog, f), alpha);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
-    }));
+    const mat = new THREE.MeshBasicNodeMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
+    const d: Node = varying(attribute('aData', 'vec3'));
+    mat.colorNode = Fn(() => {
+      const far = smoothstep(GRID_FADE[0], GRID_FADE[1], distance(positionWorld.xz as Node, grid.uSnowCenter as Node));
+      const a = abs(d.x).toVar();
+      // Pencil: a deep blue groove with a bright lip. Skid: pale scraped field with grey streaks and dark berms.
+      const groove = smoothstep(0.35, 0.75, a).oneMinus().toVar();
+      const pencil = mix(vec3(0.93, 0.97, 1), vec3(0.17, 0.28, 0.46), groove);
+      const pencilA = mix(smoothstep(0.75, 1, a).oneMinus().mul(0.55), float(0.95), groove);
+      const streak = fract((sin(floor(d.x.mul(14)).mul(91.7)) as Node).mul(43758.5));
+      const berm = smoothstep(0.80, 0.90, a).mul(smoothstep(0.94, 1, a).oneMinus()).toVar();
+      const smear = mix(mix(vec3(0.60, 0.67, 0.75), vec3(0.80, 0.85, 0.90), streak), vec3(0.44, 0.53, 0.66), berm);
+      const smearA = mix(float(0.72), float(0.95), berm).mul(smoothstep(0.96, 1, a).oneMinus());
+      return vec4(mix(pencil, smear, d.y).mul(shared.uDay.mul(0.9).add(0.1)), mix(pencilA, smearA, d.y).mul(d.z).mul(far));
+    })();
+    this.mesh = new THREE.Mesh(this.geometry, sheer(mat));
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 2;
+    this.mesh.visible = false;
   }
 
   /** `toeSide` is +1 when the toe edge is on the right (regular), -1 for goofy. */
@@ -91,6 +81,7 @@ export class SnowTrack {
       this.head = (i + 1) % SEGMENTS;
       this.used = Math.min(SEGMENTS, this.used + 1);
       this.geometry.setDrawRange(0, this.used * 6);
+      this.mesh.visible = true;
     }
     this.last = next;
   }
@@ -103,6 +94,7 @@ export class SnowTrack {
   reset(): void {
     this.head = this.used = 0;
     this.last = null;
+    this.mesh.visible = false;
     this.geometry.setDrawRange(0, 0);
   }
 

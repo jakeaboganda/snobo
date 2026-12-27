@@ -1,0 +1,18 @@
+# Shared by every deck; the build script puts it in front of each snowboard_*.sculta.
+# A flat template 1.60 m long and 0.30 m wide. The app bends the camber, stretches the length and cuts the waist and
+# taper itself, so every part is a loft of many even sections: an extrusion would crease when it bends.
+# Length runs along Y with the nose at +Y, the toe side is +X, and the base sits at z = 0.
+L = 1.60
+W = 0.30
+N = 72
+M = 6
+# Sections crowd toward the tips, where the outline turns quickly.
+def along(i) = 0.5 * L * (0.45 * (2 * i / N - 1) - 0.55 * cos(pi * i / N))
+# Share of the full width at distance d from a tip that is len long: p = 2 is round, more is blunter.
+def tip(d, len, p) = 1.0 if d >= len else (1.0 - (1.0 - max(d, 0.0) / len) ** p) ** (1.0 / p)
+def share(y) = max(0.02, min(tip(L/2 - y, NOSE, NOSE_P), tip(y + L/2, TAIL, TAIL_P)))
+# Worked out once: Sculta allows 8,192 macro calls in a script.
+_yh = [(along(i), 0.5 * W * share(along(i))) for i in range(N + 1)]
+# One layer from height a to b, `rim` inside the outline all round.
+def ring(h, a, b) = [(h * (2 * k / M - 1), -a) for k in range(M + 1)] + [(h * (1 - 2 * k / M), -b) for k in range(M + 1)]
+def layer(a, b, rim) = loft([(y * (1 - 2 * rim / L), ring(max(0.002, h - rim), a, b)) for (y, h) in _yh]) | rot(-90, 0, 0)

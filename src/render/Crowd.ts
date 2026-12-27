@@ -1,6 +1,8 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { abs, attribute, cameraViewMatrix, clamp, cross, dFdx, dFdy, diffuseColor, dot, float, Fn, fwidth, If, int, ivec2, length, max, mix, normalGeometry, normalize, positionGeometry, positionView, property, select, sign, smoothstep, step, texture, varying, vec3, vec4 } from '../rendering/tsl.ts';
 import type { AgentView } from '../traffic/riders.ts';
-import { atmospheric } from './atmosphere.ts';
+import type { Node } from './atmosphere.ts';
+import { crowdPaint } from './crowdPaint.ts';
 import { fabricBump, REST_INVERSE } from './body.ts';
 import { figure, memory, Poser, wedgeOf, type Act, type Figure, type Memory } from './figure.ts';
 import { KIT, M, RIG, riderMesh } from './riderMesh.ts';
@@ -36,110 +38,51 @@ const GEAR = ['#d9a32a', '#c23a2e', '#2a86b8', '#14171b', '#7fae2c', '#dd6a1f', 
 const PACKS = ['#1f252c', '#4a5136', '#7a2f25', '#28486b', '#6b6458'];
 const LENSES = ['#ff8a2a', '#3f8dff', '#8a4dff', '#2fd0a0', '#c9ccd2', '#ff4f5e'];
 
-const BEND = `
-  attribute vec4 skinIndex, skinWeight; attribute float aSlot; attribute vec2 aTag; uniform highp sampler2D uRiders;
-  vec4 look(int k){ return texelFetch(uRiders, ivec2(${LOOK} + k, int(aSlot)), 0); }
-  vec4 boneRow(int bone, int row){ return texelFetch(uRiders, ivec2(bone * 3 + row, int(aSlot)), 0); }
-  mat3x4 bent(){ mat3x4 m = mat3x4(0.0); for (int i = 0; i < 4; i++) { if (skinWeight[i] > 0.0) { int b = int(skinIndex[i]); m += skinWeight[i] * mat3x4(boneRow(b, 0), boneRow(b, 1), boneRow(b, 2)); } } return m; }
-  bool worn(){ int kit = int(aTag.y); return kit == 0 || ((int(look(0).w) >> (kit - 1)) & 1) == 1; }
-  // Cut of the garment: length of the jacket, bagginess, quilting, and how far loose things have swung.
-  vec3 cutOf(vec3 p, vec3 n){
-    int part = int(aTag.x); vec4 a = look(1), b = look(2), c = look(3), s = look(6);
-    if (part == ${M.jacket}) {
-      p.y -= c.w * smoothstep(0.14, -0.08, p.y) * step(abs(p.z), 0.24);
-      float hem = smoothstep(0.12, -0.08, p.y);
-      p += s.xyz * 0.5 * hem; p.xz *= 1.0 + 0.10 * c.w * 8.0 * hem;
-      if (a.w > 1.5 && a.w < 2.5 && p.y < 0.56) p += n * 0.013;
-    } else if (part == ${M.pants}) p += n * (b.w * smoothstep(0.05, -0.3, p.y) - 0.002);
-    else if (part == ${M.pack}) p += s.xyz * (0.35 + 1.2 * clamp(-p.x - 0.12, 0.0, 0.2) * 5.0);
-    else if (part == ${M.hood} && p.y > 0.3) p += s.xyz * 1.1 * clamp(-p.x * 5.0, 0.0, 1.0);
-    return p;
-  }`;
-const POSITION = 'transformed = worn() ? vec4(cutOf(position, normal), 1.0) * bent() : vec3(0.0);';
-
-/** Everything painted onto a rider, worked out from where the cloth lay before it was bent. */
-const PAINT = `
-  flat varying int vPart; flat varying vec4 vLook[6]; varying vec3 vCut; flat varying float vHue;
-  uniform sampler2D uWeave;
-  float roughOf, metalOf, sheenOf, coatOf;
-  float hashOf(float k){ return fract(sin(vHue * 91.7 + k * 17.3) * 4373.1); }
-  float ink(float d, float w, float px){ return 1.0 - smoothstep(w, w + px, abs(d)); }
-  vec3 painted(float px){
-    vec3 main = vLook[1].rgb, second = vLook[2].rgb, pants = vLook[3].rgb, hat = vLook[4].rgb, gear = vLook[5].rgb;
-    vec3 dark = vec3(0.022, 0.024, 0.028); float a = abs(vCut.z), y = vCut.y;
-    float style = vLook[1].w; vec3 c = dark;
-    roughOf = 0.86; metalOf = 0.0; sheenOf = 0.0; coatOf = 0.0;
-    float arm = smoothstep(0.2, 0.24, a);
-    if (vPart == ${M.jacket} || vPart == ${M.hood}) {
-      sheenOf = 0.6; roughOf = 0.74; c = main;
-      if (vPart == ${M.jacket}) {
-        // 0 yoke, 1 diagonal block, 2 quilted, 3 smock with a chest pocket, 4 plain with taped seams.
-        float line = 0.40 - 0.35 * max(0.0, a - 0.2);
-        if (style < 0.5) c = mix(c, second, smoothstep(-px, px, y - line));
-        else if (style < 1.5) c = mix(c, second, smoothstep(-px, px, y - 0.24 - vCut.z * 0.45 + arm * 0.12));
-        else if (style < 2.5) roughOf = 0.62;
-        else if (style < 3.5) { vec2 q = abs(vec2(y - 0.27, vCut.z)) - vec2(0.075, 0.105); if (vCut.x > 0.05) c = mix(c, second, step(max(q.x, q.y), 0.0)); c = mix(c, second, step(0.5, a) * 0.9); }
-        vec3 trim = mix(second, dark, 0.35);
-        if (vCut.x > 0.05 && a < 0.2) {
-          // Storm zip and taped hand pockets.
-          c = mix(c, trim, ink(vCut.z + (style > 2.5 && style < 3.5 ? 0.0 : 0.012), 0.0065, px) * (style > 2.5 && style < 3.5 ? step(0.3, y) : 1.0));
-          float slot = max(abs(y - 0.04 - (a - 0.1) * 0.9) - 0.006, abs(a - 0.11) - 0.042);
-          c = mix(c, trim, 1.0 - smoothstep(0.0, px, slot));
-          float chestSlot = max(abs(vCut.z - 0.085) - 0.005, abs(y - 0.33) - 0.045);
-          c = mix(c, trim, 0.9 * (1.0 - smoothstep(0.0, px, chestSlot)));
-        }
-        // Cuffs, elastic hem, and pack straps where a pack is worn.
-        // Raglan seam from the collar to the armpit; three panels on a raised hood.
-        c = mix(c, trim, 0.55 * ink(a - 0.085 - max(0.0, 0.56 - y) * 0.5, 0.0022, px) * smoothstep(0.3, 0.34, y));
-        c = mix(c, trim, smoothstep(-px, px, a - 0.53)); c = mix(c, trim, 1.0 - smoothstep(-0.058 - px, -0.058 + px, y));
-        bool pack = ((int(vLook[0].w) >> ${KIT.pack - 1}) & 1) == 1;
-        if (pack) {
-          vec3 web = vLook[0].rgb * 0.7;
-          c = mix(c, web, ink(a - 0.105, 0.021, px) * step(0.12, y) * step(y, 0.53));
-          if (vCut.x > 0.0) c = mix(c, web, ink(y - 0.34, 0.009, px) * step(a, 0.11));
-        }
-      }
-      else c = mix(c, mix(second, dark, 0.35), 0.6 * ink(a - 0.052, 0.0025, px));
-    } else if (vPart == ${M.pants}) {
-      sheenOf = 0.5; roughOf = 0.8; c = pants;
-      vec3 panel = mix(pants, dark, 0.65);
-      float knee = length(vec2((y + 0.42) * 0.8, (a - 0.115) * 1.3));
-      if (hashOf(3.0) > 0.45 && vCut.x > 0.02) c = mix(c, panel, 0.75 * (1.0 - smoothstep(0.075 - px, 0.075 + px, knee)));
-      c = mix(c, panel, 1.0 - smoothstep(-0.745 - px, -0.745 + px, y + 0.03 * sin(vCut.x * 30.0)));
-      c = mix(c, panel, 0.8 * ink(vCut.x - 0.01, 0.003, px) * step(0.15, a));
-      // Thigh pockets with a flap.
-      vec2 q = abs(vec2(y + 0.2, vCut.x)) - vec2(0.055, 0.048); float box = max(q.x, q.y);
-      c = mix(c, panel, 0.7 * ink(box, 0.0025, px) * step(0.17, a)); c = mix(c, panel, 0.5 * step(max(abs(y + 0.155) - 0.014, q.y), 0.0) * step(0.17, a));
-    } else if (vPart == ${M.hat}) { c = mix(hat, dark, 0.9 * ink(vCut.z, 0.009, px) * step(0.05, y) * step(0.5, hashOf(5.0))); roughOf = 0.42; coatOf = 0.5; }
-    else if (vPart == ${M.knit}) { c = mix(hat, second, step(0.45, hashOf(6.0)) * step(0.5, fract(y * 22.0)) * step(0.08, y)); roughOf = 0.95; sheenOf = 0.75; }
-    else if (vPart == ${M.lens}) { c = vec3(0.02); roughOf = 0.07; metalOf = 0.0; coatOf = 1.0; }
-    else if (vPart == ${M.skin} && y < -0.05 + 0.05 * max(0.0, 0.05 - vCut.x) - 0.010 * cos(vCut.z * 30.0)) { c = mix(second, dark, 0.4) * (0.92 + 0.08 * sin(y * 260.0) * (1.0 - smoothstep(0.001, 0.006, px))); roughOf = 0.95; sheenOf = 0.6; }
-    else if (vPart == ${M.skin}) { c = mix(vec3(0.56, 0.33, 0.22), vec3(0.42, 0.22, 0.14), hashOf(8.0)); roughOf = 0.6; }
-    else if (vPart == ${M.wool}) { c = mix(second, dark, 0.4) * (0.92 + 0.08 * sin(y * 260.0) * (1.0 - smoothstep(0.001, 0.006, px))); roughOf = 0.95; sheenOf = 0.6; }
-    else if (vPart == ${M.glove}) { c = mix(dark * 1.4, vec3(0.30, 0.17, 0.08), step(0.6, hashOf(9.0))); roughOf = 0.7; }
-    else if (vPart == ${M.boot}) { c = mix(dark * 1.6, hat, 0.85 * step(0.6, hashOf(10.0))); roughOf = 0.5; coatOf = 0.25; }
-    else if (vPart == ${M.pack}) { c = vLook[0].rgb; roughOf = 0.85; sheenOf = 0.45; c = mix(c, dark, 0.7 * max(ink(y - 0.435, 0.004, px), ink(y - 0.33, 0.003, px) * step(vCut.x, -0.28))); }
-    else if (vPart == ${M.deck}) {
-      // Graphic on the board: bands, a split, or a fade, and a pale bar near the nose.
-      float k = hashOf(11.0); vec3 other = mix(second, vec3(0.8), step(0.5, hashOf(12.0)));
-      float t = k < 0.33 ? step(0.5, fract(vCut.z * 3.2 + vCut.x * 2.0)) : k < 0.66 ? smoothstep(-px, px, vCut.x + vCut.z * 0.12) : smoothstep(-0.6, 0.6, vCut.z);
-      c = mix(gear, other, t); c = mix(c, vec3(0.85), ink(vCut.z + 0.55, 0.02, px)); roughOf = 0.3; coatOf = 0.8;
-    } else if (vPart == ${M.ski}) { c = mix(gear, dark, smoothstep(-px, px, abs(vCut.z + 0.1) - 0.45) * step(0.5, hashOf(13.0))); c = mix(c, vec3(0.85), ink(vCut.z + 0.6, 0.05, px) * step(0.4, hashOf(14.0))); roughOf = 0.3; coatOf = 0.8; }
-    else if (vPart == ${M.metal}) { c = vec3(0.62, 0.64, 0.67); metalOf = 0.9; roughOf = 0.34; }
-    return c;
-  }
-  // Height of the cloth, metres: weave and rumples, quilted chambers, seams and zips standing proud.
-  float clothHeight(){
-    if (sheenOf <= 0.0) return 0.0;
-    vec2 uv = vec2(vCut.x + vCut.z, vCut.y) * 3.0;
-    float h = (texture2D(uWeave, uv).r - 0.5) * 0.0062;
-    float a = abs(vCut.z), arm = smoothstep(0.19, 0.25, a);
-    if (vPart == ${M.jacket} && vLook[1].w > 1.5 && vLook[1].w < 2.5) h += 0.010 * sqrt(abs(sin(mix(vCut.y * 48.0, (a * 0.9 - vCut.y * 0.45) * 52.0, step(0.21, a)))));
-    if (vPart == ${M.jacket} && vCut.x > 0.05 && a < 0.2) h += 0.0022 * smoothstep(0.011, 0.006, abs(vCut.z + 0.012));
-    if (vPart == ${M.jacket} && vLook[1].w < 0.5) h -= 0.0014 * smoothstep(0.004, 0.0, abs(vCut.y - 0.40 + 0.35 * max(0.0, a - 0.2)));
-    if (vPart == ${M.knit}) h += 0.0016 * sin(atan(vCut.z, vCut.x) * 44.0);
-    return h;
-  }`;
+/** Bends the cloth: every rider is a row of the table, every bone three texels of it. */
+function crowdVertex(table: Node) {
+  const aTag: Node = attribute('aTag', 'vec2');
+  const slot = int(attribute('aSlot', 'float') as Node);
+  const row = (k: Node): Node => table.load(ivec2(k, slot));
+  const look = (k: number): Node => row(int(LOOK + k));
+  const part: Node = int(aTag.x);
+  const kit: Node = int(aTag.y);
+  const at: Node = property('vec3', 'riderAt');
+  const facing: Node = property('vec3', 'riderNormal');
+  const bones: Node = attribute('skinIndex', 'vec4');
+  const weights: Node = attribute('skinWeight', 'vec4');
+  const bend = Fn(() => {
+    const p: Node = vec3(positionGeometry).toVar();
+    const n: Node = normalGeometry;
+    // Cut of the garment: length of the jacket, bagginess, quilting, and how far loose things have swung.
+    const style = look(1).w.toVar();
+    const long = look(3).w.toVar();
+    const swing = look(6).xyz.toVar();
+    If(part.equal(M.jacket), () => {
+      p.y.subAssign(long.mul(smoothstep(-0.08, 0.14, p.y).oneMinus()).mul(step(abs(p.z), 0.24)));
+      const hem = smoothstep(-0.08, 0.12, p.y).oneMinus().toVar();
+      p.addAssign(swing.mul(0.5).mul(hem));
+      p.assign(p.mul(vec3(long.mul(0.8).mul(hem).add(1), 1, long.mul(0.8).mul(hem).add(1))));
+      If(style.greaterThan(1.5).and(style.lessThan(2.5)).and(p.y.lessThan(0.56)), () => { p.addAssign(n.mul(0.013)); });
+    }).ElseIf(part.equal(M.pants), () => { p.addAssign(n.mul(look(2).w.mul(smoothstep(-0.3, 0.05, p.y).oneMinus()).sub(0.002))); })
+      .ElseIf(part.equal(M.pack), () => { p.addAssign(swing.mul(clamp(p.x.negate().sub(0.12), 0, 0.2).mul(6).add(0.35))); })
+      .ElseIf(part.equal(M.hood).and(p.y.greaterThan(0.3)), () => { p.addAssign(swing.mul(1.1).mul(clamp(p.x.mul(-5), 0, 1))); });
+    const [r0, r1, r2] = [0, 1, 2].map(() => vec4(0).toVar());
+    for (const c of ['x', 'y', 'z', 'w']) {
+      const w = weights[c];
+      If(w.greaterThan(0), () => {
+        const b = int(bones[c]).mul(3).toVar();
+        r0.addAssign(row(b).mul(w)); r1.addAssign(row(b.add(1)).mul(w)); r2.addAssign(row(b.add(2)).mul(w));
+      });
+    }
+    const h: Node = vec4(p, 1);
+    const f: Node = vec4(n, 0);
+    facing.assign(vec3(f.dot(r0), f.dot(r1), f.dot(r2)));
+    const bit = int(look(0).w).shiftRight(max(kit.sub(1), int(0))).bitAnd(int(1));
+    at.assign(select(kit.equal(0).or(bit.equal(1)), vec3(h.dot(r0), h.dot(r1), h.dot(r2)), vec3(0)));
+    return at;
+  })();
+  return { bend, facing, part, look };
+}
 
 /** Everyone on the hill except the player: three meshes, one per level of detail. */
 export class Crowd {
@@ -174,44 +117,43 @@ export class Crowd {
   private height: ((x: number, z: number) => number) | null = null;
 
   constructor() {
-    const uniforms = { uRiders: { value: this.table }, uWeave: { value: this.weave } };
-    const dressed = <T extends THREE.Material>(mat: T, key: string, close: boolean): T => atmospheric(mat, key, (sh) => {
-      Object.assign(sh.uniforms, uniforms);
-      sh.vertexShader = sh.vertexShader
-        .replace('#include <common>', `#include <common>\n${BEND}\nflat varying int vPart; flat varying vec4 vLook[6]; varying vec3 vCut; flat varying float vHue;`)
-        .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = vec4(normal, 0.0) * bent();')
-        .replace('#include <begin_vertex>', `vec3 transformed;\n${POSITION}
-          vPart = int(aTag.x); vCut = position; vHue = look(6).w; for (int i = 0; i < 6; i++) vLook[i] = look(i);`);
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', `#include <common>\n${PAINT}`)
-        .replace('#include <color_fragment>', '{ float px = max(length(fwidth(vCut)) * 0.7, 0.0004); diffuseColor.rgb = painted(px); }')
-        .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = roughOf;')
-        .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = metalOf;');
-      if (!close) return;
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <normal_fragment_maps>', `
-          if (sheenOf > 0.0) {
-            // Tilt the normal by the slope of the cloth's height across the screen.
-            vec3 at = -vViewPosition, dx = dFdx(at), dy = dFdy(at); float h = clothHeight(), hx = dFdx(h), hy = dFdy(h);
-            vec3 r1 = cross(dy, normal), r2 = cross(normal, dx); float det = dot(dx, r1);
-            normal = normalize(abs(det) * normal - sign(det) * (hx * r1 + hy * r2));
-          }`)
-        .replace('#include <lights_physical_fragment>', `#include <lights_physical_fragment>
-          material.sheenColor = mix(vec3(0.5), diffuseColor.rgb, 0.6) * sheenOf; material.sheenRoughness = 0.72;
-          material.clearcoat = coatOf; material.clearcoatRoughness = 0.06;
-          // Mirrored lenses: a coloured metal film over dark glass.
-          if (vPart == ${M.lens}) { material.specularColor = vec3(0.06) + 0.75 * vec3(vLook[4].w, vLook[5].w, vLook[3].w * 0.0 + hashOf(20.0)); material.specularColorBlended = material.specularColor; material.diffuseColor = vec3(0.01); material.diffuseContribution = vec3(0.01); }`);
-    });
-    const full = dressed(new THREE.MeshPhysicalMaterial({ sheen: 1, clearcoat: 1 }), 'rider-0', true);
-    const mid = dressed(new THREE.MeshStandardMaterial(), 'rider-1', false);
-    const low = dressed(new THREE.MeshLambertMaterial(), 'rider-2', false);
-    const depth = new THREE.MeshDepthMaterial();
-    depth.onBeforeCompile = (sh) => {
-      Object.assign(sh.uniforms, uniforms);
-      sh.vertexShader = sh.vertexShader.replace('#include <common>', `#include <common>\n${BEND}`).replace('#include <begin_vertex>', `vec3 transformed;\n${POSITION}`);
+    const dressed = <T extends THREE.NodeMaterial>(mat: T, close: boolean): T => {
+      const { bend, facing, part, look } = crowdVertex(texture(this.table));
+      const flat = (n: Node): Node => { const v = varying(n) as Node; v.setInterpolation('flat'); return v; };
+      mat.positionNode = bend as never;
+      const vNormal: Node = varying(facing);
+      const vCut: Node = varying(positionGeometry);
+      const vPart: Node = int(flat(float(part)).add(0.5));
+      const paint = crowdPaint({ vPart, look: [0, 1, 2, 3, 4, 5].map((k) => flat(look(k))), vCut, vHue: flat(look(6).w), uWeave: texture(this.weave) });
+      mat.colorNode = Fn(() => vec4(paint.painted(max(length(fwidth(vCut)).mul(0.7), 0.0004)), 1))() as never;
+      const plain: Node = normalize(cameraViewMatrix.mul(vec4(vNormal, 0)).xyz);
+      mat.normalNode = plain;
+      const m = mat as unknown as THREE.MeshPhysicalNodeMaterial;
+      if ('roughness' in mat) { m.roughnessNode = paint.roughOf; m.metalnessNode = paint.metalOf; }
+      if (!close) return mat;
+      // Tilt the normal by the slope of the cloth's height across the screen.
+      m.normalNode = Fn(() => {
+        const n: Node = vec3(plain).toVar();
+        const dx: Node = dFdx(positionView).toVar();
+        const dy: Node = dFdy(positionView).toVar();
+        const h: Node = paint.clothHeight().toVar();
+        const hx = dFdx(h).toVar();
+        const hy = dFdy(h).toVar();
+        const r1: Node = cross(dy, n).toVar();
+        const r2: Node = cross(n, dx);
+        const det: Node = dot(dx, r1).toVar();
+        return normalize(abs(det).mul(n).sub(sign(det).mul(r1.mul(hx).add(r2.mul(hy)))));
+      })() as never;
+      m.sheenNode = mix(vec3(0.5), diffuseColor.rgb, 0.6).mul(paint.sheenOf);
+      m.sheenRoughnessNode = float(0.72);
+      m.clearcoatNode = paint.coatOf;
+      m.clearcoatRoughnessNode = float(0.06);
+      return mat;
     };
-    depth.customProgramCacheKey = () => 'rider-depth';
-    this.materials = [full, mid, low, depth];
+    const full = dressed(new THREE.MeshPhysicalNodeMaterial({ sheen: 1, clearcoat: 1 }), true);
+    const mid = dressed(new THREE.MeshStandardNodeMaterial(), false);
+    const low = dressed(new THREE.MeshLambertNodeMaterial(), false);
+    this.materials = [full, mid, low];
     this.levels = ([full, mid, low] as THREE.Material[]).map((mat, k) => {
       const shape = riderMesh(k as 0 | 1 | 2);
       const g = new THREE.InstancedBufferGeometry();
@@ -221,7 +163,6 @@ export class Crowd {
       g.setAttribute('aSlot', slots);
       g.instanceCount = 0;
       const mesh = new THREE.Mesh(g, mat);
-      mesh.customDepthMaterial = depth;
       mesh.frustumCulled = false;
       mesh.castShadow = k < 2;
       mesh.receiveShadow = k < 2;

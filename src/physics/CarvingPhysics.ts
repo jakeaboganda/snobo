@@ -4,7 +4,7 @@ import type { SnowField } from '../snow/SnowField.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
 import { noRelief, type Relief } from '../terrain/micro.ts';
 import { SURFACES, type SurfaceType } from '../terrain/surface.ts';
-import { DEFAULT_BOARD, type BoardParams } from './boards.ts';
+import { DEFAULT_BOARD, makeOf, type BoardMake, type BoardParams } from './boards.ts';
 import {
   angulationLimit, carveRadius, clamp, comHeight, decamber, G, lerp, MAX_EDGE_DEG, naturalEdge, smooth, stabilityMargin, supportedLateral,
 } from './carveModel.ts';
@@ -187,7 +187,10 @@ export class CarvingPhysics {
   /** Snow under the edge: the surface's own properties changed by whatever has been ridden there. */
   private readonly snow = { firmness: 1, glide: 0.03, depth: 0, roughness: 0, ice: 0 };
 
+  private readonly make: BoardMake;
+
   constructor(readonly terrain: TerrainSampler, public board: BoardParams = { ...DEFAULT_BOARD }, readonly field: SnowField | null = null) {
+    this.make = makeOf(board);
     this.state = {
       x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, yaw: 0, yawRate: 0,
       fx: 0, fy: 0, fz: -1, rx: 1, ry: 0, rz: 0, nx: 0, ny: 1, nz: 0,
@@ -301,7 +304,7 @@ export class CarvingPhysics {
 
   /** Copy of everything that changes from tick to tick, so a replay can jump back without re-riding the whole run. */
   save(): { solver: Record<string, unknown>; field: ReturnType<SnowField['save']> | null } {
-    const { terrain: _t, field, events: _e, board: _b, ...solver } = this as unknown as Record<string, unknown> & { field: SnowField | null };
+    const { terrain: _t, field, events: _e, board: _b, make: _m, ...solver } = this as unknown as Record<string, unknown> & { field: SnowField | null };
     return { solver: structuredClone(solver), field: field?.save() ?? null };
   }
 
@@ -349,6 +352,7 @@ export class CarvingPhysics {
   step(c: RiderControlFrame, dt = PHYSICS_DT): void {
     const s = this.state;
     const { board } = this;
+    const make = this.make;
     const toeSide = board.stance === 'regular' ? 1 : -1;
     s.time += dt;
     s.surface = this.terrain.getSurfaceAt(s.x, s.z);
@@ -388,8 +392,8 @@ export class CarvingPhysics {
     const target = clamp(c.edgeAngleTarget * (oneFoot ? 0.32 : 1), -MAX_EDGE_DEG, MAX_EDGE_DEG);
     // A longer board takes more to roll from edge to edge.
     const size = board.effectiveEdgeLength / DEFAULT_BOARD.effectiveEdgeLength;
-    const maxRate = (340 + 260 * Math.max(0, s.unweight)) / pow(size, 1.6);
-    s.edgeAngle += clamp((target - s.edgeAngle) * (1 - exp(-dt / (0.035 * (size * size)))), -maxRate * dt, maxRate * dt);
+    const maxRate = (340 + 260 * Math.max(0, s.unweight)) / (pow(size, 1.6) * make.roll);
+    s.edgeAngle += clamp((target - s.edgeAngle) * (1 - exp(-dt / (0.035 * (size * size) * make.roll))), -maxRate * dt, maxRate * dt);
 
     const phiDeg = Math.abs(s.edgeAngle);
     const engaged = phiDeg >= ENGAGE_DEG;
@@ -453,8 +457,9 @@ export class CarvingPhysics {
     mods *= 1 - 0.28 * smooth(8, 30, c.bank) + 0.04 * smooth(4, 14, -c.bank);
     // Locked legs cannot keep the edge pressed over rough snow or roller faces.
     const stiff = 1 - smooth(0.02, 0.28, s.kneeFlex);
-    mods *= pow(size, 0.45);
-    mods *= this.shake(snow.ice, engaged, betaDeg, dt);
+    // Rockered ends lift away from hard snow, so they give up most on ice.
+    mods *= pow(size, 0.45) * (1 - (1 - make.hold) * (1 + 1.5 * snow.ice));
+    mods *= this.shake(snow.ice, engaged, betaDeg, make.damp, dt);
     // A board in the air carves nothing, and has to bite again when it lands.
     if (s.hop > 0) s.edgeLock *= exp(-dt / 0.08);
     mods *= 1 - stiff * (0.3 * snow.roughness + 0.1 * clamp(Math.abs(s.normalLoad - gn) / G, 0, 1));
@@ -464,7 +469,8 @@ export class CarvingPhysics {
     const gx = gn * s.nx; const gy = gn * s.ny - G; const gz = gn * s.nz;
     const gLat = gx * s.rx + gy * s.ry + gz * s.rz;
     // Pumping and terrain compress the board past its steady shape and tighten the arc a little.
-    const radius = carveRadius(board.sidecutRadius, phiDeg, 1 + 2 * (N / gn - 1), board.camberStiffness);
+    const sidecut = board.sidecutRadius * (1 + 0.12 * make.progressive * fa);
+    const radius = carveRadius(sidecut, phiDeg, 1 + 2 * (N / gn - 1), board.camberStiffness);
     s.carveRadius = engaged ? radius : Infinity;
 
     const engage = smooth(5, 9, phiDeg);
@@ -475,8 +481,8 @@ export class CarvingPhysics {
     const heel = s.edgeAngle < 0;
     const posture = { hipAngulation: c.hipAngulation, kneeFlex: s.kneeFlex, bank: c.bank };
     s.comHeight = comHeight(s.kneeFlex);
-    s.stability = stabilityMargin(posture, { roughness: snow.roughness, ice: snow.ice, pitch: s.pitch, pump: smooth(0.95, 2, this.pump) });
-    s.naturalEdge = naturalEdge(Math.abs(vf), board.sidecutRadius, Math.max(N, 0.5 * G), engaged ? gSide : 0);
+    s.stability = stabilityMargin(posture, { roughness: snow.roughness, ice: snow.ice, pitch: s.pitch, pump: smooth(0.95, 2, this.pump) }) * make.poise;
+    s.naturalEdge = naturalEdge(Math.abs(vf), sidecut, Math.max(N, 0.5 * G), engaged ? gSide : 0);
     s.balancedLean = Math.max(0, atan2(ideal, Math.max(N, 0.3 * G)) / RAD);
     // Leaning as far as the edge angle itself is the most a rider can do without commanding it directly.
     const commanded = c.inclination === null ? phiDeg : clamp(Math.abs(c.inclination), 0, MAX_EDGE_DEG);
@@ -484,7 +490,9 @@ export class CarvingPhysics {
     const demand = Math.min(ideal, balanced);
     const required = Math.max(0, demand);
     const excess = Math.max(0, ideal - Math.max(0, balanced) * 1.12);
-    const available = Math.min(MAX_LATERAL * 1.1, snow.firmness * mods * hyp(N, required) * edgeGripCurve(phiDeg));
+    let available = Math.min(MAX_LATERAL * 1.1, snow.firmness * mods * hyp(N, required) * edgeGripCurve(phiDeg));
+    // Boots that touch the snow lever the edge out of it.
+    available *= 1 - 0.55 * smooth(make.bootOut, make.bootOut + 6, phiDeg);
     s.requiredG = engaged ? required / G : 0;
     s.availableG = available / G;
 
@@ -549,7 +557,7 @@ export class CarvingPhysics {
     if (oneFoot) drag += 2.2 * smooth(0.2, 0.7, -fa);
     this.noseDiveCooldown = Math.max(0, this.noseDiveCooldown - dt);
     if (snow.depth > 0.1) {
-      const buried = bury(snow.depth, fa) * clamp(s.speed / 8, 0, 1);
+      const buried = bury(snow.depth, fa) * (1 - make.float) * clamp(s.speed / 8, 0, 1);
       drag += buried * 4.2;
       if (buried > 0.45 && this.noseDiveCooldown === 0) {
         this.events.push('nose-dive');
@@ -583,7 +591,7 @@ export class CarvingPhysics {
     }
     this.updateLean(c, N, posture, heel, dt);
     this.updateBalance(c, toeSide, heel, snow.roughness, dt);
-    if (bury(snow.depth, fa) > 0.75 && s.speed > 9) this.startFall('nose', side || 1, 'nose');
+    if (bury(snow.depth, fa) * (1 - make.float) > 0.75 && s.speed > 9) this.startFall('nose', side || 1, 'nose');
     const sp = hyp3(s.vx, s.vy, s.vz);
     const after = Math.max(0, sp - drag * dt);
     const k = sp > 1e-6 ? after / sp : 0;
@@ -601,7 +609,7 @@ export class CarvingPhysics {
     s.pureCarve = engaged && !s.washing && betaDeg < PURE_SLIP_DEG && s.speed > 1.5;
     const chatter = Math.max(this.rattle, engaged ? smooth(PURE_SLIP_DEG, 24, betaDeg) * clamp(s.speed / 6, 0, 1) : 0);
     s.chatter += (chatter - s.chatter) * (1 - exp(-dt / 0.03));
-    const store = s.pureCarve ? clamp(decamber(load / G, board.camberStiffness) / 0.075, 0, 1) : 0;
+    const store = s.pureCarve ? clamp((make.pop * decamber(load / G, board.camberStiffness)) / 0.075, 0, 1) : 0;
     this.diagnose(c, engaged && excess * drifting > 1.5, betaDeg, twistOver, tail, dt);
     this.field?.ride(s, board, toeSide, snow.depth);
     s.camberEnergy += (store - s.camberEnergy) * (1 - exp(-dt / (store > s.camberEnergy ? 0.25 : s.pureCarve ? 0.6 : 0.2)));
@@ -680,11 +688,11 @@ export class CarvingPhysics {
   }
 
   /** Edge chatter: the shovel skipping over hard, rough snow. Returns how much of the edge's grip is left. */
-  private shake(ice: number, engaged: boolean, slip: number, dt: number): number {
+  private shake(ice: number, engaged: boolean, slip: number, damp: number, dt: number): number {
     const s = this.state;
     const hard = 0.25 + 0.75 * ice;
     const rough = clamp(0.35 * s.crud + 0.9 * ice + 0.5 * Math.abs(this.under.along), 0, 1);
-    const drive = (s.speed / 9) * rough * hard * (1 + 1.5 * ice * smooth(3, 10, slip));
+    const drive = damp * (s.speed / 9) * rough * hard * (1 + 1.5 * ice * smooth(3, 10, slip));
     const calm = 0.2 + 0.35 * smooth(0.1, 0.3, s.foreAft) + 0.35 * smooth(0.05, 0.5, s.kneeFlex);
     const want = engaged ? clamp(drive - calm, 0, 1) : 0;
     this.rattle += (want - this.rattle) * (1 - exp(-dt / (want > this.rattle ? 0.08 : 0.2)));
@@ -759,7 +767,7 @@ export class CarvingPhysics {
     // Outstretched arms are a balance pole: the same topple happens more slowly.
     const topple = lerp(1.18, 0.86, clamp(c.armSpread, 0, 1));
     const excess = Math.abs(s.inclination) - this.supported - s.stability;
-    const limit = heel ? OVER_EDGE.heel : OVER_EDGE.toe;
+    const limit = Math.min(heel ? OVER_EDGE.heel : OVER_EDGE.toe, this.make.bootOut);
     const over = Math.max(0, edge - limit) / 4;
     // Every turn starts as a controlled fall to the inside; it only becomes a real one if the edge
     // has not caught the body by the time the turn is established.
@@ -795,7 +803,7 @@ export class CarvingPhysics {
     if (this.knocked > 0) s.failure = 'bump';
     else if (s.washing && this.washTime > 0.08) {
       s.failure = twistOver > 0.1 ? 'counter-rotation' : c.hipAngulation < 0.6 ? 'waist-break' : tail > 0.3 ? 'tail' : 'shear';
-    } else if (this.tipping > 0.3) s.failure = Math.abs(s.edgeAngle) > (s.edgeAngle < 0 ? OVER_EDGE.heel : OVER_EDGE.toe) ? 'boot-out' : 'inside';
+    } else if (this.tipping > 0.3) s.failure = Math.abs(s.edgeAngle) > Math.min(s.edgeAngle < 0 ? OVER_EDGE.heel : OVER_EDGE.toe, this.make.bootOut) ? 'boot-out' : 'inside';
     else if (this.outsideTime > 0.08) s.failure = 'outside';
     else if (twistOver > 0.1 && slip > PURE_SLIP_DEG) s.failure = 'counter-rotation';
     else s.failure = null;

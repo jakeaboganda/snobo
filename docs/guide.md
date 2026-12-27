@@ -95,6 +95,9 @@ If the baked files are missing, the app builds a procedural mountain from each r
 | Tab / Enter | Fast-forward the lift / skip to the unload ramp |
 | T | Report on your last run |
 | H / G / M | Hide the display / horizon roll / mute |
+| B | Board workshop, from the menu, a run or a pause |
+| N | Next sky |
+| P | Performance: frame rate, draw calls, simulation time |
 | Esc | Pause |
 
 ## Webcam setup
@@ -212,18 +215,22 @@ The edge angle is split into **lean** (your body's line to the edge) and **angul
 On the gauge:
 
 - **White marker:** the edge angle at which leaning alone balances at your speed. Past it, you need angulation.
-- **Yellow marker, "too fast to balance":** the sidecut cannot hold a clean arc at this speed. This starts around 34 km/h on the freestyle board, 38 on the carving board and 41 on the race board, and shifts with the slope. Finish turns across the hill.
+- **Yellow marker, "too fast to balance":** the sidecut cannot hold a clean arc at this speed. On level snow this starts around 30 km/h on the Park Twin, 37 on the Deep Carve and 40 on the Race Pro, and it shifts with the slope. Finish turns across the hill.
 - **Effective g:** gravity plus your own pumping. Extending or retracting quickly loads the edge, then unloads it. Overdoing it costs balance. A low stance does not press harder; it makes you harder to knock over.
 
 Riding changes the snow. Skids scrape it down to a harder, slicker surface, tracks pack powder, and firm runs have grey-blue icy patches that hold less.
 
 ### Boards
 
-| Board | Sidecut | Feel |
-| --- | --- | --- |
-| Freestyle, 160 cm | 9 m | Tight turns, quick edge to edge, least hold |
-| All-Mountain Carve, 168 cm | 11.5 m | Balanced (default) |
-| Alpine Race, 175 cm | 13.3 m | Wide fast arcs, most hold, slowest to roll over |
+| Board | Sidecut | Flex | Feel |
+| --- | --- | --- | --- |
+| Park Twin 156 | 7.8 m | 4 | Tight turns, quick edge to edge, least hold |
+| Akakan All-Mountain 161 | 8.8 m | 6 | Easy everywhere |
+| Myoko Deep Carve 168 | 11.5 m | 8 | Long, calm carves (default) |
+| Alpine Race Pro 178 | 13.5 m | 9.5 | Wide fast arcs, most hold, slowest to roll over |
+| Japow Swallowtail 162 | 8.4 m | 6 | Floats in deep snow |
+
+**B** opens the board workshop, where you can change any of them or start your own. The graphs show the arc and lean a design needs at each speed, next to the board you ride now. Length and shape set how much edge touches the snow, camber sets grip and rebound, stiffness calms the edge on ice, and a narrow waist with flat binding angles makes the boots drag sooner. Designs are kept in the browser and can be exported as files.
 
 ## When it lets go
 
@@ -258,13 +265,30 @@ The gauge outline turns red before you go. The marker under your feet in the web
 | `src/render` | Three.js scene. `atmosphere.ts` sky and haze, `cascades.ts` shadows, `reliefMap.ts` and `snowMaterial.ts` snow, `riderMesh.ts`, `figure.ts` and `Crowd.ts` other riders, `Avatar.ts` you |
 | `src/audio` | Web Audio edge synth |
 | `src/xr` | Headset session, body-lean and controller input, haptics, wrist and menu panels |
+| `src/board`, `src/render/Studio.ts` | Board designs, what they do to the ride, and the workshop |
+| `src/rendering` | Renderer choice, skies, picture quality, post-processing, snow and spray shaders |
+| `src/demo`, `scripts/demo` | The scripted tour, and the recorder that films it |
+| `assets/sculta`, `scripts/assets` | Models as Sculta scripts, and their build |
 | `src/drills`, `src/ui` | Training modes, telemetry, HUD, menus, report |
 | `scripts` | GSI tile baker, OSM helper, pose model setup |
+
+## Models and the demo film
+
+```sh
+npm run build:assets             # assets/sculta -> public/assets/models, with lint and preview pictures
+npm run build:assets -- tower    # only models whose name contains "tower"
+npm run record:demo              # artifacts/demo-showcase.mp4, a contact sheet and a report
+npm run record:demo -- snow      # film one shot again (workshop, gear, snow, boards, traffic)
+```
+
+The recorder needs ffmpeg and Chrome or Chromium with WebGPU. It first times one live run, then films frame by frame. The film is therefore always smooth, and only the live run says anything about speed. `?demo=1` plays the same tour in your browser.
+
+Models are built with Sculta 0.5.1 (GPL-3.0-or-later), a development tool that is not part of the app.
 
 For development, `?demo` lets a scripted rider take over from the keyboard, and `?inspect` exposes `window.__app` in production builds. `?seed=5` fixes the traffic, so two runs meet the same people.
 
 ## Data credits
 
-- Elevation: Source: Geospatial Information Authority of Japan / 国土地理院 (DEM5A, DEM5B, DEM10B), processed into local height grids.
+- Elevation: Source: Geospatial Information Authority of Japan / 国土地理院 (DEM5A, DEM5B, DEM10B), processed into local height grids. Aerial photographs: the same agency's seamless photo tiles (全国最新写真).
 - Pistes and lifts: © OpenStreetMap contributors, ODbL. The resort catalog comes from OpenSkiMap / OpenSkiData, under the same licence.
 - Pose tracking: MediaPipe Pose Landmarker, Apache 2.0.

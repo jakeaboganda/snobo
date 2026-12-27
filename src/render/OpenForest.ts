@@ -1,4 +1,5 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { patchTexture } from '../rendering/patchTexture.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import { castShade, Forest, LONGEST, stamper, shadeTexture, type ShadeMap, type TreeSpot } from './Forest.ts';
 import { random } from './random.ts';
@@ -25,9 +26,8 @@ export class OpenForest {
   private readonly cw: number;
   private readonly ch: number;
   private readonly data = new Uint8Array(MAP * MAP);
-  private readonly map: ShadeMap = { texture: shadeTexture(this.data, MAP, MAP), box: new THREE.Vector4(0, 0, 1 / (MAP * TEXEL), 1 / (MAP * TEXEL)), far: REACH };
-  private readonly piece = new THREE.DataTexture(new Uint8Array(CELLS * CELLS), CELLS, CELLS, THREE.RedFormat);
-  private readonly to = new THREE.Vector2();
+  private readonly map: ShadeMap = { texture: shadeTexture(this.data, MAP, MAP, false), box: new THREE.Vector4(0, 0, 1 / (MAP * TEXEL), 1 / (MAP * TEXEL)), far: REACH };
+  private readonly piece = new Uint8Array(CELLS * CELLS);
   /** Which square each part of the shade map now shows. */
   private readonly shown = new Map<string, string>();
   private readonly from = new THREE.Vector2(Infinity, 0);
@@ -37,11 +37,10 @@ export class OpenForest {
   private reach = REACH;
   private readonly line: number;
 
-  constructor(private readonly m: Mountain, private readonly sun: THREE.Vector3, renderer: THREE.WebGLRenderer, private readonly keepOut: { x: number; z: number; r: number } | null) {
+  constructor(private readonly m: Mountain, private readonly sun: THREE.Vector3, renderer: THREE.WebGPURenderer, private readonly keepOut: { x: number; z: number; r: number } | null) {
     const { field, area } = m;
     this.forest = new Forest(kindsOf(m.biome), CAPACITY, REACH - 20, renderer);
     this.map.texture.wrapS = this.map.texture.wrapT = THREE.RepeatWrapping;
-    this.piece.unpackAlignment = 1;
     this.line = area ? treeline(area.biome, (area.bbox.south + area.bbox.north) / 2, (area.bbox.west + area.bbox.east) / 2) : 1720;
     this.cw = Math.ceil((field.maxX - field.minX) / STEP) + 1;
     this.ch = Math.ceil((field.maxZ - field.minZ) / STEP) + 1;
@@ -104,11 +103,11 @@ export class OpenForest {
   }
 
   /** Shadows on one square, its neighbours' among them. */
-  private paint(i: number, j: number, renderer: THREE.WebGLRenderer | null): void {
+  private paint(i: number, j: number, renderer: THREE.WebGPURenderer | null): void {
     const spot = `${mod(i, AROUND)},${mod(j, AROUND)}`;
     if (this.shown.get(spot) === `${i},${j}`) return;
     this.shown.set(spot, `${i},${j}`);
-    const part = this.piece.image.data as Uint8Array;
+    const part = this.piece;
     part.fill(0);
     const x0 = i * SQUARE;
     const z0 = j * SQUARE;
@@ -120,11 +119,11 @@ export class OpenForest {
     const px = mod(i, AROUND) * CELLS;
     const py = mod(j, AROUND) * CELLS;
     for (let r = 0; r < CELLS; r++) this.data.set(part.subarray(r * CELLS, (r + 1) * CELLS), (py + r) * MAP + px);
-    if (renderer) renderer.copyTextureToTexture(this.piece, this.map.texture, null, this.to.set(px, py));
+    if (renderer) patchTexture(renderer, this.map.texture, px, py, CELLS, CELLS);
     else this.map.texture.needsUpdate = true;
   }
 
-  update(renderer: THREE.WebGLRenderer, camera: THREE.Vector3): void {
+  update(renderer: THREE.WebGPURenderer, camera: THREE.Vector3): void {
     const moved = Math.hypot(camera.x - this.from.x, camera.z - this.from.y);
     if (moved > 40) {
       this.from.set(camera.x, camera.z);
@@ -161,5 +160,5 @@ export class OpenForest {
     this.forest.update(camera);
   }
 
-  dispose(): void { this.forest.dispose(); this.map.texture.dispose(); this.piece.dispose(); }
+  dispose(): void { this.forest.dispose(); this.map.texture.dispose(); }
 }

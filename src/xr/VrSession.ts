@@ -1,4 +1,5 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { acos, clamp, degrees, min, mix, normalize, positionGeometry, smoothstep, uniform, varying } from '../rendering/tsl.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 import { Idle } from '../render/armIk.ts';
 import type { HandAt } from '../render/Avatar.ts';
@@ -49,8 +50,6 @@ export function vignetteFor(s: Pick<RiderState, 'speed' | 'yawRate' | 'fall'>, s
  * A visit through a headset. The floor the wearer stands on (`rig`) is moved and turned about the vertical
  * only; it is never tilted, whatever the slope, the turn or a fall does.
  */
-/** How far the watch sits round the wrist toward the eyes. */
-const WATCH_TILT = (20 * Math.PI) / 180;
 
 export class VrSession {
   readonly rig = new THREE.Group();
@@ -72,7 +71,8 @@ export class VrSession {
   private readonly grips = { left: new THREE.Group(), right: new THREE.Group() };
   private readonly rays: Record<'left' | 'right', THREE.Mesh>;
   private readonly dot: THREE.Mesh;
-  private readonly shade: THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial>;
+  private readonly shade: THREE.Mesh;
+  private readonly uDark = uniform(0);
   private readonly held = { reset: 0, menu: false, skip: false };
   private readonly caster = new THREE.Raycaster();
   private heading = 0;
@@ -86,7 +86,7 @@ export class VrSession {
   private unplaced = false;
   private pointing: 'left' | 'right' = 'right';
 
-  constructor(private readonly renderer: THREE.WebGLRenderer, private readonly camera: THREE.PerspectiveCamera, private readonly input: PicoInputController, readonly settings: VrSettings) {
+  constructor(private readonly renderer: THREE.WebGPURenderer, private readonly camera: THREE.PerspectiveCamera, private readonly input: PicoInputController, readonly settings: VrSettings) {
     const beam = () => {
       const m = new THREE.Mesh(new THREE.CylinderGeometry(0.0015, 0.0025, 1, 6, 1, true).rotateX(-Math.PI / 2).translate(0, 0, -0.5), new THREE.MeshBasicMaterial({ color: '#bfeed3', transparent: true, opacity: 0.75, toneMapped: false, fog: false, depthTest: false }));
       m.renderOrder = 21; m.visible = false; m.frustumCulled = false; return m;
@@ -94,15 +94,19 @@ export class VrSession {
     this.rays = { left: beam(), right: beam() };
     this.dot = new THREE.Mesh(new THREE.SphereGeometry(0.011, 12, 8), new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false, fog: false, depthTest: false }));
     this.dot.renderOrder = 22; this.dot.visible = false;
-    this.shade = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 24), new THREE.ShaderMaterial({
-      side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false, uniforms: { uDark: { value: 0 } },
-      vertexShader: 'varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-      // Measured by angle from straight ahead, so both eyes agree on where it is.
-      fragmentShader: 'uniform float uDark; varying vec3 vP; void main(){ float a = degrees(acos(clamp(-normalize(vP).z, -1.0, 1.0))); float r = mix(62.0, 24.0, uDark); gl_FragColor = vec4(0.0, 0.0, 0.0, smoothstep(r, r + 16.0, a) * min(1.0, uDark * 2.5)); }',
-    }));
+    this.shade = new THREE.Mesh(new THREE.SphereGeometry(0.5, 32, 24), this.vignette());
     this.shade.renderOrder = 18; this.shade.frustumCulled = false; this.shade.visible = false;
     this.rig.add(this.watch.mesh, this.grips.left, this.grips.right, this.rays.left, this.rays.right, this.dot, this.menu.mesh);
     this.visor.mesh.visible = false;
+  }
+
+  /** Measured by angle from straight ahead, so both eyes agree on where it is. */
+  private vignette(): THREE.Material {
+    const m = new THREE.MeshBasicNodeMaterial({ color: '#000', side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false, fog: false });
+    const angle = degrees(acos(clamp(normalize(varying(positionGeometry)).z.negate(), -1, 1)));
+    const from = mix(62, 24, this.uDark);
+    m.opacityNode = smoothstep(from, from.add(16), angle).mul(min(1, this.uDark.mul(2.5)));
+    return m;
   }
 
   get presenting(): boolean { return this.session !== null; }
@@ -119,12 +123,7 @@ export class VrSession {
       renderer.xr.setReferenceSpaceType('local-floor');
       renderer.xr.setFoveation(FOVEATION);
       renderer.xr.setFramebufferScaleFactor(this.settings.scale);
-      // The page's own canvas needs no smoothing, as it goes through post-processing; the headset does.
-      // three.js copies the setting from the canvas, so answer that one question differently while it asks.
-      const gl = renderer.getContext();
-      const asked = gl.getContextAttributes.bind(gl);
-      gl.getContextAttributes = () => { const a = asked(); return a && { ...a, antialias: true }; };
-      try { await renderer.xr.setSession(session); } finally { gl.getContextAttributes = asked; }
+      await renderer.xr.setSession(session);
     } catch (err) {
       renderer.xr.enabled = false;
       await session.end().catch(() => {});
@@ -260,7 +259,7 @@ export class VrSession {
     rig.updateMatrixWorld(true);
 
     this.dark += (vignetteFor(s, settings.vignette) - this.dark) * follow(s.fall ? 0.12 : 0.3, dt);
-    this.shade.material.uniforms.uDark.value = this.dark;
+    this.uDark.value = this.dark;
     this.shade.visible = this.dark > 0.02;
   }
 
@@ -283,19 +282,11 @@ export class VrSession {
    */
   wear(w: { at: THREE.Vector3; along: THREE.Vector3; out: THREE.Vector3 }): void {
     const turn = this.rig.getWorldQuaternion(new THREE.Quaternion());
-    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(turn);
-    const lying = w.along.dot(right);
-    this.across = Math.abs(lying) > (this.across ? 0.6 : 0.8) ? Math.sign(lying) : 0;
-    const eye = this.rig.localToWorld(this.camera.position.clone()).sub(w.at);
-    eye.addScaledVector(w.along, -eye.dot(w.along)).normalize();
-    const round = Math.atan2(w.out.clone().cross(eye).dot(w.along), w.out.dot(eye));
-    const out = w.out.clone().applyAxisAngle(w.along, Math.max(-WATCH_TILT, Math.min(WATCH_TILT, round)));
+    this.watch.strap(w, this.rig.localToWorld(this.camera.position.clone()), new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion).applyQuaternion(turn));
     const m = this.watch.mesh;
-    m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(w.along.clone().cross(out), w.along, out)).premultiply(turn.invert());
-    m.position.copy(this.rig.worldToLocal(w.at.clone()));
-    this.watch.quarter = this.across;
+    m.quaternion.premultiply(turn.invert());
+    this.rig.worldToLocal(m.position);
   }
-  private across = 0;
 
   // --- Panels ---
 

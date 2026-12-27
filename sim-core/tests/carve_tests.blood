@@ -80,7 +80,7 @@ fn blank_snow() -> Vec<f32> { std.Vec.filled<f32>((CELLS * CELLS * 4).to_u64(), 
 
 fn begin(mut m: Sim, mut data: Vec<f32>, riders: u64, seed: i64, speed: f64) { begin_on(mut m, mut data, riders, seed, speed, FRESH) }
 fn begin_on(mut m: Sim, mut data: Vec<f32>, riders: u64, seed: i64, speed: f64, slope: i32) {
-    m.start(mut data.view_of_mut(), Options { riders, seed, slope, board: board_new(12.0, 1.32, 1.0, true) }, 150.0, 1200.0, 0.0, speed)
+    m.start(mut data.view_of_mut(), Options { riders, seed, slope, board: board_new(12.0, 1.32, 1.0, true, Make {}) }, 150.0, 1200.0, 0.0, speed)
 }
 
 // --- Stance height ---
@@ -184,6 +184,69 @@ test "an old rut turns a flat board but not a committed edge" {
     }
     assert turned[0] > 0.2
     assert turned[1] < turned[0] * 0.4
+}
+
+// --- Boards from the workshop: the same numbers src/board/physics.ts gives the presets ---
+
+fn park() -> Board { board_new(7.8, 1.1232, 0.7, true, Make { roll: 0.932, boot_out: 68.4, damp: 1.32, pop: 0.6, hold: 0.97, float: -0.154, poise: 1.036 }) }
+fn race() -> Board { board_new(13.5, 1.5664, 1.1125, true, Make { roll: 0.854, boot_out: 88.0, damp: 0.88, pop: 1.075, hold: 1.0, float: -0.243, poise: 0.964 }) }
+
+struct Ridden { radius: f64 = 0.0, grip: f64 = 0.0, chatter: f64 = 0.0, camber: f64 = 0.0, spare: f64 = 0.0, slip: f64 = 0.0, edge_early: f64 = 0.0 }
+
+/// One held toe-side turn on a firm run.
+fn turn_on(board: Board, speed: f64, edge: f64, ice: f64) -> Ridden {
+    let data = blank_snow()
+    let m = sim_make(move hill(12.0, 0.0, FIRM))
+    m.start(mut data.view_of_mut(), Options { board }, 150.0, 1200.0, 0.0, speed)
+    if ice > 0.0 { m.snow.paint(mut data.view_of_mut(), 150.0, 1185.0, 24.0, 0.0, 0.0, 0.0, ice) }
+    let r = Ridden {}
+    for t in 0u64..96 {
+        m.step(mut data.view_of_mut(), Control { edge, knee: 0.45, fore_aft: 0.1 })
+        if t == 5 { r.edge_early = m.now.rider.edge }
+        if t >= 48 {
+            r.radius += m.now.rider.radius / 48.0
+            r.grip += m.now.rider.available / 48.0
+            r.spare += m.now.rider.available / fmax(0.1, m.now.rider.required) / 48.0
+            r.chatter += m.now.rider.rattle / 48.0
+            r.slip += m.now.rider.slip / 48.0
+            r.camber = fmax(r.camber, m.now.rider.camber)
+        }
+    }
+    move r
+}
+
+test "each board cuts its own radius: the park twin far tighter than the race board" {
+    let a = turn_on(park(), 8.0, 45.0, 0.0)
+    let b = turn_on(race(), 8.0, 45.0, 0.0)
+    assert b.radius > a.radius * 1.5
+    assert near(a.radius, 7.8 * cos(45.0 * RAD), 0.9)
+    assert near(b.radius, 13.5 * cos(45.0 * RAD), 1.2)
+}
+
+test "a narrower board is quicker from edge to edge" {
+    let wide = turn_on(board_new(11.5, 1.32, 1.0, true, Make { roll: 1.127 }), 8.0, 45.0, 0.0)
+    let slim = turn_on(board_new(11.5, 1.32, 1.0, true, Make { roll: 0.822 }), 8.0, 45.0, 0.0)
+    assert slim.edge_early > wide.edge_early * 1.1
+}
+
+test "camber stores spring for the next turn and a full rocker hardly any" {
+    let camber = turn_on(board_new(11.5, 1.32, 1.0, true, Make { pop: 1.0 }), 10.0, 50.0, 0.0)
+    let rocker = turn_on(board_new(11.5, 1.14, 1.0, true, Make { pop: 0.28, hold: 0.9 }), 10.0, 50.0, 0.0)
+    assert camber.camber > rocker.camber * 2.0
+}
+
+test "boots that reach the snow lever the edge out" {
+    let clear = turn_on(board_new(11.5, 1.32, 1.0, true, Make { boot_out: 76.0 }), 10.0, 62.0, 0.0)
+    let drags = turn_on(board_new(11.5, 1.32, 1.0, true, Make { boot_out: 54.0 }), 10.0, 62.0, 0.0)
+    assert drags.grip < clear.grip * 0.7
+}
+
+test "on ice the stiff race board rattles less and has more grip to spare than the soft twin" {
+    let a = turn_on(park(), 9.0, 38.0, 0.7)
+    let b = turn_on(race(), 9.0, 38.0, 0.7)
+    assert a.chatter > b.chatter + 0.05
+    assert b.spare > a.spare * 1.02
+    assert b.slip < a.slip
 }
 
 // --- Violent riding ---

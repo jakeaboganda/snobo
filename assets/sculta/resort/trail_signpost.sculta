@@ -1,0 +1,7 @@
+# The board is 1.9 x 1.1 m with its lower edge 1.3 m up; the app draws the text on sign_face. It reads from -Y.
+post_l = cyl(0.055, 3.2, segs=14, z0=-0.7) | move(-0.72, 0.06, 0) | mat("timber", color=(0.30, 0.20, 0.13), roughness=0.9)
+post_r = cyl(0.055, 3.2, segs=14, z0=-0.7) | move(0.72, 0.06, 0) | mat("timber", color=(0.30, 0.20, 0.13), roughness=0.9)
+board = box(1.98, 0.05, 1.18) | bevel(all, 0.012, segs=2) | move(0, -0.02, 1.85) | mat("timber", color=(0.30, 0.20, 0.13), roughness=0.9)
+sign_face = box(1.90, 0.006, 1.10) | move(0, -0.048, 1.85) | mat("sign_face", color=(0.95, 0.95, 0.95), roughness=0.55)
+cap = loft([(2.44, rect2d(2.06, 0.16, r=0.05, segs=4)), (2.50, rect2d(2.10, 0.22, r=0.08, segs=4)), (2.57, rect2d(2.00, 0.12, r=0.05, segs=4))]) | mat("snow", color=(0.93, 0.96, 1.0), roughness=0.9)
+smooth(35)

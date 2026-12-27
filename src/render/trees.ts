@@ -1,4 +1,6 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { attribute, dot, float, Fn, frontFacing, fwidth, If, log2, max, min, mix, normalGeometry, select, smoothstep, texture, uv, varying, vec2, vec3, vec4 } from '../rendering/tsl.ts';
+import type { Node } from './atmosphere.ts';
 import type { Biome } from '../resorts/types.ts';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
@@ -198,7 +200,16 @@ class Mesh {
 
 /** Snow piled round the base, so trees sit in the snow rather than on it. */
 function mound(r: number): THREE.BufferGeometry {
-  const g = new THREE.SphereGeometry(1, 14, 5, 0, TAU, 0, Math.PI / 2).scale(r, 0.42, r).translate(0, -0.02, 0);
+  const g = new THREE.SphereGeometry(1, 14, 5, 0, TAU, 0, Math.PI / 2);
+  const p = g.getAttribute('position'); const n = g.getAttribute('normal');
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i); const z = p.getZ(i);
+    const out = Math.hypot(x, z);
+    // Highest at the trunk, then well below the snow before its rim, so that no edge shows on a slope.
+    p.setXYZ(i, x * r, 0.26 * Math.exp(-((out / 0.42) ** 2)) - 0.75 * r * out * out * 0.62 - 0.02, z * r);
+    n.setXYZ(i, x * 0.35, 1, z * 0.35);
+  }
+  g.normalizeNormals();
   const uv = g.getAttribute('uv');
   for (let i = 0; i < uv.count; i++) uv.setXY(i, (DRIFT[0] + DRIFT[2]) / 2, (DRIFT[1] + DRIFT[3]) / 2);
   g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(uv.count * 3).fill(1), 3));
@@ -213,20 +224,32 @@ const soft = (p: THREE.Vector3) => p.clone().sub(CROWN).normalize().multiplyScal
  * Snow lying on whatever faces the sky, and boughs that stay green, not black, inside the crown. For the trees
  * themselves and for their photographs, so both look alike. Goes after the texture and vertex colour are applied.
  */
-export function laden(s: { vertexShader: string; fragmentShader: string }): void {
-  s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying float vSky;')
+export function laden(atlas: THREE.Texture, fuller: boolean): Node {
+  return Fn(() => {
+    const at: Node = uv();
+    const pic: Node = (texture(atlas, at) as Node).toVar();
+    // Keep leaves from thinning out as they shrink: smaller mip levels average their gaps in.
+    if (fuller) pic.a.assign(fullerAlpha(pic.a, at, 1024, 1024));
+    const c: Node = pic.rgb.mul(attribute('color', 'vec3')).toVar();
     // Trees only ever turn about the vertical, so this is the height of the world-space normal too.
-    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSky = normal.y;');
-  s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vSky;')
-    .replace('#include <color_fragment>', `#include <color_fragment>
-      // From below, the snow on a bough is only a dim glow behind its needles.
-      if (vMapUv.x > 0.5 && vMapUv.y > 0.5 && !gl_FrontFacing) diffuseColor.rgb *= vec3(0.24, 0.32, 0.31);
-      if (vMapUv.x < 0.5 && vMapUv.y > 0.5) {
-        float needle = dot(diffuseColor.rgb, vec3(0.4));
-        diffuseColor.rgb = max(diffuseColor.rgb, vec3(0.012, 0.026, 0.016)) + vec3(0.010, 0.020, 0.012);
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.74, 0.80, 0.88) * (0.72 + 6.0 * needle), (gl_FrontFacing ? 0.7 : 0.08) * smoothstep(0.35, 0.75, vSky));
-      }`);
+    const sky: Node = varying(normalGeometry.y);
+    If(at.y.greaterThan(0.5), () => {
+      If(at.x.greaterThan(0.5), () => {
+        // From below, the snow on a bough is only a dim glow behind its needles.
+        c.mulAssign(select(frontFacing, vec3(1), vec3(0.24, 0.32, 0.31)));
+      }).Else(() => {
+        const needle = dot(c, vec3(0.4)).toVar();
+        c.assign(max(c, vec3(0.012, 0.026, 0.016)).add(vec3(0.010, 0.020, 0.012)));
+        c.assign(mix(c, vec3(0.74, 0.80, 0.88).mul(needle.mul(6).add(0.72)), select(frontFacing, float(0.7), float(0.08)).mul(smoothstep(0.35, 0.75, sky))));
+      });
+    });
+    return vec4(c, pic.a);
+  })() as Node;
 }
+export const fullerAlpha = (a: Node, at: Node, w: number, h: number): Node => {
+  const texel: Node = fwidth(at).mul(vec2(w, h));
+  return min(1, a.mul(max(0, log2(max(max(texel.x, texel.y), 1e-4))).mul(0.32).add(1)));
+};
 
 interface Conifer {
   height: number;
@@ -381,12 +404,12 @@ export const CARD = { width: 6.4, height: 12.4, base: -0.5 } as const;
 const PX = 256;
 
 /** Photograph each tree from the side, so distant ones keep the same needles, snow and outline in two triangles. */
-export function photograph(renderer: THREE.WebGLRenderer, trees: readonly (THREE.BufferGeometry | null)[], atlas: THREE.Texture, target: THREE.WebGLRenderTarget): void {
+export function photograph(renderer: THREE.WebGPURenderer, trees: readonly (THREE.BufferGeometry | null)[], atlas: THREE.Texture, target: THREE.RenderTarget): void {
   const scene = new THREE.Scene();
   const cam = new THREE.OrthographicCamera(-CARD.width / 2, CARD.width / 2, CARD.height, 0, 0.1, 40);
   cam.position.set(0, CARD.base, 20);
-  const mat = new THREE.MeshBasicMaterial({ map: atlas, vertexColors: true, alphaTest: 0.4, side: THREE.DoubleSide, toneMapped: false });
-  mat.onBeforeCompile = laden;
+  const mat = new THREE.MeshBasicNodeMaterial({ alphaTest: 0.4, side: THREE.DoubleSide, toneMapped: false, fog: false });
+  mat.colorNode = laden(atlas, false);
   const mesh = new THREE.Mesh(trees.find((g) => g)!, mat);
   scene.add(mesh);
   const before = renderer.getRenderTarget();
@@ -418,8 +441,8 @@ export function photograph(renderer: THREE.WebGLRenderer, trees: readonly (THREE
   renderer.xr.enabled = enabled;
   mat.dispose();
 }
-export function photoTarget(count: number): THREE.WebGLRenderTarget {
-  return new THREE.WebGLRenderTarget(PX * count, PX * 2, { type: THREE.HalfFloatType, samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: 4 });
+export function photoTarget(count: number): THREE.RenderTarget {
+  return new THREE.RenderTarget(PX * count, PX * 2, { type: THREE.HalfFloatType, samples: 4, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, anisotropy: 4 });
 }
 
 /** Every shape a tree can have. The order is that of the pictures in the strip. */

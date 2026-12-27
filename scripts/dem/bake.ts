@@ -35,11 +35,22 @@ async function limited<T>(job: () => Promise<T>): Promise<T> {
 
 /** Fetch one tile, or null if GSI has no coverage there (404). Both outcomes are cached. */
 async function fetchTile(layer: string, z: number, x: number, y: number): Promise<Float32Array | null> {
-  const file = path.join(CACHE, layer, `${z}`, `${x}`, `${y}.png`);
+  const bytes = await tileBytes(layer, z, x, y, 'png');
+  if (bytes.length === 0) return null;
+  const png = decode(bytes);
+  if (png.depth !== 8 || png.channels < 3) throw new Error(`Unexpected PNG format in ${layer}/${z}/${x}/${y}`);
+  return decodeGsiTile(png.data, png.channels);
+}
+
+/** One square of the seamless aerial picture, or an empty buffer where there is none. */
+export const photoTile = (z: number, x: number, y: number): Promise<Buffer> => tileBytes('seamlessphoto', z, x, y, 'jpg');
+
+async function tileBytes(layer: string, z: number, x: number, y: number, ext: 'png' | 'jpg'): Promise<Buffer> {
+  const file = path.join(CACHE, layer, `${z}`, `${x}`, `${y}.${ext}`);
   let bytes = await readFile(file).catch(() => null);
   if (!bytes) {
     bytes = await limited(async () => {
-      const url = `${BASE}/${layer}/${z}/${x}/${y}.png`;
+      const url = `${BASE}/${layer}/${z}/${x}/${y}.${ext}`;
       for (let attempt = 0; ; attempt++) {
         try {
           const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
@@ -57,10 +68,7 @@ async function fetchTile(layer: string, z: number, x: number, y: number): Promis
     await writeFile(part, bytes);
     await rename(part, file);
   }
-  if (bytes.length === 0) return null;
-  const png = decode(bytes);
-  if (png.depth !== 8 || png.channels < 3) throw new Error(`Unexpected PNG format in ${file}`);
-  return decodeGsiTile(png.data, png.channels);
+  return bytes;
 }
 
 type Tick = () => void;

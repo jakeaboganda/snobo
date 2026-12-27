@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { describe, expect, it } from 'vitest';
 import { ReliefMap, reliefUniforms } from '../src/render/reliefMap.ts';
 import { ELBOW, figure, memory, Poser, stageOf, wedgeOf, type Act, type Figure } from '../src/render/figure.ts';
@@ -12,7 +12,7 @@ describe('snow as drawn', () => {
     const mountain = Mountain.create(COURSES[1], null);
     mountain.condition = condition;
     // Only the scrolling copy needs a real renderer, and it moves pictures, not numbers.
-    const renderer = { extensions: { has: () => true }, copyTextureToTexture: () => {} } as unknown as THREE.WebGLRenderer;
+    const renderer = { hasFeature: () => true, backend: { isWebGPUBackend: true, get: () => ({}) } } as unknown as THREE.WebGPURenderer;
     const map = new ReliefMap(mountain, reliefUniforms(), renderer);
     const { spline } = mountain;
     const r = noRelief();

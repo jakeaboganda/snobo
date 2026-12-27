@@ -1,13 +1,15 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { attribute, cameraViewMatrix, Fn, fwidth, length, mix, normalize, normalWorldGeometry, positionWorld, property, smoothstep, varying, vec2, vec3, vec4 } from '../rendering/tsl.ts';
 import type { SurfaceSample } from '../terrain/DemTerrainField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { PisteQuery, PisteSpline } from '../terrain/PisteSpline.ts';
 import { noise2 } from '../terrain/procedural.ts';
-import { atmospheric, NOISE, WOODS } from './atmosphere.ts';
+import { fbm, vnoise, woodsColor, woodsMask, type Node } from './atmosphere.ts';
 import type { ShadeMap } from './Forest.ts';
 import type { SnowGridUniforms } from './snowGrid.ts';
+import { photoWoods } from '../rendering/terrain/aerial.ts';
 import { patchGeometry, ReliefMap, reliefUniforms } from './reliefMap.ts';
-import { createSnowMaterial, type ShadeUniforms } from './snowMaterial.ts';
+import { createSnowMaterial, shadeUniforms } from './snowMaterial.ts';
 
 export const NEAR = 2;
 const TILE = 320;
@@ -18,7 +20,7 @@ const HALF = 230;
 /** What the rest of the renderer needs from the snow, however it is put together. */
 export interface Ground {
   readonly group: THREE.Group;
-  focus(renderer: THREE.WebGLRenderer, x: number, z: number): void;
+  focus(renderer: THREE.WebGPURenderer, x: number, z: number): void;
   lite: boolean;
   resurface(): void;
   setShade(map: ShadeMap): void;
@@ -29,8 +31,8 @@ export interface Ground {
 /** Chunked terrain: 2 m cells along the run, coarser away from it, with skirts hiding LOD seams. */
 export class TerrainMesh implements Ground {
   readonly group = new THREE.Group();
-  private readonly shade: ShadeUniforms = { uShade: { value: new THREE.DataTexture(new Uint8Array(4), 1, 1) }, uShadeBox: { value: new THREE.Vector4(0, 0, 1, 1) }, uShadeFar: { value: 1e9 } };
-  private readonly material: THREE.MeshStandardMaterial;
+  private readonly shade = shadeUniforms();
+  private readonly material: THREE.Material;
   /** Bumps around the rider, and the fine mesh that shows them. */
   private readonly bumps: ReliefMap;
   private readonly patch: THREE.Mesh;
@@ -40,7 +42,7 @@ export class TerrainMesh implements Ground {
   private batch: { mesh: THREE.BatchedMesh; ids: number[][]; now: number[] } | null = null;
   private readonly from = new THREE.Vector2(Infinity, 0);
 
-  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGLRenderer) {
+  constructor(private readonly mountain: Mountain, snow: SnowGridUniforms, renderer: THREE.WebGPURenderer) {
     const relief = reliefUniforms();
     this.material = createSnowMaterial(this.shade, snow, relief, false);
     this.bumps = new ReliefMap(mountain, relief, renderer);
@@ -75,7 +77,7 @@ export class TerrainMesh implements Ground {
   }
 
   /** Bring the bumps to where the rider is; `x`, `z` is the middle of what is worth showing in detail. */
-  focus(renderer: THREE.WebGLRenderer, x: number, z: number): void {
+  focus(renderer: THREE.WebGPURenderer, x: number, z: number): void {
     this.bumps.update(renderer, x, z);
     this.patch.visible = this.bumps.on;
     if (this.batch && this.from.distanceTo(new THREE.Vector2(x, z)) > 12) this.level(x, z);
@@ -341,31 +343,29 @@ export function createBackdrop(m: Mountain): THREE.Mesh {
   g.computeVertexNormals();
   // The same mountains with a quarter of the triangles, for a headset.
   g.userData.lite = (on: boolean) => { if (on) g.setDrawRange(fine, Infinity); else g.setDrawRange(0, fine); };
-  const mesh = new THREE.Mesh(g, atmospheric(new THREE.MeshLambertMaterial(), 'backdrop', (s) => {
-    s.vertexShader = s.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 aCover; varying vec3 vCover; varying vec3 vWorld;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCover = aCover; vWorld = position;');
-    s.fragmentShader = s.fragmentShader
-      .replace('#include <common>', `#include <common>\nvarying vec3 vCover; varying vec3 vWorld;${NOISE}${WOODS}`)
-      .replace('#include <color_fragment>', `
-        // The mesh cells are over 100 m wide, so forest edges, clearings and rock come from noise.
-        float big = fbm(vWorld.xz * 0.0045);
-        float fineFade = 1.0 - smoothstep(12.0, 60.0, length(fwidth(vWorld.xz)));
-        float fine = mix(0.5, vnoise(vWorld.xz * 0.055), fineFade);
-        float px = length(fwidth(vWorld.xz));
-        float forest = woodsMask(vWorld.xz, vCover.x * 0.8 + (big - 0.5) * 0.9, px);
-        float rock = smoothstep(0.45, 0.8, vCover.z + (big - 0.5) * 0.9 + (fine - 0.5) * 0.5);
-        vec3 ground = mix(vec3(0.88, 0.92, 0.98), woodsColor(vWorld.xz, px), forest * 0.92);
-        ground = mix(ground, vec3(0.27, 0.29, 0.33) * (0.7 + 0.6 * fine), rock * 0.7);
-        diffuseColor.rgb = mix(ground, vec3(0.05, 0.13, 0.24), smoothstep(0.4, 0.6, vCover.y));`)
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-        {
-          float e = 24.0;
-          float n0 = fbm(vWorld.xz * 0.006);
-          vec2 g = vec2(fbm((vWorld.xz + vec2(e, 0.0)) * 0.006) - n0, fbm((vWorld.xz + vec2(0.0, e)) * 0.006) - n0);
-          normal = normalize(normal + (viewMatrix * vec4(-g.x, 0.0, -g.y, 0.0)).xyz * 2.4 * (1.0 - vCover.y));
-        }`);
-  }));
+  const mat = new THREE.MeshLambertNodeMaterial();
+  const trees: Node = varying(attribute('aCover', 'vec3'));
+  const xz: Node = positionWorld.xz;
+  const lean: Node = property('vec3', 'ridge_normal');
+  mat.colorNode = Fn(() => {
+    // The mesh cells are over 100 m wide, so forest edges, clearings and rock come from noise.
+    const px = length(fwidth(xz)).toVar();
+    const big = fbm(xz.mul(0.0045)).toVar();
+    const fine = mix(0.5, vnoise(xz.mul(0.055)), smoothstep(12, 60, px).oneMinus()).toVar();
+    // Where the woods really are, from the aerial picture; from noise without one.
+    const photo: Node = photoWoods(xz).toVar();
+    const forest = mix(woodsMask(xz, trees.x.mul(0.8).add(big.sub(0.5).mul(0.9)), px), photo.x, photo.z);
+    const rock = smoothstep(0.45, 0.8, trees.z.add(big.sub(0.5).mul(0.9)).add(fine.sub(0.5).mul(0.5)));
+    const ground = mix(vec3(0.88, 0.92, 0.98).mul(mix(1, photo.y.mul(0.16).add(0.84), photo.z)), woodsColor(xz, px), forest.mul(0.92)).toVar();
+    ground.assign(mix(ground, vec3(0.27, 0.29, 0.33).mul(fine.mul(0.6).add(0.7)), rock.mul(0.7)));
+    const n0 = fbm(xz.mul(0.006)).toVar();
+    const gx = fbm(xz.add(vec2(24, 0)).mul(0.006)).sub(n0);
+    const gz = fbm(xz.add(vec2(0, 24)).mul(0.006)).sub(n0);
+    lean.assign(normalize(normalWorldGeometry.add(vec3(gx.negate(), 0, gz.negate()).mul(2.4).mul(trees.y.oneMinus()))));
+    return vec4(mix(ground, vec3(0.05, 0.13, 0.24), smoothstep(0.4, 0.6, trees.y)), 1);
+  })();
+  mat.normalNode = cameraViewMatrix.transformDirection(lean);
+  const mesh = new THREE.Mesh(g, mat);
   mesh.matrixAutoUpdate = false;
   return mesh;
 }

@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
 import { FirstPersonRig } from './FirstPersonRig.ts';
 

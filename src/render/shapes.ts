@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 
 /** Lettering on signs. */
 export const FONT = '"Barlow Semi Condensed", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", sans-serif';

@@ -11,8 +11,8 @@ import type { MenuRow } from './panels.ts';
 import { SCALES, type Vignette, type VrSettings } from './VrSession.ts';
 
 /** What the pause menu can change about the mountain. It takes effect with the next run. */
-export interface Plan { course: string; slope: SlopeCondition; crowd: Density | 'off' }
-export const samePlan = (a: Plan, b: Plan) => a.course === b.course && a.slope === b.slope && a.crowd === b.crowd;
+export interface Plan { course: string; slope: SlopeCondition; crowd: Density | 'off'; board: string }
+export const samePlan = (a: Plan, b: Plan) => a.course === b.course && a.slope === b.slope && a.crowd === b.crowd && a.board === b.board;
 
 const CROWD: Record<Density | 'off', string> = { off: 'Empty', quiet: 'Quiet weekday', normal: 'Normal', busy: 'Busy weekend', benchmark: 'Benchmark (250)' };
 const SHADES: Vignette[] = ['off', 'low', 'medium', 'strong'];
@@ -20,10 +20,14 @@ const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 /** The one after `v`, starting again at the end. */
 export function after<T>(list: readonly T[], v: T): T { return list[(list.indexOf(v) + 1) % list.length]; }
 
-export function settingRows(p: Plan, courses: readonly Course[], v: VrSettings, phone = 'Off'): MenuRow[] {
+/** The boards on the rack, as far as a menu needs to know them. */
+export type Quiver = readonly { id: string; name: string }[];
+
+export function settingRows(p: Plan, courses: readonly Course[], v: VrSettings, boards: Quiver, phone = 'Off'): MenuRow[] {
   return [
     { id: 'course', label: 'Training slope', value: courses.find((c) => c.id === p.course)?.title ?? '—' },
     { id: 'slope', label: 'Snow', value: CONDITIONS.find((c) => c.id === p.slope)!.name },
+    { id: 'board', label: 'Board', value: boards.find((b) => b.id === p.board)?.name ?? '—' },
     { id: 'crowd', label: 'Slope traffic', value: CROWD[p.crowd] },
     { id: 'control', label: 'Control', value: v.control === 'body' ? 'Lean your body' : 'Sticks and triggers' },
     { id: 'phone', label: 'Use Phone Camera (LAN)', value: phone },
@@ -35,10 +39,11 @@ export function settingRows(p: Plan, courses: readonly Course[], v: VrSettings, 
 }
 
 /** Move one setting on by one step. True when it was a setting at all. */
-export function change(id: string, p: Plan, courses: readonly Course[], v: VrSettings): boolean {
+export function change(id: string, p: Plan, courses: readonly Course[], v: VrSettings, boards: Quiver): boolean {
   switch (id) {
     case 'course': p.course = after(courses.map((c) => c.id), p.course); return true;
     case 'slope': p.slope = after(CONDITIONS.map((c) => c.id), p.slope); return true;
+    case 'board': p.board = after(boards.map((b) => b.id), p.board); return true;
     case 'crowd': p.crowd = after(['off', ...(Object.keys(DENSITY) as Density[])] as const, p.crowd); return true;
     case 'control': v.control = v.control === 'body' ? 'controller' : 'body'; return true;
     case 'vignette': v.vignette = after(SHADES, v.vignette); return true;

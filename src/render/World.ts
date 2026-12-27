@@ -1,27 +1,38 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
+import { spendOf, type Quality } from '../rendering/quality.ts';
 import type { RiderControlFrame, Stance } from '../input/types.ts';
 import type { RiderState } from '../physics/CarvingPhysics.ts';
-import type { BoardParams } from '../physics/boards.ts';
+import { ModelRegistry } from '../assets/ModelRegistry.ts';
+import type { BoardConfig } from '../board/config.ts';
 import type { SnowSource } from '../snow/SnowField.ts';
 import type { Mountain } from '../terrain/Mountain.ts';
 import type { AgentView } from '../traffic/riders.ts';
+import { airOf, blend, type Air, type Weather } from '../rendering/SkyPresets.ts';
+import { loadPhoto } from '../rendering/terrain/aerial.ts';
+import { openKit } from './kit.ts';
+import { Floods } from './Floods.ts';
+import { shadeFits } from './snowMaterial.ts';
 import { SURFACES } from '../terrain/surface.ts';
-import { createSky, shared } from './atmosphere.ts';
+import { aerialPerspective, createSky, shared } from './atmosphere.ts';
 import { Avatar } from './Avatar.ts';
 import { CameraRig } from './CameraRig.ts';
 import { Sun } from './cascades.ts';
 import { Crowd } from './Crowd.ts';
 import { LiftScenery, type LiftView } from './LiftScenery.ts';
 import { OpenTerrain } from './OpenTerrain.ts';
-import { createSnowfall, Spray } from './particles.ts';
-import { Pipeline } from './Pipeline.ts';
+import { createSnowfall, SNOWFALL, Spray, type AirSnow } from './particles.ts';
+import { ComputeSnowSystem } from '../rendering/particles/ComputeSnowSystem.ts';
+import { PostPipeline } from '../rendering/PostPipeline.ts';
+import type { Backend, Made } from '../rendering/RendererFactory.ts';
 import { Props } from './props.ts';
 import { SnowGrid } from './snowGrid.ts';
 import { SnowTrack } from './SnowTrack.ts';
+import type { Lighting } from '../terrain/courses.ts';
+import { BLUEBIRD } from '../terrain/lighting.ts';
 import { createBackdrop, TerrainMesh, type Ground } from './TerrainMesh.ts';
+import { AlpineWatch, type Readings } from '../xr/panels.ts';
 import type { VrSession } from '../xr/VrSession.ts';
 
-const RAD = Math.PI / 180;
 
 /** What the renderer needs from the rest of the resort. */
 export interface ResortView {
@@ -33,27 +44,29 @@ export interface ResortView {
 
 /** Owns the renderer and everything drawn for the current mountain. */
 export class World {
-  readonly renderer: THREE.WebGLRenderer;
+  readonly renderer: THREE.WebGPURenderer;
+  readonly backend: Backend;
   readonly scene = new THREE.Scene();
   readonly rig = new CameraRig();
   readonly avatar = new Avatar();
+  /** Worn in the first-person view. A headset brings its own. */
+  private readonly watch = new AlpineWatch();
+  readonly models: ModelRegistry;
   props: Props | null = null;
   private lifts: LiftScenery | null = null;
   private readonly crowd = new Crowd();
   private terrain: Ground | null = null;
   private track: SnowTrack | null = null;
-  private readonly spray = new Spray();
-  /** Snow thrown up by everyone else. */
-  private readonly thrown = new Spray();
+  /** Everything thrown or blown through the air. */
+  readonly air: AirSnow;
   private readonly snowfall = createSnowfall();
   private readonly sun = new Sun();
   private readonly hemi = new THREE.HemisphereLight('#cfe2fa', '#c9d8ea', 1);
-  private readonly fog = new THREE.FogExp2('#ffffff', 0.0001);
   private readonly sky = createSky();
-  private readonly pipeline: Pipeline;
+  private readonly pipeline: PostPipeline;
   private readonly pmrem: THREE.PMREMGenerator;
-  /** One small reflection map per course, reused when the rider comes back to it. */
-  private readonly skies = new Map<string, THREE.Texture>();
+  /** What shiny things reflect. One map, drawn anew for each sky: with another texture every material would be built again. */
+  private reflection: THREE.CubeRenderTarget | null = null;
   private backdrop: THREE.Mesh | null = null;
   private readonly sunDir = shared.uSunDir.value;
   private readonly pos = new THREE.Vector3();
@@ -71,26 +84,21 @@ export class World {
   private courseId = '';
   private readonly grid: SnowGrid;
 
-  constructor(canvas: HTMLCanvasElement, field: SnowSource) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-    this.grid = new SnowGrid(field, this.renderer);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.86;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
-    this.renderer.info.autoReset = false;
-    this.pipeline = new Pipeline(this.renderer, this.scene, this.rig.camera);
-    this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.fog = this.fog;
+  constructor({ renderer, backend }: Made, field: SnowSource) {
+    this.renderer = renderer;
+    this.backend = backend;
+    this.grid = new SnowGrid(field, renderer);
+    this.air = backend === 'WebGPU' ? new ComputeSnowSystem(renderer) : new Spray();
+    this.models = new ModelRegistry(import.meta.env.BASE_URL, renderer);
+    this.ready = openKit(this.models);
+    // The plain shapes stay if a model cannot be fetched.
+    this.avatar.wear(this.models).catch((e: Error) => console.warn(`Riding with the simple gear: ${e.message}`));
+    this.pipeline = new PostPipeline(renderer, this.scene, this.rig.camera);
+    this.pmrem = new THREE.PMREMGenerator(renderer);
+    this.scene.fogNode = aerialPerspective();
     this.sun.addTo(this.scene);
-    this.scene.add(this.sky, this.hemi, this.avatar.root, this.crowd.group, this.spray.points, this.thrown.points, this.snowfall);
+    this.scene.add(this.sky.mesh, this.hemi, this.avatar.root, this.watch.mesh, this.crowd.group, ...this.air.objects, this.snowfall);
     window.addEventListener('resize', () => this.resize());
-    // three.js re-uploads everything else after the GPU resets, but rendered reflections must be redrawn.
-    canvas.addEventListener('webglcontextrestored', () => {
-      this.skies.clear();
-      this.props?.forest.capture(this.renderer);
-      if (this.courseId) this.reflectSky(this.courseId);
-    });
     this.resize();
   }
 
@@ -107,24 +115,17 @@ export class World {
     const h = window.innerHeight;
     this.renderer.setPixelRatio(this.pixelRatio);
     this.renderer.setSize(w, h, false);
-    this.pipeline.resize(w, h, this.pixelRatio);
     this.rig.camera.aspect = w / h;
     // Centre the scene in the space beside the menu panel.
     if (this.panelWidth > 0 && w - this.panelWidth > 200) this.rig.camera.setViewOffset(w, h, -this.panelWidth / 2, 0, w, h);
     else this.rig.camera.clearViewOffset();
     this.rig.camera.updateProjectionMatrix();
-    const scale = (h * this.pixelRatio) / (2 * Math.tan((this.rig.camera.fov * RAD) / 2));
-    this.grains(scale);
-  }
-
-  /** Pixels a one metre wide snowflake covers one metre away. */
-  private grains(scale: number): void {
-    for (const p of [this.spray, this.thrown]) p.material.uniforms.uScale.value = scale;
-    (this.snowfall.material as THREE.ShaderMaterial).uniforms.uScale.value = scale;
   }
 
   private thin(): void {
-    const on = !!this.vr;
+    const on = !!this.vr || this.lite;
+    this.sun.wide = !on;
+    shared.uLite.value = on ? 1 : 0;
     if (this.terrain) this.terrain.lite = on;
     if (this.props) this.props.lite = on;
     if (this.lifts) this.lifts.lite = on;
@@ -140,9 +141,7 @@ export class World {
     if (this.vr) this.scene.remove(this.vr.rig);
     this.vr = vr;
     if (vr) this.scene.add(vr.rig);
-    this.sun.wide = !vr;
     this.crowd.stereo = !!vr;
-    shared.uLite.value = vr ? 1 : 0;
     this.thin();
     this.sun.refresh();
     this.rig.cut();
@@ -171,71 +170,132 @@ export class World {
       this.backdrop.geometry.dispose();
       (this.backdrop.material as THREE.Material).dispose();
     }
-    const l = m.course.lighting;
-    this.fog.color.set(l.fog);
-    this.fog.density = l.fogDensity;
-    this.sky.material.uniforms.uTop.value.set(l.skyTop);
-    this.sky.material.uniforms.uHorizon.value.set(l.skyHorizon);
-    this.sky.material.uniforms.uGlow.value = l.snowfall ? 0 : 1;
-    this.sky.material.uniforms.uOvercast.value = l.snowfall ? 1 : 0;
-    shared.uClear.value = l.snowfall ? 0 : 1;
-    shared.uHaze.value.set(l.snowfall ? l.fog : l.sunColor);
     shared.uHazeBase.value = m.network ? Math.min(...m.network.pieces.map((p) => m.field.getHeightAt(m.spline.xs[p.hi], m.spline.zs[p.hi]))) : m.field.getHeightAt(m.spline.xs[m.spline.count - 1], m.spline.zs[m.spline.count - 1]);
-    this.sun.set(l.sunColor, l.sunIntensity * (l.snowfall ? 0.92 : 1.3));
-    this.hemi.intensity = l.ambient * (l.snowfall ? 0.5 : 0.2);
-    // Under cloud the light is neutral; under clear sky it is blue from above.
-    this.hemi.color.set(l.snowfall ? '#e9ecee' : '#cfe2fa');
-    this.hemi.groundColor.set(l.snowfall ? '#dde1e6' : '#c9d8ea');
-    const az = l.sunAzimuth * RAD;
-    const el = l.sunElevation * RAD;
-    this.sunDir.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
-    this.snowfall.visible = l.snowfall > 0;
+    this.lighting = m.course.lighting;
+    this.weather ??= m.course.lighting.snowfall ? 'storm' : 'bluebird';
+    this.from = this.to = airOf(this.weather, this.lighting);
+    this.turn = 1;
+    this.breathe(this.to);
+    this.baked.copy(this.sunDir);
+    shadeFits.value = 1;
+    if (this.floods) { this.scene.remove(this.floods.group, this.floods.lamps); this.floods.dispose(); }
+    this.floods = new Floods(m);
+    this.scene.add(this.floods.group, this.floods.lamps);
 
     this.terrain = new (m.network ? OpenTerrain : TerrainMesh)(m, this.grid.uniforms, this.renderer);
     this.grid.uniforms.uIce.value = SURFACES[m.course.surface].ice;
     this.backdrop = createBackdrop(m);
+    void loadPhoto(m.procedural ? undefined : m.projection?.origin, { x: (m.field.minX + m.field.maxX) / 2, z: (m.field.minZ + m.field.maxZ) / 2 }, this.renderer);
     this.props = new Props(m, this.renderer, this.sunDir);
     this.lifts = new LiftScenery(m);
-    this.track = new SnowTrack((x, z) => this.terrain!.renderedHeight(x, z), this.fog, this.grid.uniforms);
+    this.track = new SnowTrack((x, z) => this.terrain!.renderedHeight(x, z), this.grid.uniforms);
     this.scene.add(this.terrain.group, this.backdrop, this.props.group, this.lifts.group, this.track.mesh);
-    if (this.vr) this.thin();
+    this.thin();
     this.terrain.setShade(this.props.shade);
     // The sky is the same over all runs of a resort.
     this.courseId = m.area?.slug ?? m.course.id;
-    this.reflectSky(this.courseId);
-    this.pipeline.compile(this.scene, this.rig.camera);
+    this.reflectSky();
+  }
+
+  private lite = false;
+
+  /** Set what the picture may cost. */
+  setQuality(q: Quality): void {
+    const s = spendOf(q);
+    this.pixelRatio = Math.min(window.devicePixelRatio, s.pixels);
+    this.pipeline.shadeOn = s.shade;
+    this.pipeline.bloomOn = s.bloom;
+    this.speedBlur = s.blur;
+    this.lite = s.lite;
+    this.slow = 0;
+    this.thin();
+    this.resize();
+  }
+
+  /** Off for people it makes queasy, and at low quality. */
+  speedBlur = true;
+
+  /** Settled once the models of lifts and buildings are here, or known to be missing. */
+  readonly ready: Promise<void>;
+
+  // --- Weather
+  private weather: Weather | null = null;
+  private lighting: Lighting = BLUEBIRD;
+  private from: Air = airOf('bluebird', BLUEBIRD);
+  private to: Air = this.from;
+  /** How far the sky has slid from `from` to `to`, and how long that takes in all, seconds. */
+  private turn = 1;
+  private slide = 1;
+  private halfway = false;
+  private power = 0;
+  private floods: Floods | null = null;
+  private readonly baked = new THREE.Vector3();
+
+  get weatherNow(): Weather { return this.weather ?? 'bluebird'; }
+
+  /** Change the sky, at once or over some seconds. */
+  setWeather(w: Weather, seconds = 0): void {
+    if (w === this.weather && this.turn >= 1) return;
+    this.weather = w;
+    this.from = this.turn >= 1 ? this.to : blend(this.from, this.to, this.turn);
+    this.to = airOf(w, this.lighting);
+    this.turn = seconds > 0 ? 0 : 1;
+    this.slide = Math.max(0.01, seconds);
+    this.halfway = false;
+    if (this.turn === 1) { this.breathe(this.to); if (this.courseId) this.reflectSky(); }
+  }
+
+  private age(dt: number): void {
+    if (this.turn >= 1) return;
+    this.turn = Math.min(1, this.turn + dt / this.slide);
+    const k = this.turn * this.turn * (3 - 2 * this.turn);
+    this.breathe(blend(this.from, this.to, k));
+    // Reflections cost a few milliseconds to redraw: once on the way, once at the end.
+    if (!this.halfway && k > 0.5) { this.halfway = true; this.reflectSky(); }
+    if (this.turn === 1) this.reflectSky();
+  }
+
+  private breathe(a: Air): void {
+    const u = this.sky.uniforms;
+    shared.uFog.value.copy(a.fog); shared.uFogDensity.value = a.density;
+    shared.uClear.value = a.clear; shared.uDay.value = a.day;
+    shared.uHaze.value.copy(a.clear > 0.5 ? a.sunColor : a.fog);
+    u.uTop.value.copy(a.top); u.uHorizon.value.copy(a.horizon); u.uGlow.value = a.glow; u.uOvercast.value = a.overcast; u.uNight.value = a.night;
+    this.sunDir.copy(a.sun);
+    this.sun.set(a.sunColor, a.sunPower);
+    this.hemi.intensity = a.ambient; this.hemi.color.copy(a.sky); this.hemi.groundColor.copy(a.ground);
+    this.scene.environmentIntensity = a.reflect;
+    this.renderer.toneMappingExposure = a.exposure;
+    this.snowfall.count = Math.round(SNOWFALL * a.snowing);
+    this.snowfall.visible = a.snowing > 0.01;
+    this.power = a.floods;
+    if (this.air instanceof ComputeSnowSystem) this.air.wind.value = 0.22 + 0.68 * a.overcast;
+    shadeFits.value = Math.min(1, Math.max(0, (this.baked.dot(a.sun) - 0.985) / 0.012));
   }
 
   /** Helmet, goggles and board reflect the current sky. */
-  private reflectSky(id: string): void {
-    const known = this.skies.get(id);
-    if (known) return this.mirror(known);
+  private reflectSky(): void {
     const scene = new THREE.Scene();
-    this.sky.position.set(0, 0, 0);
-    scene.add(this.sky);
-    this.sky.material.uniforms.uPhoto.value = 1;
-    const { texture } = this.pmrem.fromScene(scene, 0.02, 1, 30000);
-    this.scene.add(this.sky);
-    this.sky.material.uniforms.uPhoto.value = 0;
-    this.skies.set(id, texture);
-    this.mirror(texture);
-  }
-
-  private mirror(sky: THREE.Texture): void {
-    this.avatar.setEnvironment(sky);
+    this.sky.mesh.position.set(0, 0, 0);
+    scene.add(this.sky.mesh);
+    this.sky.uniforms.uPhoto.value = 1;
+    const target = this.pmrem.fromScene(scene, 0.02, 1, 30000, { renderTarget: this.reflection }) as THREE.CubeRenderTarget;
+    this.scene.add(this.sky.mesh);
+    this.sky.uniforms.uPhoto.value = 0;
+    if (target === this.reflection) return;
+    this.reflection = target;
+    this.avatar.setEnvironment(target.texture);
     // Everything outdoors is lit by the sky it stands under: blue from above, snow-white from below.
-    this.scene.environment = sky;
-    this.scene.environmentIntensity = this.sky.material.uniforms.uOvercast.value ? 0.55 : 0.5;
+    this.scene.environment = target.texture;
   }
 
-  setBoard(b: BoardParams): void { this.avatar.setBoard(b); }
+  setBoard(b: BoardConfig): void { this.avatar.setBoard(b); }
 
   resetRun(): void {
     this.avatar.reset();
     this.terrain?.resurface();
     this.track?.reset();
-    this.spray.reset();
-    this.thrown.reset();
+    this.air.reset();
     this.rig.cut();
     this.sun.refresh();
   }
@@ -245,7 +305,7 @@ export class World {
     this.track?.update(s, edgeLength, stance === 'regular' ? 1 : -1);
   }
 
-  render(s: RiderState, c: RiderControlFrame, stance: Stance, waistFold: number, dt: number, resort: ResortView | null = null): void {
+  render(s: RiderState, c: RiderControlFrame, stance: Stance, waistFold: number, dt: number, resort: ResortView | null = null, readings: Readings | null = null): void {
     if (!this.terrain) return;
     this.time += dt;
     const height = (x: number, z: number) => this.terrain!.renderedHeight(x, z);
@@ -274,26 +334,36 @@ export class World {
       vr.place(this.rig.eyes, s, dt);
       this.avatar.holdHands(vr.hands(stance, dt), dt);
       vr.wear(this.avatar.wrist());
-      const eye = this.renderer.xr.getCamera().cameras[0];
-      this.grains(eye?.viewport ? (eye.viewport.w * eye.projectionMatrix.elements[5]) / 2 : 900);
     } else { this.rig.eyes.front.copy(this.avatar.facing); this.avatar.holdHands([null, null], dt); this.rig.update(s, this.pos, this.eye, height, dt, first); }
     this.rig.camera.getWorldPosition(this.seen);
     this.avatar.setFirstPerson(first);
-    this.spray.update(s, dt, SURFACES[s.surface].depth);
+    const { watch } = this;
+    watch.mesh.visible = first && !vr && !!readings;
+    if (watch.mesh.visible) {
+      watch.strap(this.avatar.wrist(), this.seen, new THREE.Vector3(1, 0, 0).applyQuaternion(this.rig.camera.quaternion));
+      watch.show(readings!, this.time);
+    }
+    this.air.ride(s, dt, SURFACES[s.surface].depth);
     this.props?.update(this.time, this.seen);
     this.people(resort, height, dt);
-    this.sky.position.copy(this.seen);
+    this.sky.mesh.position.copy(this.seen);
     shared.uTime.value = this.time;
+    this.age(dt);
+    this.floods?.update(this.pos, this.power);
+    this.props?.glow(this.power);
     this.sun.follow(this.pos, this.ahead, this.sunDir);
-    if (this.snowfall.visible) {
-      const u = (this.snowfall.material as THREE.ShaderMaterial).uniforms;
-      u.uTime.value = this.time;
-      u.uCam.value.copy(this.seen);
-    }
     this.grid.sync(this.renderer, s.x, s.z);
     this.renderer.info.reset();
     // Post-processing works on one flat picture. A headset is drawn straight to its two eyes.
-    if (vr) this.renderer.render(this.scene, this.rig.camera); else this.pipeline.render();
+    if (vr) this.renderer.render(this.scene, this.rig.camera); else {
+      const { pipeline } = this;
+      // From 55 km/h the world begins to streak past. Nothing streaks while the picture stands still.
+      const fast = Math.min(1, Math.max(0, (s.speed - 15.3) / 14));
+      pipeline.rush.value = dt > 0 && this.speedBlur ? fast * 0.85 : 0;
+      pipeline.rider.value = first ? 1.2 : this.seen.distanceTo(this.pos);
+      pipeline.shafts.value = shared.uClear.value * Math.max(0, 1 - this.sunDir.y * 1.7);
+      pipeline.render(this.sunDir);
+    }
     this.track?.flushed();
   }
 
@@ -313,18 +383,18 @@ export class World {
       if (dt > 0 && distance < 60 && a.speed > 1) {
         const thrown = a.act === 'tumble' ? 1 : Math.min(1, a.slip / 40 + a.crud * 0.4) * Math.min(1, a.speed / 5);
         // Going down throws up a burst; sliding afterwards only a trail.
-        this.thrown.puff(x, y + a.lift, z, a.vx, a.vz, a.act === 'tumble' && a.t < 0.5 ? 2.2 : thrown, a.id % 2 ? 1 : -1, a.lift > 0.05 ? 0 : dt);
+        this.air.puff(x, y + a.lift, z, a.vx, a.vz, a.act === 'tumble' && a.t < 0.5 ? 2.2 : thrown, a.id % 2 ? 1 : -1, a.lift > 0.05 ? 0 : dt);
       }
     }
     this.lifts?.update(resort?.lift ?? { time: 600 + this.time, seed: 1, leg: -1, chair: 0, aboard: false, bar: 0, swingA: 0, swingB: 0, gate: 0 }, eye, crowd, height);
     crowd.end(agents.length);
-    this.thrown.advance(dt);
+    this.air.step(dt, eye, height);
   }
 
   /** A burst of snow where two riders meet. */
   burst(x: number, z: number, vx: number, vz: number, strength: number): void {
     const y = this.terrain?.renderedHeight(x, z) ?? 0;
-    for (let i = 0; i < 10; i++) this.thrown.puff(x, y, z, vx, vz, strength, i % 2 ? 1 : -1, 0.05);
+    for (let i = 0; i < 10; i++) this.air.puff(x, y, z, vx, vz, strength, i % 2 ? 1 : -1, 0.05);
   }
 
   /** Trade contact shading, bloom, then resolution, for frame rate when the GPU cannot hold 60 FPS. */

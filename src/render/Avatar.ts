@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import * as THREE from 'three/webgpu';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { RiderControlFrame, Stance } from '../input/types.ts';
@@ -6,6 +6,11 @@ import { RISE_TIME, type Binding, type RiderState } from '../physics/CarvingPhys
 import { athletic, bend, elbowPole, withinReach } from './armIk.ts';
 import { fuse } from './bake.ts';
 import { B, BONES, bindingShape, bootShape, clothe, fabricBump, gloveShape, headShapes, outfit, panels, REST_INVERSE } from './body.ts';
+import type { ModelRegistry } from '../assets/ModelRegistry.ts';
+import { DEFAULT_BOARD_CONFIG, type BoardConfig } from '../board/config.ts';
+import { DECK_THICK, mounts } from '../board/deck.ts';
+import { fabricNormal } from './fabric.ts';
+import { Deck, gearMaterials, meshes } from './gear.ts';
 import { J, JOINTS, Ragdoll, Spring } from './bodyPhysics.ts';
 
 const V = THREE.Vector3;
@@ -15,8 +20,11 @@ const THIGH = 0.45;
 const SHIN = 0.45;
 const UPPER_ARM = 0.29;
 const FOREARM = 0.27;
-const STANCE_HALF = 0.27;
+/** The models look along -z, the rider's own parts along +x. */
+const AHEAD = -Math.PI / 2;
 const UP = new V(0, 1, 0);
+/** Shape of a mesh that only carries others. */
+const nothing = () => new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(9), 3)).setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array(9), 3)).setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(9), 3));
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 const smooth = (t: number) => { const k = clamp(t, 0, 1); return k * k * (3 - 2 * k); };
 
@@ -35,6 +43,12 @@ export class Avatar {
   private readonly board: THREE.Mesh;
   private readonly boots: THREE.Mesh[] = [];
   private readonly bindings: THREE.Mesh[] = [];
+  /** Half the distance between the feet, and how each stands on the board. */
+  private half = 0.27;
+  private config: BoardConfig = DEFAULT_BOARD_CONFIG;
+  private deck: Deck | null = null;
+  /** Named places where gear hangs, so that other models can be put there. */
+  readonly sockets: Record<'headSocket' | 'spineBackSocket' | 'leftWristSocket' | 'boardRoot' | 'bindingFrontSocket' | 'bindingRearSocket' | 'handSocketL' | 'handSocketR', THREE.Object3D>;
   private readonly hands: THREE.Mesh[] = [];
   private readonly cuffs: THREE.Mesh[] = [];
   private readonly chest = new THREE.Group();
@@ -46,12 +60,12 @@ export class Avatar {
   /** Jacket without collar and hood, seen by its wearer. */
   private readonly torso: THREE.SkinnedMesh;
   /** Draws nothing but still throws a shadow: what sits too close to the wearer's own eyes. */
-  private readonly lined = new THREE.MeshPhysicalMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30', side: THREE.DoubleSide });
+  private readonly lined = new THREE.MeshPhysicalNodeMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30', side: THREE.DoubleSide });
   private readonly unseen = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
   private readonly worn = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
   private firstPerson = false;
   private readonly mat = {
-    jacket: new THREE.MeshPhysicalMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30' }),
+    jacket: new THREE.MeshPhysicalNodeMaterial({ roughness: 0.72, sheen: 1, sheenRoughness: 0.72, sheenColor: '#5a3a30' }),
     pants: new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.82, sheen: 1, sheenRoughness: 0.72, sheenColor: '#3a4450' }),
     boot: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }),
     glove: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.65 }),
@@ -96,7 +110,7 @@ export class Avatar {
   constructor() {
     const fabric = fabricBump();
     for (const m of [this.mat.jacket, this.mat.pants, this.mat.pack]) { m.bumpMap = fabric; m.bumpScale = 1.3; }
-    this.mat.jacket.onBeforeCompile = (sh) => panels(sh);
+    this.mat.jacket.colorNode = panels();
     this.lined.bumpMap = fabric; this.lined.bumpScale = 1.3;
     this.board = new THREE.Mesh(boardGeometry(), this.mat.board);
     this.root.add(this.board);
@@ -110,8 +124,7 @@ export class Avatar {
     };
     this.jacket = wear(clothes.jacket, this.mat.jacket);
     // Lined, so that looking down the open collar shows cloth and not the trousers.
-    this.lined.onBeforeCompile = (sh) => panels(sh, true);
-    this.lined.customProgramCacheKey = () => 'own-sleeves';
+    this.lined.colorNode = panels(true);
     this.torso = wear(clothes.torso, this.lined);
     this.torso.visible = false;
     wear(clothes.pants, this.mat.pants);
@@ -135,13 +148,15 @@ export class Avatar {
     this.mat.accent.side = this.mat.dark.side = THREE.DoubleSide;
     // A pack and its straps make shoulder twist easy to read from behind.
     const strap = (z: number) => new THREE.TorusGeometry(0.158, 0.014, 6, 24, Math.PI * 1.15).rotateZ(-0.35).scale(1, 1.18, 2).translate(-0.004, 0.0, z);
-    this.chest.add(new THREE.Mesh(mergeGeometries([new RoundedBoxGeometry(0.13, 0.36, 0.25, 4, 0.05).translate(-0.2, -0.03, 0), strap(-0.098).toNonIndexed(), strap(0.098).toNonIndexed()]), this.mat.pack));
+    this.straps = new THREE.Mesh(mergeGeometries([strap(-0.098), strap(0.098)]), this.mat.pack);
+    this.chest.add(this.straps, new THREE.Mesh(new RoundedBoxGeometry(0.13, 0.36, 0.25, 4, 0.05).translate(-0.2, -0.03, 0), this.mat.pack));
     const tag = (z: number) => ({ geometry: new RoundedBoxGeometry(0.02, 0.026, 0.1, 2, 0.006).translate(-0.262, z * 1.6 - 0.05, 0), color: dark });
     this.chest.add(new THREE.Mesh(fuse([{ geometry: new RoundedBoxGeometry(0.05, 0.16, 0.19, 3, 0.022).translate(-0.262, -0.08, 0), color: accent }, tag(-0.075), tag(0.075)]), this.mat.boot));
     const h = headShapes();
     this.head.add(new THREE.Mesh(h.helmet, this.mat.helmet), new THREE.Mesh(h.face, this.mat.face), new THREE.Mesh(h.frame, this.mat.dark), new THREE.Mesh(h.lens, this.mat.lens));
     this.head.add(new THREE.Mesh(h.strap, this.mat.accent));
     this.root.add(this.chest, this.head);
+    this.sockets = { headSocket: this.head, spineBackSocket: this.chest, leftWristSocket: this.cuffs[0], boardRoot: this.board, bindingFrontSocket: this.bindings[0], bindingRearSocket: this.bindings[1], handSocketL: this.hands[0], handSocketR: this.hands[1] };
     this.root.traverse((o) => {
       if (!(o instanceof THREE.Mesh)) return;
       o.castShadow = o !== this.torso;
@@ -227,7 +242,7 @@ export class Avatar {
     const nose = new V(s.fx, s.fy, s.fz);
     const at = (x: number, h: number, f: number) => new V(s.x, y, s.z).addScaledVector(right, x).addScaledVector(up, h).addScaledVector(nose, f);
     const front = j[J.ankle0].clone();
-    this.boardAt = front.clone().addScaledVector(nose, -STANCE_HALF);
+    this.boardAt = front.clone().addScaledVector(nose, -this.half);
     let toes = nose.clone().multiplyScalar(0.85).addScaledVector(right, toe * 0.5).normalize();
     if (s.binding === 'skate') {
       // Plant beside the front foot, drive back, then swing through clear of the snow.
@@ -293,7 +308,7 @@ export class Avatar {
     const nose = f.clone().multiplyScalar(0.82).addScaledVector(r, lead * 0.5).addScaledVector(UP, 0.12).normalize();
     const deck = UP.clone().addScaledVector(nose, -UP.dot(nose)).normalize();
     posed.board.copy(Avatar.frame(deck, nose.clone().negate()));
-    this.boardAt = j[J.ankle0].clone().addScaledVector(nose, -STANCE_HALF);
+    this.boardAt = j[J.ankle0].clone().addScaledVector(nose, -this.half);
     this.rearQ.copy(Avatar.boot(f, UP));
     const gaze = f.clone().multiplyScalar(Math.cos(look)).addScaledVector(r, Math.sin(look)).addScaledVector(UP, -0.15);
     posed.head.copy(Avatar.frame(UP, new V().crossVectors(gaze, UP)));
@@ -364,7 +379,7 @@ export class Avatar {
     const board = Avatar.frame(boardUp, nose.clone().negate());
 
     const [ax, ay] = deck(0, 0.2);
-    const ankles = [STANCE_HALF, -STANCE_HALF].map((f) => at(ax, ay, f));
+    const ankles = [this.half, -this.half].map((f) => at(ax, ay, f));
     // Hips open toward the nose a little and roll with the pressure between the feet.
     const hipTurn = 0.22 * toe - clamp(s.yawRate * 0.05, -0.12, 0.12);
     const pelvis = at(hipX, hipY, fore);
@@ -501,13 +516,14 @@ export class Avatar {
     const j = this.joints;
     const boardUp = UP.clone().applyQuaternion(this.boardQ);
     const mid = this.boardAt ?? j[J.ankle0].clone().add(j[J.ankle1]).multiplyScalar(0.5);
-    this.board.position.copy(mid).addScaledVector(boardUp, -0.2);
+    this.board.position.copy(mid).addScaledVector(boardUp, -0.2).addScaledVector(new V(0, 0, 1).applyQuaternion(this.boardQ), -this.config.setbackMm / 1000);
     this.board.quaternion.copy(this.boardQ);
+    const feet = mounts({ ...this.config, stance: toe > 0 ? 'regular' : 'goofy' });
     for (let i = 0; i < 2; i++) {
       this.boots[i].position.copy(j[i]).addScaledVector(boardUp, -0.18);
-      this.boots[i].quaternion.copy(this.boardQ).multiply(new THREE.Quaternion().setFromAxisAngle(UP, (toe > 0 ? 0 : Math.PI) + (i ? -1 : 1) * toe * 0.26));
+      this.boots[i].quaternion.copy(this.boardQ).multiply(new THREE.Quaternion().setFromAxisAngle(UP, (toe > 0 ? 0 : Math.PI) + feet[i].turn));
       this.bindings[i].quaternion.copy(this.boots[i].quaternion);
-      this.bindings[i].position.copy(this.board.position).addScaledVector(boardUp, 0.02).addScaledVector(new V(0, 0, 1).applyQuaternion(this.boardQ), i ? STANCE_HALF : -STANCE_HALF);
+      this.bindings[i].position.copy(this.board.position).addScaledVector(boardUp, 0.02).addScaledVector(new V(0, 0, 1).applyQuaternion(this.boardQ), feet[i].z);
       if (i && this.boardAt) this.boots[i].quaternion.copy(this.rearQ);
     }
     const pelvis = j[J.hip0].clone().add(j[J.hip1]).multiplyScalar(0.5);
@@ -534,10 +550,68 @@ export class Avatar {
     this.head.quaternion.copy(this.headQ);
   }
 
-  /** Longer boards look longer; the race board is also narrower. */
-  setBoard(b: { effectiveEdgeLength: number; sidecutRadius: number }): void {
-    this.board.scale.set(b.sidecutRadius > 13 ? 0.88 : 1, 1, (b.effectiveEdgeLength * 0.55 + 0.94) / 1.58);
+  /** Ride another board: deck, stance and angles all follow. */
+  setBoard(c: BoardConfig): void {
+    this.config = c;
+    this.half = c.stanceWidthCm / 200;
+    void this.deck?.set(c);
   }
+
+  /** Shell cloth with its ripstop, creases and seams. */
+  private weaveCloth(renderer: THREE.WebGPURenderer): void {
+    const cloth = fabricNormal(renderer);
+    for (const [m, much] of [[this.mat.jacket, 0.8], [this.lined, 0.8], [this.mat.pants, 0.9], [this.mat.pack, 0.45]] as const) {
+      m.bumpMap = null;
+      m.normalMap = cloth;
+      m.normalScale.setScalar(much);
+      m.sheen = 0.62;
+      m.needsUpdate = true;
+    }
+  }
+
+  /** Trade the plain shapes for the modelled gear, once it has arrived. Until then the rider wears the plain ones. */
+  async wear(models: ModelRegistry): Promise<void> {
+    this.weaveCloth(models.renderer);
+    const mats = gearMaterials();
+    const deck = new Deck(models, mats);
+    const [feet, helmet, pack] = await Promise.all([models.get('bindings_and_boots', ['binding_front', 'binding_rear']), models.get('helmet_goggles'), models.get('daypack'), deck.set(this.config)]);
+    const swap = (at: THREE.Mesh, list: THREE.Mesh[], y: number) => {
+      at.geometry = nothing();
+      at.castShadow = false;
+      const g = new THREE.Group();
+      g.position.y = y;
+      g.add(...list);
+      at.add(g);
+    };
+    this.board.geometry = nothing();
+    this.board.add(deck.group);
+    this.deck = deck;
+    const SOFT = ['boot', 'sole', 'lace', 'trim'];
+    [this.boots, this.bindings].forEach((set, k) => set.forEach((m, i) => {
+      const part = i ? 'binding_rear' : 'binding_front';
+      const names = [...feet.get(part)!.surfaces.keys()].filter((n) => SOFT.includes(n) === (k === 0));
+      swap(m, meshes(feet, part, mats, names, { strap: 'binding_strap' }), DECK_THICK - 0.02);
+    }));
+    const face = this.head.children.find((c) => (c as THREE.Mesh).material === this.mat.face);
+    const dressed = (into: THREE.Group, list: THREE.Mesh[], keep: THREE.Object3D | undefined, at: V3) => {
+      for (const c of [...into.children]) if (c !== keep) { into.remove(c); (c as THREE.Mesh).geometry?.dispose(); }
+      const g = new THREE.Group();
+      g.rotation.y = AHEAD;
+      g.position.copy(at);
+      g.add(...list);
+      into.add(g);
+    };
+    const first = this.firstPerson;
+    this.setFirstPerson(false);
+    dressed(this.head, meshes(helmet, '', mats), face, new V(0, 0, 0));
+    dressed(this.chest, meshes(pack, '', mats), this.straps, new V(-0.128, -0.06, 0));
+    this.setFirstPerson(first);
+    if (this.sky) this.setEnvironment(this.sky);
+    this.gear = mats;
+  }
+  private gear: ReturnType<typeof gearMaterials> | null = null;
+  private sky: THREE.Texture | null = null;
+  private straps: THREE.Object3D | undefined;
 
   /** Forget motion from before a restart. */
   reset(): void {
@@ -566,6 +640,8 @@ export class Avatar {
   }
 
   setEnvironment(map: THREE.Texture): void {
+    this.sky = map;
+    for (const m of [this.gear?.lens, this.gear?.helmet, this.gear?.topsheet]) if (m) { m.envMap = map; m.envMapIntensity = 1; m.needsUpdate = true; }
     for (const [m, k] of [[this.mat.lens, 1.2], [this.mat.helmet, 0.6], [this.mat.board, 0.6]] as const) {
       m.envMap = map;
       m.envMapIntensity = k;
@@ -586,6 +662,7 @@ export class Avatar {
     for (const m of Object.values(this.mat)) m.dispose();
     this.unseen.dispose();
     this.lined.dispose();
+    this.deck?.dispose();
   }
 }
 
